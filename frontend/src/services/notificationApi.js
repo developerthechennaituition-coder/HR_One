@@ -251,3 +251,9 @@ export async function resumeNotification(notificationId) {
     method: "POST",
   });
 }
+/** Recipient-specific acknowledgement of an advance birthday reminder. */
+export async function acknowledgeBirthdayReminder(eventId) {
+  return notificationRequest(`/api/birthday/reminders/${encodeURIComponent(eventId)}/acknowledge`, {
+    method: "POST",
+  });
+}

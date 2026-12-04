@@ -1,3 +1,4 @@
+import { getOrganizationTimezone } from "../services/organizationTime.js";
 import { HRONE_API_BASE } from "../config/api.js";
 import { isWeeklyOff, useCompanyWeeklyOffs, weeklyOffLabel } from "../services/weeklyOff";
 import { useEffect, useMemo, useRef, useState } from "react";
@@ -1153,7 +1154,7 @@ function HolidayCalendarSetup({ currentUser }) {
                             id="holiday-date"
                             className="form-control"
                             type="date"
-                            min={[new Date().toLocaleDateString("en-CA", { timeZone: "Asia/Kolkata" }), `${selectedCalendar.calendar_year}-01-01`].sort()[1]}
+                            min={[new Date().toLocaleDateString("en-CA", { timeZone: getOrganizationTimezone() }), `${selectedCalendar.calendar_year}-01-01`].sort()[1]}
                             max={`${selectedCalendar.calendar_year}-12-31`}
                             name="holiday_date"
                             value={holidayForm.holiday_date}
@@ -1495,9 +1496,7 @@ function HolidayCalendarSetup({ currentUser }) {
                             </strong>
                             <small>
                               Assigned{" "}
-                              {new Date(
-                                assignment.assigned_at,
-                              ).toLocaleDateString()}
+                              {formatRequestDateTime(assignment.assigned_at)}
                             </small>
                           </span>
                           {canManage && <button

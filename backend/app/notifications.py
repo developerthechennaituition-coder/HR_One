@@ -24,6 +24,7 @@ notifications_collection = db["notifications"]
 notification_recipients_collection = db["notification_recipients"]
 leave_notifications_collection = db["leave_notifications"]
 notification_sequences_collection = db["notification_sequences"]
+birthday_acknowledgements_collection = db["birthday_acknowledgements"]
 employee_details_collection = db["employee_details"]
 departments_collection = db["departments"]
 
@@ -758,6 +759,18 @@ def serialize_notification(
             "",
         ),
         "notification_type": notification.get("notification_type", "announcement"),
+        "birthday_event_id": notification.get("birthday_event_id"),
+        "birthday_employee_id": notification.get("birthday_employee_id"),
+        "birthday_noted": bool(
+            notification.get("birthday_event_id")
+            and recipient_state.get("user_id")
+            and birthday_acknowledgements_collection.find_one({
+                "event_key": notification.get("birthday_event_id"),
+                "recipient_id": str(recipient_state.get("user_id")),
+                "acknowledged": True,
+            })
+        ),
+        "weekly_off_request_id": notification.get("weekly_off_request_id"),
 
         # ----------------------------------------------------
         # Creator information
@@ -1061,6 +1074,7 @@ def list_my_notifications(
         "_id": {"$in": notification_ids},
         "is_deleted": {"$ne": True},
         "status": {"$ne": "HOLD"},
+        "title": {"$ne": "Historical Attendance Modified"},
         "$or": [{"expires_at": {"$gt": now}}, {"expires_at": None}, {"expires_at": {"$exists": False}}],
     }
     if require_notification_manager_role(current_user):
@@ -1155,6 +1169,7 @@ def _unread_common_count_for_user(user_id: str) -> int:
             "_id": {"$in": common_ids},
             "is_deleted": {"$ne": True},
             "status": {"$ne": "HOLD"},
+            "title": {"$ne": "Historical Attendance Modified"},
             "$or": [{"expires_at": {"$gt": now}}, {"expires_at": None}, {"expires_at": {"$exists": False}}],
         }
     ) if common_ids else 0
@@ -1192,6 +1207,7 @@ def get_notification_snapshot(
             "_id": {"$in": common_ids},
             "is_deleted": {"$ne": True},
             "status": {"$ne": "HOLD"},
+            "title": {"$ne": "Historical Attendance Modified"},
             "$or": [{"expires_at": {"$gt": now}}, {"expires_at": None}, {"expires_at": {"$exists": False}}],
         },
         {"notification_id": 1},

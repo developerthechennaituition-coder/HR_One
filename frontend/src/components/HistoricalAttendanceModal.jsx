@@ -1,3 +1,4 @@
+import { getOrganizationTimezone } from "../services/organizationTime.js";
 import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { HRONE_API_BASE } from "../config/api.js";
 import { buildChangeRows, formatAttendanceClock, formatIST } from "../services/attendanceHistoryFormat.js";
@@ -8,7 +9,7 @@ const LOCKED_PAYROLL = new Set(["Approved", "Processed", "Paid"]);
 
 function companyDateParts() {
   const parts = new Intl.DateTimeFormat("en-CA", {
-    timeZone: "Asia/Kolkata", year: "numeric", month: "2-digit", day: "2-digit",
+    timeZone: getOrganizationTimezone(), year: "numeric", month: "2-digit", day: "2-digit",
   }).formatToParts(new Date());
   return Object.fromEntries(parts.map(({ type, value }) => [type, value]));
 }

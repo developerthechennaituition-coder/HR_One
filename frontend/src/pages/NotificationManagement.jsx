@@ -1,3 +1,4 @@
+import { getOrganizationTimezone } from "../services/organizationTime.js";
 import { useEffect, useMemo, useState } from "react";
 import { parseInstant } from "../services/attendanceHistoryFormat.js";
 import NotificationTargetSelect from "../components/NotificationTargetSelect";
@@ -84,7 +85,7 @@ function NotificationManagement({ user = {}, onNavigate }) {
   const filteredNotifications = notifications.filter((item) => {
     const created = item.created_at ? parseInstant(item.created_at) : null;
     const dateMatches = !dateFilter || (created && !Number.isNaN(created.getTime()) &&
-      new Intl.DateTimeFormat("en-CA", { timeZone: "Asia/Kolkata" }).format(created) === dateFilter);
+      new Intl.DateTimeFormat("en-CA", { timeZone: getOrganizationTimezone() }).format(created) === dateFilter);
     const starredMatches = starFilter === "all" ||
       (starFilter === "starred" ? Boolean(item.is_starred) : !item.is_starred);
     return dateMatches && starredMatches;
@@ -257,7 +258,7 @@ function NotificationManagement({ user = {}, onNavigate }) {
     if (!value) return "";
     const parsed = parseInstant(value);
     return !parsed ? "" : parsed.toLocaleString("en-IN", {
-      timeZone: "Asia/Kolkata",
+      timeZone: getOrganizationTimezone(),
       dateStyle: "medium",
       timeStyle: "short",
     });

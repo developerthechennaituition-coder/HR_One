@@ -88,6 +88,24 @@ class WeeklyOffSelectionTests(unittest.TestCase):
         )
 
 
+    def test_leave_attendance_dates_are_visible_disabled_and_rejected_by_api(self):
+        selected = self.today + timedelta(days=1)
+        db["attendance"].insert_one({
+            "user_id": str(self.employee["_id"]),
+            "attendance_date": selected.isoformat(),
+            "status": "Leave",
+            "updated_at": datetime.now(timezone.utc),
+        })
+        calendar = weekly_off_selection.my_weekly_off_selections("Bearer employee")
+        item = next(row for row in calendar["eligible_dates"] if row["attendance_date"] == selected.isoformat())
+        self.assertEqual(item["current_status"], "Leave")
+        self.assertFalse(item["can_select"])
+        self.assertEqual(item["reason"], "Leave – Not Selectable")
+        with self.assertRaises(HTTPException) as rejected:
+            self.select([selected])
+        self.assertEqual(rejected.exception.status_code, 409)
+        self.assertIn("Leave attendance is already recorded", rejected.exception.detail)
+
     def test_joining_month_entitlement_and_reporting_manager_approval(self):
         data = weekly_off_selection.my_weekly_off_selections("Bearer employee")
         self.assertEqual(len(data["eligible_dates"]), 15)
@@ -244,6 +262,26 @@ class WeeklyOffSelectionTests(unittest.TestCase):
             }),
             2,
         )
+        weekly_off_selection.decide_weekly_off_selection(
+            before["id"], weekly_off_selection.WeeklyOffDecisionPayload(action="approve"), "Bearer admin",
+        )
+        manager_notice = db["leave_notifications"].find_one({
+            "weekly_off_event_key": f"weekly_off:{before['id']}:hr_admin_manager_info:approved",
+        })
+        self.assertEqual(manager_notice["related_holiday_name"], "Company Day")
+        self.assertEqual(manager_notice["related_holiday_date"], "2026-10-26")
+        self.assertIn("\n", manager_notice["message"])
+        self.assertNotIn("\\n", manager_notice["message"])
+        weekly_off_selection.cancel_my_weekly_off_selection(before["id"], "Bearer employee")
+        weekly_off_selection.decide_weekly_off_cancellation(
+            before["id"], weekly_off_selection.WeeklyOffDecisionPayload(action="approve"), "Bearer admin",
+        )
+        cancellation_notice = db["leave_notifications"].find_one({
+            "weekly_off_event_key": f"weekly_off:{before['id']}:hr_admin_manager_info:cancellation_approved",
+        })
+        self.assertEqual(cancellation_notice["related_holiday_name"], "Company Day")
+        self.assertEqual(cancellation_notice["related_holiday_date"], "2026-10-26")
+        self.assertIn("Holiday Date: 26 October 2026", cancellation_notice["message"])
 
         far_date = date(2026, 11, 1)
         far_request = self.select([far_date])["requests"][0]
@@ -269,6 +307,30 @@ class WeeklyOffSelectionTests(unittest.TestCase):
             "weekly_off_request_id": second["id"], "recipient_user_id": str(self.admin["_id"]),
         }))
 
+
+    def test_weekly_off_adjacent_to_already_recorded_weekly_off_requires_hr_admin(self):
+        existing_weekly_off = self.today + timedelta(days=2)
+        selected = existing_weekly_off - timedelta(days=1)
+        db["attendance"].insert_one({
+            "user_id": str(self.employee["_id"]),
+            "attendance_date": existing_weekly_off.isoformat(),
+            "status": "Weekly Off",
+        })
+        request = self.select([selected])["requests"][0]
+        self.assertEqual(request["approval_stage"], "hr_admin")
+        self.assertIn("existing Weekly Off", request["approval_reason"])
+
+    def test_weekly_off_adjacent_to_approved_leave_requires_hr_admin(self):
+        approved_leave_date = self.today + timedelta(days=2)
+        selected = approved_leave_date - timedelta(days=1)
+        db["leave_requests"].insert_one({
+            "user_id": str(self.employee["_id"]),
+            "status": "approved",
+            "leave_dates": [approved_leave_date.isoformat()],
+        })
+        request = self.select([selected])["requests"][0]
+        self.assertEqual(request["approval_stage"], "hr_admin")
+        self.assertIn("existing Leave", request["approval_reason"])
 
     def test_four_day_gap_after_previous_weekly_off_still_requires_reporting_manager(self):
         first_date = self.today

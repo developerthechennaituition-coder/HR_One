@@ -1,3 +1,4 @@
+import { getOrganizationTimezone } from "../services/organizationTime.js";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   OUTCOME_LABELS,
@@ -20,7 +21,7 @@ const requestDateKey = (value) => {
   const parsed = new Date(value);
   if (Number.isNaN(parsed.getTime())) return String(value).slice(0, 10);
   return new Intl.DateTimeFormat("en-CA", {
-    timeZone: "Asia/Kolkata",
+    timeZone: getOrganizationTimezone(),
     year: "numeric",
     month: "2-digit",
     day: "2-digit",

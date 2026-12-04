@@ -1,7 +1,8 @@
+import { getOrganizationTimezone } from "./organizationTime.js";
 // Formatting helpers for the attendance Modification History.
 //
 // Timestamps: the API stores UTC. History timestamps reach the browser as ISO
-// strings with an explicit offset and are converted to IST exactly once here.
+// strings with an explicit offset and are converted to the organization timezone exactly once here.
 // Attendance clock times (check-in/out, permission start/end) are stored as
 // company-local "HH:MM" wall-clock strings and are only reformatted, never
 // timezone-converted.
@@ -21,22 +22,23 @@ export const parseInstant = (value) => {
   return Number.isNaN(date.getTime()) ? null : date;
 };
 
-// "31 Oct 2026, 4:44:59 am IST" - always Asia/Kolkata, so the date rolls over
-// correctly when UTC -> IST crosses midnight.
+// "31 Oct 2026, 4:44:59 am IST" - uses the configured organization timezone, so the date rolls over
+// correctly when UTC -> organization-local time crosses midnight.
 export const formatIST = (value) => {
   if (!value) return "—";
   const date = parseInstant(value);
   if (!date) return String(value);
   const parts = Object.fromEntries(new Intl.DateTimeFormat("en-US", {
-    timeZone: "Asia/Kolkata", year: "numeric", month: "numeric", day: "numeric",
+    timeZone: getOrganizationTimezone(), year: "numeric", month: "numeric", day: "numeric",
     hour: "numeric", minute: "2-digit", second: "2-digit", hourCycle: "h12",
   }).formatToParts(date).map(({ type, value: part }) => [type, part]));
-  return `${Number(parts.day)} ${MONTH_NAMES[Number(parts.month) - 1]} ${parts.year}, ${parts.hour}:${parts.minute}:${parts.second} ${String(parts.dayPeriod).toLowerCase()} IST`;
+  const zoneName = new Intl.DateTimeFormat("en-IN", { timeZone: getOrganizationTimezone(), timeZoneName: "short" }).formatToParts(date).find((part) => part.type === "timeZoneName")?.value || getOrganizationTimezone();
+  return `${Number(parts.day)} ${MONTH_NAMES[Number(parts.month) - 1]} ${parts.year}, ${parts.hour}:${parts.minute}:${parts.second} ${String(parts.dayPeriod).toLowerCase()} ${zoneName}`;
 };
 
 const isBlank = (value) => value === null || value === undefined || (typeof value === "string" && value.trim() === "");
 
-// Attendance clocks use 24-hour HH:mm; timestamps are converted to IST.
+// Attendance clocks use 24-hour HH:mm; timestamps are converted to organization-local time.
 export const formatClockTime = (value) => formatAttendanceClock(value);
 
 export const formatAttendanceClock = (value) => {
@@ -52,7 +54,7 @@ export const formatAttendanceClock = (value) => {
   const date = parseInstant(text);
   if (!date) return text;
   return new Intl.DateTimeFormat("en-GB", {
-    timeZone: "Asia/Kolkata",
+    timeZone: getOrganizationTimezone(),
     hour: "2-digit",
     minute: "2-digit",
     hourCycle: "h23",

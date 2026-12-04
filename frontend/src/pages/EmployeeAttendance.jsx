@@ -1,3 +1,4 @@
+import { getOrganizationTimezone } from "../services/organizationTime.js";
 import { HRONE_API_BASE } from "../config/api.js";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import AttendanceDayBreakdown from "../components/AttendanceDayBreakdown";
@@ -13,7 +14,7 @@ const API_BASE_URL =
 
 const companyDateParts = (date = new Date()) => {
   const parts = new Intl.DateTimeFormat("en-CA", {
-    timeZone: "Asia/Kolkata",
+    timeZone: getOrganizationTimezone(),
     year: "numeric",
     month: "2-digit",
     day: "2-digit",

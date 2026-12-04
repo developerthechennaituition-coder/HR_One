@@ -310,6 +310,26 @@ summary:focus-visible {
 
 .header-right { gap: 10px; }
 
+.organization-clock-wrap { position: relative; display: inline-flex; align-items: center; }
+.organization-clock-trigger {
+  display: inline-flex; align-items: center; justify-content: center;
+  width: 40px; height: 40px; border: 0; border-radius: 12px;
+  color: #475569; background: transparent; font-size: 1.1rem;
+  transition: background-color .15s ease, color .15s ease;
+}
+.organization-clock-trigger:hover,
+.organization-clock-trigger[aria-expanded="true"] { background: var(--hr-primary-soft); color: var(--hr-primary); }
+.organization-clock-icon { position: relative; display: inline-flex; align-items: center; justify-content: center; }
+.organization-clock-icon .bi-clock-fill { position: absolute; right: -6px; bottom: -4px; padding: 2px; border-radius: 50%; background: #fff; font-size: .58rem; }
+.organization-clock-panel {
+  position: absolute; z-index: 1080; top: calc(100% + 10px); right: 0;
+  width: min(340px, calc(100vw - 24px)); padding: 16px;
+  border: 1px solid var(--hr-line); border-radius: 14px;
+  background: #fff; box-shadow: var(--hr-shadow-md);
+}
+.organization-clock-date { color: var(--hr-ink); font-size: .98rem; }
+.organization-clock-time { margin: 5px 0; color: var(--hr-primary); font-size: 1.65rem; font-weight: 750; font-variant-numeric: tabular-nums; letter-spacing: .02em; }
+
 .notification-btn {
   display: inline-flex;
   align-items: center;
@@ -1294,6 +1314,8 @@ button[style*="min-height: 64px"] .badge {
 
   .top-header { padding: 8px 12px; min-height: 58px; }
   .top-header h5 { font-size: 1rem; }
+  .organization-clock-panel { right: 0; max-width: calc(100vw - 24px); }
+  .organization-clock-time { font-size: 1.45rem; }
 
   .main-content { padding: 14px 12px calc(20px + env(safe-area-inset-bottom)); }
   .main-content h2 { font-size: 1.3rem; }
@@ -1824,4 +1846,33 @@ section[aria-label="Monthly attendance calendar"]
   .weekly-off-request-card__actions .btn {
     width: 100%;
   }
+}
+
+/* WFH guidance download tile */
+.wfh-guidance-download { display:flex; align-items:center; gap:12px; min-width:min(100%, 310px); max-width:100%; padding:11px 14px; border:1px solid var(--hr-line); border-radius:12px; background:#fff; color:var(--hr-ink); text-decoration:none; box-shadow:0 2px 8px rgba(15,23,42,.04); }
+.wfh-guidance-download:hover { border-color:var(--hr-primary); background:var(--hr-primary-soft); }
+.wfh-guidance-download span { display:flex; flex-direction:column; min-width:0; }
+.wfh-guidance-download small { color:#64748b; font-size:.78rem; }
+@media (max-width:575.98px) { .wfh-guidance-download { width:100%; min-width:0; } }
+
+
+/* WFH/header clock: keep the complete organization date/time panel visible on narrow screens. */
+.top-header { min-width: 0; overflow: visible; }
+.top-header > * { min-width: 0; }
+.top-header h5 { min-width: 0; }
+.header-right { display: flex; align-items: center; flex: 0 0 auto; min-width: 0; }
+.organization-clock-wrap { flex: 0 0 auto; }
+.organization-clock-panel { box-sizing: border-box; max-width: calc(100vw - 24px); overflow-wrap: anywhere; }
+@media (max-width: 767.98px) {
+  .top-header { height: auto; min-height: var(--hr-header-h); gap: 6px; padding-top: 6px; padding-bottom: 6px; }
+  .top-header h5 { max-width: min(42vw, 180px); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .header-right { gap: 4px; }
+  .organization-clock-panel { position: fixed; top: calc(var(--hr-header-h) + 8px); right: 8px; left: auto; width: min(340px, calc(100vw - 16px)); max-width: calc(100vw - 16px); }
+  .organization-clock-date { line-height: 1.4; }
+  .organization-clock-time { font-size: clamp(1.2rem, 6vw, 1.45rem); white-space: nowrap; }
+}
+@media (max-width: 360px) {
+  .top-header h5 { max-width: 31vw; font-size: .9rem; }
+  .header-right { gap: 2px; }
+  .organization-clock-trigger { width: 36px; height: 40px; }
 }

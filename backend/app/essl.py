@@ -16,7 +16,6 @@ import zipfile
 from datetime import date, datetime, time, timedelta, timezone
 from typing import Any, Literal
 from urllib.parse import urlparse
-from zoneinfo import ZoneInfo
 
 from bson import ObjectId
 from cryptography.fernet import Fernet, InvalidToken
@@ -87,7 +86,7 @@ def get_latest_import_issues(db, issue_collection: str):
 
 router = APIRouter(prefix="/api/attendance/essl", tags=["ESSL Attendance"])
 logger = logging.getLogger(__name__)
-COMPANY_TZ = ZoneInfo(os.getenv("COMPANY_TIMEZONE", "Asia/Kolkata"))
+from app.timezone import ORG_TIMEZONE as COMPANY_TZ
 MAX_RESPONSE_BYTES = 10 * 1024 * 1024
 CONFIG_ID = "default"
 
@@ -849,6 +848,47 @@ def _detect_attendance_file_type(content: bytes) -> str:
     )
 
 
+def _parse_attendance_report_date_row(row: list[Any]) -> date | None:
+    """Read a date banner whose label may be Date or Attendance Date in any column."""
+    if not row:
+        return None
+    for label_idx, value in enumerate(row):
+        if _header_key(value) not in {"date", "attendancedate"}:
+            continue
+        for candidate in row[label_idx + 1:]:
+            if candidate is None or not str(candidate).strip():
+                continue
+            parsed = _parse_excel_datetime(candidate)
+            if parsed is not None:
+                return parsed.date()
+            text = str(candidate).strip()
+            for fmt in ("%d-%B-%Y", "%d-%b-%Y", "%Y-%m-%d", "%d/%m/%Y",
+                        "%d-%m-%Y", "%b %d %Y", "%B %d %Y"):
+                try:
+                    return datetime.strptime(text, fmt).date()
+                except ValueError:
+                    continue
+    return None
+
+
+def _report_employee_column(header_map: dict[str, int]) -> int | None:
+    for key in ("ecode", "empcode", "employeecode", "employeeid", "esslemployeeid"):
+        if key in header_map:
+            return header_map[key]
+    return None
+
+
+def _parse_punch_records_cell(value: Any) -> list[tuple[str, str]]:
+    """Return only explicit IN/OUT bio events; auxiliary '(bio)' tokens are ignored."""
+    if value is None:
+        return []
+    pattern = re.compile(
+        r"(?<![A-Za-z0-9_])(\d{1,2}:\d{2}(?::\d{2})?)\s*:\s*(IN|OUT)\s*\(\s*BIO\s*\)",
+        re.IGNORECASE,
+    )
+    return [(match.group(1), match.group(2).upper()) for match in pattern.finditer(str(value))]
+
+
 def _read_attendance_upload(filename: str, content: bytes) -> tuple[list[dict[str, Any]], int]:
     """Read raw ESSL logs and repeated-date eTimeTrackLite daily reports."""
     ext = os.path.splitext(filename.casefold())[1]
@@ -906,23 +946,7 @@ def _read_attendance_upload(filename: str, content: bytes) -> tuple[list[dict[st
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, "The uploaded file is empty.")
 
     def parse_report_date(row: list[Any]) -> date | None:
-        # eTimeTrackLite places the date after a standalone "Date" label,
-        # sometimes with blank/merged columns between the label and value.
-        if not row or _header_key(row[0]) != "date":
-            return None
-        for value in row[1:]:
-            if value is None or not str(value).strip():
-                continue
-            parsed = _parse_excel_datetime(value)
-            if parsed:
-                return parsed.date()
-            text = str(value).strip()
-            for fmt in ("%d-%B-%Y", "%d-%b-%Y", "%Y-%m-%d", "%d/%m/%Y", "%d-%m-%Y", "%b %d %Y", "%B %d %Y"):
-                try:
-                    return datetime.strptime(text, fmt).date()
-                except ValueError:
-                    continue
-        return None
+        return _parse_attendance_report_date_row(row)
 
     # eTimeTrackLite's daily report repeats a date banner and a table header
     # for every day. Detect each section instead of assuming one global header.
@@ -935,7 +959,9 @@ def _read_attendance_upload(filename: str, content: bytes) -> tuple[list[dict[st
             header_row = rows[header_idx]
             keys = {_header_key(value): col for col, value in enumerate(header_row)
                     if value is not None and str(value).strip()}
-            if "ecode" in keys and "name" in keys and ("sno" in keys or "department" in keys):
+            if _report_employee_column(keys) is not None and "name" in keys and (
+                "sno" in keys or "department" in keys or "punchrecords" in keys
+            ):
                 report_sections.append((header_idx, section_date, keys))
                 break
 
@@ -944,7 +970,7 @@ def _read_attendance_upload(filename: str, content: bytes) -> tuple[list[dict[st
     if report_sections:
         for section_number, (header_idx, section_date, header_map) in enumerate(report_sections):
             next_header_idx = report_sections[section_number + 1][0] if section_number + 1 < len(report_sections) else len(rows)
-            emp_col = header_map.get("ecode")
+            emp_col = _report_employee_column(header_map)
             if emp_col is None:
                 continue
             in_cols = sorted((idx, key) for key, idx in header_map.items()
@@ -963,8 +989,33 @@ def _read_attendance_upload(filename: str, content: bytes) -> tuple[list[dict[st
                     employee_id = str(int(raw_employee))
                 else:
                     employee_id = str(raw_employee).strip()
-                # A row is an employee record only if it has a code and some
-                # employee-like content; repeated report footer rows are ignored.
+                # In/Out Duration reports keep all device events in one
+                # comma-separated Punch Records cell. Only explicit in(bio) and
+                # out(bio) tokens are attendance punches; auxiliary entries such
+                # as "09:31:(bio)" must not create duplicate timestamps.
+                punch_records_col = header_map.get("punchrecords")
+                if punch_records_col is not None and punch_records_col < len(row):
+                    raw_records = row[punch_records_col]
+                    for raw_time, direction in _parse_punch_records_cell(raw_records):
+                        stamp = _parse_excel_datetime(raw_time, section_date)
+                        if stamp is None:
+                            invalid += 1
+                            continue
+                        result.append({
+                            "essl_employee_id": employee_id,
+                            "punch_at": stamp,
+                            "direction": direction,
+                            "source_row": row_idx + 1,
+                            "employee_name": str(row[header_map.get("name", -1)] or "").strip() if header_map.get("name", -1) < len(row) else "",
+                            "essl_department": str(row[header_map.get("department", -1)] or "").strip() if header_map.get("department", -1) < len(row) else "",
+                            "shift": str(row[header_map.get("shift", -1)] or "").strip() if header_map.get("shift", -1) < len(row) else "",
+                        })
+                    # Punch Records is authoritative for this format. Do not
+                    # also interpret unrelated duration columns as punch times.
+                    if raw_records not in (None, ""):
+                        continue
+
+                # Existing daily reports with separate IN1/OUT1 columns remain supported.
                 punch_columns = sorted(
                     [(col, "IN") for col, _key in in_cols] +
                     [(col, "OUT") for col, _key in out_cols]
@@ -1061,44 +1112,59 @@ def _read_attendance_upload(filename: str, content: bytes) -> tuple[list[dict[st
 def _read_essl_report_employee_metadata(filename: str, content: bytes) -> dict[str, dict[str, Any]]:
     """Collect employee rows, including people who have no punches in the report."""
     try:
-        if _detect_attendance_file_type(content) != "xlsx":
-            return {}
+        actual_type = _detect_attendance_file_type(content)
     except HTTPException:
         return {}
     try:
-        from openpyxl import load_workbook
-        workbook = load_workbook(io.BytesIO(content), read_only=True, data_only=True)
-        rows = [list(row) for row in workbook.active.iter_rows(values_only=True)]
-        workbook.close()
+        if actual_type == "xlsx":
+            from openpyxl import load_workbook
+            workbook = load_workbook(io.BytesIO(content), read_only=True, data_only=True)
+            rows = [list(row) for row in workbook.active.iter_rows(values_only=True)]
+            workbook.close()
+        elif actual_type == "xls":
+            import xlrd
+            workbook = xlrd.open_workbook(file_contents=content)
+            sheet = workbook.sheet_by_index(0)
+            rows = [[sheet.cell_value(row_idx, col_idx) for col_idx in range(sheet.ncols)]
+                    for row_idx in range(sheet.nrows)]
+            for row_idx, row in enumerate(rows):
+                for col_idx, value in enumerate(row):
+                    if isinstance(value, (int, float)) and 0 < value < 80000:
+                        if sheet.cell_type(row_idx, col_idx) == xlrd.XL_CELL_DATE:
+                            try:
+                                rows[row_idx][col_idx] = xlrd.xldate.xldate_as_datetime(
+                                    value, workbook.datemode
+                                )
+                            except Exception:
+                                pass
+        else:
+            return {}
     except Exception:
+        logger.exception("Unable to read ESSL report employee metadata: filename=%s", filename)
         return {}
     metadata: dict[str, dict[str, Any]] = {}
     for idx, row in enumerate(rows):
-        if not row or _header_key(row[0]) != "date":
+        parsed_report_day = _parse_attendance_report_date_row(row)
+        if parsed_report_day is None:
             continue
-        report_day = None
-        for value in row[1:]:
-            if value is None or not str(value).strip():
-                continue
-            parsed_day = _parse_excel_datetime(value)
-            if parsed_day is not None:
-                report_day = parsed_day.date().isoformat()
-                break
-        if report_day is None:
-            continue
+        report_day = parsed_report_day.isoformat()
         header_map: dict[str, int] | None = None
         for header_idx in range(idx + 1, min(idx + 8, len(rows))):
             candidate = {_header_key(value): col for col, value in enumerate(rows[header_idx])
                          if value is not None and str(value).strip()}
-            if "ecode" in candidate and "name" in candidate:
+            if _report_employee_column(candidate) is not None and "name" in candidate and (
+                "sno" in candidate or "department" in candidate or "punchrecords" in candidate
+            ):
                 header_map = candidate
                 break
         if not header_map:
             continue
         for data_row in rows[header_idx + 1:]:
-            if data_row and _header_key(data_row[0]) == "date":
+            if _parse_attendance_report_date_row(data_row) is not None:
                 break
-            code_idx = header_map["ecode"]
+            code_idx = _report_employee_column(header_map)
+            if code_idx is None:
+                continue
             if code_idx >= len(data_row) or data_row[code_idx] in (None, ""):
                 continue
             raw_code = data_row[code_idx]

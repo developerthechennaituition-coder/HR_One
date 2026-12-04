@@ -1,3 +1,4 @@
+import { getOrganizationTimezone } from "./organizationTime.js";
 import { HRONE_API_BASE } from "../config/api.js";
 import { formatAttendanceClock as formatClock } from "./attendanceHistoryFormat.js";
 
@@ -141,5 +142,5 @@ export const formatRequestDateTime = (value) => {
   const text = String(value);
   const date = new Date(/[zZ]|[+-]\d\d:\d\d$/.test(text) ? text : `${text}Z`);
   if (Number.isNaN(date.getTime())) return "—";
-  return date.toLocaleString("en-IN", { timeZone: "Asia/Kolkata", dateStyle: "medium", timeStyle: "short" });
+  return date.toLocaleString("en-IN", { timeZone: getOrganizationTimezone(), dateStyle: "medium", timeStyle: "short" });
 };

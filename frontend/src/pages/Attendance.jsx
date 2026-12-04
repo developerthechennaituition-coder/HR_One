@@ -1,3 +1,4 @@
+import { getOrganizationTimezone } from "../services/organizationTime.js";
 import { HRONE_API_BASE } from "../config/api.js";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import AttendanceRequestInbox from "../components/AttendanceRequestInbox";
@@ -11,7 +12,7 @@ const ATTENDANCE_API_URL = HRONE_API_BASE + "/api/attendance";
 
 const getCompanyDateString = (date = new Date()) => {
   const parts = new Intl.DateTimeFormat("en-CA", {
-    timeZone: "Asia/Kolkata",
+    timeZone: getOrganizationTimezone(),
     year: "numeric",
     month: "2-digit",
     day: "2-digit",
@@ -33,7 +34,7 @@ const getYesterdayDate = () => {
 
 const getCurrentTime = () => {
   return new Intl.DateTimeFormat("en-GB", {
-    timeZone: "Asia/Kolkata",
+    timeZone: getOrganizationTimezone(),
     hour: "2-digit",
     minute: "2-digit",
     hourCycle: "h23",

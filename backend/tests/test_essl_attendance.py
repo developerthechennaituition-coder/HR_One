@@ -570,3 +570,69 @@ class EsslSyncAuthorizationAndSafetyTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class EsslInOutDurationReportFormatTests(unittest.TestCase):
+    @staticmethod
+    def _workbook_bytes():
+        from io import BytesIO
+        from openpyxl import Workbook
+
+        workbook = Workbook()
+        sheet = workbook.active
+        sheet.title = "EmployeeInoutTimeinHrsReport"
+        sheet.append([None])
+        sheet.append([None, "Daily Attendance Report (In Out Duration Report)"])
+        sheet.append([None])
+        sheet.append([None, "Dec 01 2026  To  Dec 01 2026"])
+        sheet.append([None, "Company:", None, "Default"])
+        sheet.append([None])
+        sheet.append([None])
+        sheet.append([None, "Attendance Date", None, None, datetime(2026, 12, 1)])
+        sheet.append([None, "Department", None, None, "Default"])
+        sheet.append([None, "SNo.", "Emp Code ", None, "Name", None,
+                      "In Duration (In Hrs)", None, "Out Duration( In Hrs)", "Punch Records"])
+        sheet.append([None, 1, "E100", None, "Vijayakumar", None, "7:16", None, "00:00",
+                      "09:31:in(bio),09:31:(bio),11:47:out(bio),11:52:in(bio),11:52:(bio),"
+                      "13:01:out(bio),13:03:in(bio),13:03:(bio),14:15:out(bio),"
+                      "14:19:in(bio),14:19:(bio),16:39:out(bio),16:42:in(bio),"
+                      "16:42:(bio),16:46:out(bio),16:47:in(bio),16:47:(bio),"])
+        sheet.append([None, 2, "E101", None, "No Punch Employee", None, "00:00", None, "00:00", None])
+        output = BytesIO()
+        workbook.save(output)
+        return output.getvalue()
+
+    def test_attendance_date_emp_code_and_punch_records_are_parsed(self):
+        content = self._workbook_bytes()
+        punches, invalid = essl._read_attendance_upload("Daily Attendance Report Dec 1 2026.xlsx", content)
+
+        self.assertEqual(invalid, 0)
+        self.assertEqual(len(punches), 11)
+        self.assertEqual({item["essl_employee_id"] for item in punches}, {"E100"})
+        self.assertEqual({item["employee_name"] for item in punches}, {"Vijayakumar"})
+        self.assertEqual({item["punch_at"].date().isoformat() for item in punches}, {"2026-12-01"})
+        self.assertEqual(
+            [(item["punch_at"].strftime("%H:%M"), item["direction"]) for item in punches],
+            [
+                ("09:31", "IN"), ("11:47", "OUT"), ("11:52", "IN"),
+                ("13:01", "OUT"), ("13:03", "IN"), ("14:15", "OUT"),
+                ("14:19", "IN"), ("16:39", "OUT"), ("16:42", "IN"),
+                ("16:46", "OUT"), ("16:47", "IN"),
+            ],
+        )
+
+    def test_report_metadata_includes_employees_with_no_punch_records(self):
+        content = self._workbook_bytes()
+        metadata = essl._read_essl_report_employee_metadata("Daily Attendance Report Dec 1 2026.xlsx", content)
+
+        self.assertEqual(set(metadata), {"E100", "E101"})
+        self.assertEqual(metadata["E100"]["attendance_dates"], ["2026-12-01"])
+        self.assertEqual(metadata["E100"]["name"], "Vijayakumar")
+        self.assertEqual(metadata["E101"]["attendance_dates"], ["2026-12-01"])
+        self.assertEqual(metadata["E101"]["name"], "No Punch Employee")
+
+    def test_auxiliary_bio_tokens_are_not_counted_as_punches(self):
+        events = essl._parse_punch_records_cell(
+            "09:31:in(bio),09:31:(bio),11:47:out(bio),11:47:(bio),"
+        )
+        self.assertEqual(events, [("09:31", "IN"), ("11:47", "OUT")])

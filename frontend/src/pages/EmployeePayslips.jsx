@@ -54,7 +54,7 @@ export default function EmployeePayslips({ session }) {
     <main className="payroll-page">
       <header className="payroll-page-header">
         <div>
-          <div className="payroll-eyebrow"><Icon name="file-earmark-pdf" /> HR ONE / PAYROLL</div>
+          <div className="payroll-eyebrow"><Icon name="file-earmark-pdf" /> HRMS / PAYROLL</div>
           <h1>My Payslips</h1>
           <p>View your own finalized salary, attendance summary and payslip PDF.</p>
         </div>

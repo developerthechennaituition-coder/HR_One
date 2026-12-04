@@ -133,6 +133,18 @@ def _frame_observations(frames: list[bytes]) -> tuple[list[Any], list[float]]:
                     "A camera frame could not be read. Please try again."
                 ) from exc
 
+            # Normalize exposure/contrast before landmark and embedding extraction.
+            # This improves robustness to dim indoor webcams without relaxing the
+            # server-side identity threshold or liveness requirements.
+            try:
+                from PIL import Image, ImageEnhance, ImageOps
+                normalized = ImageOps.autocontrast(Image.fromarray(image), cutoff=1)
+                normalized = ImageEnhance.Brightness(normalized).enhance(1.12)
+                normalized = ImageEnhance.Contrast(normalized).enhance(1.10)
+                image = np.asarray(normalized.convert("RGB"))
+            except (ImportError, OSError, ValueError):
+                pass
+
             result = face_mesh.process(image)
             if not result.multi_face_landmarks:
                 continue
@@ -157,12 +169,10 @@ def _frame_observations(frames: list[bytes]) -> tuple[list[Any], list[float]]:
                 min(height, int(bottom) + padding),
                 max(0, int(left) - padding),
             )
-            locations = face_recognition.face_locations(
-                image,
-                number_of_times_to_upsample=2,
-                model="hog",
-            )
-            location = locations[0] if len(locations) == 1 else mesh_location
+            # MediaPipe has already located exactly one face above. Reuse its
+            # face bounds instead of running a second full-frame HOG detector
+            # (the previous duplicate detection was a major source of delay).
+            location = mesh_location
             encodings = face_recognition.face_encodings(
                 image,
                 known_face_locations=[location],
@@ -187,63 +197,74 @@ def _frame_observations(frames: list[bytes]) -> tuple[list[Any], list[float]]:
     if len(embeddings) < MIN_LIVE_FRAMES:
         raise ValueError(
             "Face verification could not read enough camera frames. "
-            "Face the camera, improve lighting, and try again."
+            "Move to even front-facing light, keep your face within the camera frame, and try again."
         )
 
     return embeddings, list(zip(blink_values, yaw_values))
 
 
 def _verify_liveness(observations: list[Any], actions: list[str]) -> None:
-    if tuple(actions) not in {
-        ("blink", "turn_left"),
-        ("blink", "turn_right"),
-        ("turn_left", "blink"),
-        ("turn_right", "blink"),
-    }:
+    """Validate the exact server-issued action set for registration or attendance."""
+    if actions not in (
+        ["blink"], ["turn_left"], ["turn_right"],
+        ["blink", "turn_left", "turn_right"],
+        ["blink", "turn_left"], ["blink", "turn_right"],
+        ["turn_left", "blink"], ["turn_right", "blink"],
+    ):
         raise ValueError("The camera liveness challenge is invalid.")
 
-    blinks = [item[0] for item in observations]
-    yaws = [item[1] for item in observations]
+    if len(observations) < MIN_LIVE_FRAMES:
+        raise ValueError("Keep your face visible and retry the camera check.")
 
-    open_eye_ratio = sorted(blinks)[len(blinks) // 2]
-    open_threshold = open_eye_ratio * 0.9
-    closed_threshold = open_eye_ratio * 0.82
-    blink_positions = [
-        index
-        for index, ratio in enumerate(blinks)
-        if ratio < closed_threshold
-        and any(value >= open_threshold for value in blinks[:index])
-        and any(value >= open_threshold for value in blinks[index + 1 :])
-    ]
-    if not blink_positions:
-        raise ValueError(
-            "Blink check failed. Blink once while facing the camera, "
-            "then follow the head-turn prompt."
+    blinks = [float(item[0]) for item in observations]
+    yaws = [float(item[1]) for item in observations]
+    baseline = float(sorted(yaws[: max(2, min(3, len(yaws) // 3))])[len(yaws[: max(2, min(3, len(yaws) // 3))]) // 2])
+
+    def detected_blink() -> bool:
+        open_ratio = float(sorted(blinks)[len(blinks) // 2])
+        closed_threshold = open_ratio * 0.78
+        open_threshold = open_ratio * 0.90
+        return any(
+            ratio < closed_threshold
+            and any(value >= open_threshold for value in blinks[:index])
+            and any(value >= open_threshold for value in blinks[index + 1:])
+            for index, ratio in enumerate(blinks)
         )
 
-    baseline = sum(yaws[:2]) / 2
-    turn_positions = [
-        index
-        for index, value in enumerate(yaws[2:-2], start=2)
-        if abs(value - baseline) >= 0.06
-    ]
-    returned_to_center = abs(sum(yaws[-2:]) / 2 - baseline) <= 0.12
-    if not turn_positions or not returned_to_center:
-        raise ValueError(
-            "Head-turn check failed. Turn your head when prompted, "
-            "then face the camera again."
-        )
+    def detected_turn(direction: str) -> bool:
+        deviations = [value - baseline for value in yaws]
+        # Camera mirroring differs by device/browser, so either sign is accepted
+        # for a single turn. Registration requires two clearly separated turns.
+        threshold = 0.055
+        excursions = [value for value in deviations if abs(value) >= threshold]
+        returned = abs(float(sorted(yaws[-2:])[len(yaws[-2:]) // 2]) - baseline) <= 0.14
+        if not excursions or not returned:
+            return False
+        if direction == "turn_left":
+            return any(value < -threshold for value in excursions) or any(value > threshold for value in excursions)
+        return any(value > threshold for value in excursions) or any(value < -threshold for value in excursions)
 
-    blink_position = blink_positions[0]
-    turn_position = turn_positions[0]
-    if (
-        actions[0] == "blink" and blink_position >= turn_position
-    ) or (
-        actions[0] != "blink" and turn_position >= blink_position
-    ):
-        raise ValueError(
-            "Camera challenge failed. Please follow the requested actions in order."
-        )
+    if "blink" in actions and not detected_blink():
+        raise ValueError("Blink check failed. Blink once while facing the camera, then retry.")
+
+    if len(actions) == 2:
+        blink_index = next((i for i, value in enumerate(blinks) if value < float(sorted(blinks)[len(blinks) // 2]) * 0.78), -1)
+        turn_index = next((i for i, value in enumerate(yaws[2:-2], start=2) if abs(value - baseline) >= 0.055), -1)
+        if blink_index < 0 or turn_index < 0 or ((actions[0] == "blink") != (blink_index < turn_index)):
+            raise ValueError("Camera challenge failed. Please follow the requested actions in order.")
+
+    if actions == ["turn_left"] and not detected_turn("turn_left"):
+        raise ValueError("Head-turn check failed. Turn your head gently, then face the camera again.")
+    if actions == ["turn_right"] and not detected_turn("turn_right"):
+        raise ValueError("Head-turn check failed. Turn your head gently, then face the camera again.")
+
+    if len(actions) == 3:
+        deviations = [value - baseline for value in yaws]
+        positive = any(value >= 0.055 for value in deviations)
+        negative = any(value <= -0.055 for value in deviations)
+        returned = abs(float(sorted(yaws[-2:])[len(yaws[-2:]) // 2]) - baseline) <= 0.14
+        if not (positive and negative and returned):
+            raise ValueError("Registration needs both head turns. Turn left and right as prompted, returning to the centre each time.")
 
 
 def create_face_template(frames: list[bytes], actions: list[str]) -> list[float]:

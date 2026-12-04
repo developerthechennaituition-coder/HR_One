@@ -1,3 +1,4 @@
+import { getOrganizationTimezone } from "../services/organizationTime.js";
 import { HRONE_API_BASE } from "../config/api.js";
 import { isWeeklyOff, useCompanyWeeklyOffs } from "../services/weeklyOff";
 import { useEffect, useMemo, useState } from "react";
@@ -27,7 +28,7 @@ function Profile({ onNavigate }) {
 
   const currentDate = useMemo(() => {
     const parts = new Intl.DateTimeFormat("en", {
-      timeZone: "Asia/Kolkata",
+      timeZone: getOrganizationTimezone(),
       year: "numeric",
       month: "2-digit",
       day: "2-digit",
@@ -1368,7 +1369,7 @@ function Profile({ onNavigate }) {
   const formattedLastLogin =
     user.last_login
       ? (parseInstant(user.last_login) || new Date(user.last_login)).toLocaleString("en-IN", {
-          timeZone: "Asia/Kolkata",
+          timeZone: getOrganizationTimezone(),
           day: "2-digit",
           month: "2-digit",
           year: "numeric",

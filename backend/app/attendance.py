@@ -49,7 +49,6 @@ from datetime import date, datetime, time, timedelta, timezone
 from io import BytesIO
 from time import time as unix_time
 from typing import Any, Literal
-from zoneinfo import ZoneInfo
 
 from bson import ObjectId
 from fastapi import APIRouter, Header, HTTPException, Query, Response, status
@@ -126,6 +125,7 @@ essl_raw_punches_collection = db["essl_raw_punches"]
 audit_logs_collection = db["audit_logs"]
 leave_requests_collection = db["leave_requests"]
 leave_types_collection = db["leave_types"]
+holidays_collection = db["holidays"]
 wfh_face_templates_collection = db["wfh_face_templates"]
 wfh_liveness_challenges_collection = db["wfh_liveness_challenges"]
 wfh_email_tokens_collection = db["wfh_email_verification_tokens"]
@@ -138,9 +138,7 @@ permission_requests_collection = db["permission_requests"]
 # Company settings
 # ---------------------------------------------------------------------------
 
-COMPANY_TZ = ZoneInfo(
-    os.getenv("COMPANY_TIMEZONE", "Asia/Kolkata")
-)
+from app.timezone import ORG_TIMEZONE as COMPANY_TZ
 
 COMPANY_START_TIME = os.getenv(
     "COMPANY_START_TIME",
@@ -529,7 +527,7 @@ class WfhChallengePayload(BaseModel):
 
 class WfhFacePayload(BaseModel):
     challenge_id: str = Field(min_length=20, max_length=100)
-    frames: list[str] = Field(min_length=8, max_length=16)
+    frames: list[str] = Field(min_length=8, max_length=24)
 
 
 class WfhLocationVerifyPayload(WfhLocationPayload):
@@ -538,7 +536,7 @@ class WfhLocationVerifyPayload(WfhLocationPayload):
 
 class WfhAttendancePayload(WfhLocationPayload):
     challenge_id: str = Field(min_length=20, max_length=100)
-    frames: list[str] = Field(min_length=8, max_length=16)
+    frames: list[str] = Field(min_length=8, max_length=24)
 
 
 # ---------------------------------------------------------------------------
@@ -1512,19 +1510,55 @@ def _wfh_check_in_deadlines(
     user: dict[str, Any],
     now_local: datetime,
 ) -> tuple[datetime, datetime, datetime]:
-    """Return today's earliest check-in, normal deadline and late-permission deadline."""
+    """Return check-in windows, respecting approved starting-time permission and first-half leave."""
     scheduled_start = time.fromisoformat(str(user["wfh_permitted_start_time"]))
     scheduled_start_dt = datetime.combine(now_local.date(), scheduled_start, tzinfo=now_local.tzinfo)
-    earliest = scheduled_start_dt - timedelta(minutes=15)
-    latest_normal = scheduled_start_dt + timedelta(hours=1)
-    # An approved late permission extends the normal deadline (not the current
-    # time) by two hours, but never past the employee's scheduled WFH end time.
+    effective_start_dt = scheduled_start_dt
+    attendance_date = now_local.date().isoformat()
+    user_id = str(user.get("_id") or "")
+
+    # An approved permission that covers the employee's scheduled WFH start
+    # allows check-in only after that permission ends. Pending/rejected requests
+    # never move the check-in window.
+    approved_permission = permission_requests_collection.find_one(
+        {
+            "user_id": user_id,
+            "permission_date": attendance_date,
+            "status": "approved",
+            "start_time": {"$lte": scheduled_start.strftime("%H:%M")},
+            "end_time": {"$gt": scheduled_start.strftime("%H:%M")},
+            "request_type": {"$exists": False},
+        },
+    )
+    if approved_permission and approved_permission.get("end_time"):
+        permission_end = datetime.combine(
+            now_local.date(), time.fromisoformat(str(approved_permission["end_time"])),
+            tzinfo=now_local.tzinfo,
+        )
+        effective_start_dt = max(effective_start_dt, permission_end)
+
+    # For an approved first-half leave, WFH work may begin when the first half
+    # ends. The employee's effective schedule supplies the configured half-day
+    # duration; no fixed clock time is assumed.
+    approved_leaves = _approved_leaves_for_date(attendance_date, user_id)
+    if any(leave.get("day_part", "full_day") == "first_half" for leave in approved_leaves):
+        schedule = _schedule_fields_for_date(user_id, now_local.date())
+        half_day_minutes = int(schedule.get("half_day_working_duration") or 0)
+        if half_day_minutes > 0:
+            first_half_end = scheduled_start_dt + timedelta(minutes=half_day_minutes)
+            effective_start_dt = max(effective_start_dt, first_half_end)
+
+    # Keep the ordinary 15-minute early arrival allowance on normal days. When
+    # an approved permission/leave shifts the start, check-in opens at its end.
+    shifted_start = effective_start_dt > scheduled_start_dt
+    earliest = effective_start_dt if shifted_start else scheduled_start_dt - timedelta(minutes=15)
+    latest_normal = effective_start_dt + timedelta(hours=1)
     extended = latest_normal + WFH_LATE_CHECK_IN_EXTENSION
     end_time = user.get("wfh_permitted_end_time")
     if end_time:
         scheduled_end_dt = datetime.combine(now_local.date(), time.fromisoformat(str(end_time)), tzinfo=now_local.tzinfo)
-        if latest_normal < scheduled_end_dt < extended:
-            extended = scheduled_end_dt
+        latest_normal = min(latest_normal, scheduled_end_dt)
+        extended = min(extended, scheduled_end_dt)
     return earliest, latest_normal, extended
 
 
@@ -1689,7 +1723,21 @@ def _assert_wfh_action_allowed(
     if purpose == "check_in":
         now_local = company_now()
         earliest, latest_normal, extended = _wfh_check_in_deadlines(user, now_local)
+        scheduled_end = user.get("wfh_permitted_end_time")
+        if scheduled_end:
+            scheduled_end_dt = datetime.combine(now_local.date(), time.fromisoformat(str(scheduled_end)), tzinfo=now_local.tzinfo)
+            if earliest >= scheduled_end_dt or now_local >= scheduled_end_dt:
+                raise HTTPException(
+                    status.HTTP_403_FORBIDDEN,
+                    "Your approved permission or first-half leave ends at or after your WFH schedule end time. No WFH check-in time remains today.",
+                )
         if now_local < earliest:
+            regular_early_start = datetime.combine(now_local.date(), time.fromisoformat(str(start_time)), tzinfo=now_local.tzinfo) - timedelta(minutes=15)
+            if earliest > regular_early_start:
+                raise HTTPException(
+                    status.HTTP_403_FORBIDDEN,
+                    f"WFH check-in will be available after your approved permission or first-half leave ends at {earliest.strftime('%H:%M')}.",
+                )
             raise HTTPException(status.HTTP_403_FORBIDDEN, f"WFH check-in opens 15 minutes before your scheduled start time ({start_time}).")
         # Decided after the duplicate/leave checks below, so an approval request
         # is raised only for a genuine check-in attempt.
@@ -1952,16 +2000,117 @@ def get_my_wfh_settings(
         _assert_wfh_email_scope(authorization)
     user_id = str(user["_id"])
     record = _today_wfh_attendance(user_id)
+    face_record = wfh_face_templates_collection.find_one(
+        {"user_id": user_id}, {"created_at": 1, "photo_encrypted": 1}
+    )
+    today_iso = company_today().isoformat()
+    today_leaves = _approved_leaves_for_date(today_iso, user_id)
+    start_permission = permission_requests_collection.find_one({
+        "user_id": user_id,
+        "permission_date": today_iso,
+        "status": "approved",
+        "start_time": {"$lte": str(user.get("wfh_permitted_start_time") or "00:00")},
+        "end_time": {"$gt": str(user.get("wfh_permitted_start_time") or "00:00")},
+        "request_type": {"$exists": False},
+    })
+    effective_check_in_from = None
+    if user.get("wfh_permitted_start_time") and user.get("wfh_permitted_end_time"):
+        try:
+            effective_check_in_from = _wfh_check_in_deadlines(user, company_now())[0].strftime("%H:%M")
+        except (ValueError, TypeError, KeyError):
+            effective_check_in_from = None
+    leave_summary = []
+    for leave_item in today_leaves:
+        leave_summary.append({
+            "day_part": leave_item.get("day_part", "full_day"),
+            "leave_type": _get_leave_type_code(leave_item) or leave_item.get("leave_type", "Approved leave"),
+            "status": "approved",
+        })
+    # Resolve the actual calendar status for the WFH Permission "Today" card.
+    # Keep this read-only: it must never create or modify attendance/payroll data.
+    from app.leave import _holiday_names
+    holiday_name = _holiday_names(user, company_today(), company_today()).get(company_today())
+    holiday_detail = None
+    if holiday_name:
+        holiday_day_start = datetime.combine(company_today(), time.min, tzinfo=timezone.utc)
+        holiday_day_end = holiday_day_start + timedelta(days=1)
+        holiday_detail = holidays_collection.find_one(
+            {"holiday_date": {"$gte": holiday_day_start, "$lt": holiday_day_end},
+             "holiday_name": holiday_name},
+            {"holiday_name": 1, "holiday_type": 1, "type": 1, "holiday_date": 1},
+        ) or {}
+    today_record = attendance_collection.find_one(
+        {"user_id": user_id, "attendance_date": today_iso},
+        {"status": 1, "attendance_source": 1, "remarks": 1},
+    ) or {}
+    configured_wfh_days = {
+        str(value).strip().lower()
+        for value in (user.get("wfh_permitted_weekdays") or list(WEEKDAY_NAMES))
+        if str(value).strip().lower() in WEEKDAY_NAMES
+    }
+    today_weekday = company_today().strftime("%A").lower()
+    schedule_today = _schedule_fields_for_date(user_id, company_today())
+    today_leave = leave_summary[0] if leave_summary else None
+    record_status = str(today_record.get("status") or "").strip()
+    if holiday_name:
+        today_status = "Holiday"
+        today_reason = holiday_name
+    elif today_leave:
+        today_status = "Leave"
+        today_reason = f'{today_leave.get("leave_type", "Leave")} · {today_leave.get("day_part", "full_day").replace("_", " ").title()}'
+    elif record_status.casefold() == "weekly off" or company_today().weekday() in company_weekly_off_weekdays():
+        today_status = "Weekly Off"
+        today_reason = str(today_record.get("remarks") or "Weekly off according to the company schedule")
+    elif today_weekday not in configured_wfh_days:
+        today_status = "WFH Not Allowed"
+        today_reason = "WFH permission is not configured for this weekday."
+    elif user.get("wfh_permitted_from") and today_iso < str(user.get("wfh_permitted_from")):
+        today_status = "WFH Not Allowed"
+        today_reason = f'WFH permission starts on {user.get("wfh_permitted_from")}.'
+    elif user.get("wfh_permitted_to") and today_iso > str(user.get("wfh_permitted_to")):
+        today_status = "WFH Not Allowed"
+        today_reason = f'WFH permission ended on {user.get("wfh_permitted_to")}.'
+    else:
+        today_status = "Working Day"
+        today_reason = "WFH is permitted for this date."
+    wfh_day_summary = {
+        "date": today_iso,
+        "weekday": company_today().strftime("%A"),
+        "status": today_status,
+        "reason": today_reason,
+        "holiday": ({
+            "name": holiday_name,
+            "type": holiday_detail.get("holiday_type") or holiday_detail.get("type") or "Company Holiday",
+            "date": today_iso,
+        } if holiday_name else None),
+        "leave": today_leave,
+        "weekly_off": ({
+            "status": record_status or "Weekly Off",
+            "details": today_reason,
+            "date": today_iso,
+        } if today_status == "Weekly Off" else None),
+        "wfh_allowed": today_status == "Working Day",
+    }
     return {
         # Lets the browser align location timestamps with the server clock so a
         # wrong device clock cannot make a fresh GPS reading look outdated.
         "server_time_ms": unix_time() * 1000,
+        "attendance_date": company_today().isoformat(),
+        "organization_timezone": str(COMPANY_TZ),
         "is_wfh_enabled": user.get("is_wfh_enabled") is True,
         "wfh_company_enabled": bool(WFH_ATTENDANCE_ENABLED),
         "wfh_permitted_from": user.get("wfh_permitted_from"),
         "wfh_permitted_to": user.get("wfh_permitted_to"),
         "wfh_permitted_start_time": user.get("wfh_permitted_start_time"),
         "wfh_permitted_end_time": user.get("wfh_permitted_end_time"),
+        # The employee WFH page needs the same configured weekday schedule
+        # that HR Admin saves; without this field it incorrectly falls back
+        # to displaying every weekday as applicable.
+        "wfh_permitted_weekdays": [
+            str(day).strip().lower()
+            for day in (user.get("wfh_permitted_weekdays") or list(WEEKDAY_NAMES))
+            if str(day).strip().lower() in WEEKDAY_NAMES
+        ],
         "home_location_configured": (
             user.get("home_latitude") is not None
             and user.get("home_longitude") is not None
@@ -1969,17 +2118,30 @@ def get_my_wfh_settings(
         "location_registration_required": bool(user.get("wfh_location_registration_required", False)) or user.get("home_latitude") is None or user.get("home_longitude") is None,
         "home_location_accuracy_meters": user.get("home_location_accuracy_meters"),
         "home_location_updated_at": _utc_iso(user.get("home_location_updated_at")),
+        "home_location_registered": (user.get("home_latitude") is not None and user.get("home_longitude") is not None and not bool(user.get("wfh_location_registration_required", False))),
+        "home_location_registration_method": user.get("home_location_verification_method"),
         "allowed_radius": user.get("allowed_radius", 100),
         "approved_locations": [],
         "max_location_accuracy_meters": _configured_wfh_accuracy_limit(),
         "max_location_age_seconds": _configured_wfh_location_max_age_seconds(),
-        "face_registered": _face_is_registered(user_id),
+        "face_registered": face_record is not None,
+        "face_registration_details": {
+            "registered_at": _utc_iso(face_record.get("created_at")) if face_record else None,
+            "photograph_available": bool(face_record and face_record.get("photo_encrypted")),
+        },
         "attendance": (
             _to_response(record, user)
             if record and record.get("attendance_source") == "WFH_FACE_GPS"
             else None
         ),
         "attendance_already_marked": record is not None,
+        "approved_leaves_today": leave_summary,
+        "wfh_day": wfh_day_summary,
+        "approved_start_permission": ({
+            "start_time": start_permission.get("start_time"),
+            "end_time": start_permission.get("end_time"),
+        } if start_permission else None),
+        "effective_check_in_from": effective_check_in_from,
         "wfh_breaks": (record or {}).get("wfh_breaks", []),
         "late_check_in_permission": _wfh_late_check_in_status(user),
     }
@@ -2718,7 +2880,9 @@ def verify_wfh_location(
     _ensure_wfh_attendance_enabled()
     user = _require_wfh_employee(authorization)
     _assert_wfh_email_scope(authorization, payload.purpose)
-    _assert_wfh_action_allowed(user, payload.purpose)
+    # This is a read-only readiness check, not an attendance action. Allow
+    # employees to verify their approved location before the check-in window;
+    # the actual check-in endpoint still enforces all date/time/attendance rules.
     distance, radius, location_name, approved_latitude, approved_longitude, location_id = _validate_wfh_location(user, payload)
     return {
         "verified": True,
@@ -2773,17 +2937,17 @@ def create_wfh_face_challenge(
                 "Face registration is required before WFH attendance can be taken.",
             )
 
-    turn = secrets.choice(("turn_left", "turn_right"))
-    actions = list(
-        secrets.choice(
-            (
-                ("blink", turn),
-                (turn, "blink"),
-            )
-        )
+    # Registration establishes a richer template with all three movements.
+    # Attendance verification asks for only one quick, server-selected action.
+    actions = (
+        ["blink", "turn_left", "turn_right"]
+        if payload.purpose == "register"
+        else [secrets.choice(("blink", "turn_left", "turn_right"))]
     )
     challenge_id = secrets.token_urlsafe(32)
-    expires_at = datetime.now(timezone.utc) + timedelta(minutes=2)
+    # Give employees enough time to position their face and complete the
+    # blink/head-turn instructions, especially on slower mobile devices.
+    expires_at = datetime.now(timezone.utc) + timedelta(minutes=5)
     wfh_liveness_challenges_collection.insert_one(
         {
             "challenge_id": challenge_id,
@@ -2847,12 +3011,12 @@ def _decode_and_verify_face(
 ) -> list[float] | None:
     try:
         frames = decode_frames(encoded_frames)
-        if actions not in (
-            ["blink", "turn_left"],
-            ["blink", "turn_right"],
-            ["turn_left", "blink"],
-            ["turn_right", "blink"],
-        ):
+        valid_registration = actions == ["blink", "turn_left", "turn_right"]
+        valid_verification = (
+            (len(actions) == 1 and actions[0] in {"blink", "turn_left", "turn_right"})
+            or actions in (["blink", "turn_left"], ["blink", "turn_right"], ["turn_left", "blink"], ["turn_right", "blink"])
+        )
+        if not (valid_registration or valid_verification):
             raise RuntimeError("The camera liveness challenge is invalid.")
         if user_id:
             template = wfh_face_templates_collection.find_one(
@@ -4210,9 +4374,9 @@ def get_historical_attendance_audit_history(
         if isinstance(modified_at_value, datetime):
             if modified_at_value.tzinfo is None:
                 modified_at_value = modified_at_value.replace(tzinfo=timezone.utc)
-            modified_at_ist = modified_at_value.astimezone(ZoneInfo("Asia/Kolkata")).strftime("%d %b %Y, %I:%M:%S %p IST")
+            modified_at_org = modified_at_value.astimezone(COMPANY_TZ).strftime("%d %b %Y, %I:%M:%S %p %Z")
         else:
-            modified_at_ist = ""
+            modified_at_org = ""
         result.append({
             "id": str(row.get("_id")),
             "changes": changes,
@@ -4222,7 +4386,7 @@ def get_historical_attendance_audit_history(
             # Stored as UTC (``datetime.now(timezone.utc)``) but PyMongo returns
             # it naive. Send an explicit offset so clients convert it exactly once.
             "modified_at": _utc_iso(row.get("modified_at")),
-            "modified_at_ist": modified_at_ist,
+            "modified_at_ist": modified_at_org,
         })
     return result
 
@@ -4814,9 +4978,8 @@ def modify_historical_attendance(
         "timestamp": now,
     })
     try:
-        from app.notifications import create_system_notification
-        from zoneinfo import ZoneInfo
-        modified_at_ist = now.astimezone(ZoneInfo("Asia/Kolkata")).strftime("%d-%m-%Y %I:%M:%S %p IST")
+        modified_at_org = now.astimezone(COMPANY_TZ).strftime("%d %b %Y, %I:%M %p %Z")
+        modified_at_org = modified_at_org.replace(" AM ", " am ").replace(" PM ", " pm ")
         def display(value):
             if value is None or value == "":
                 return "—"
@@ -4827,13 +4990,33 @@ def modify_historical_attendance(
             f"{field.replace('_', ' ').title()}: {display(pair['before'])} → {display(pair['after'])}"
             for field, pair in changes.items()
         )
-        create_system_notification(
-            title="Historical Attendance Modified",
-            message=f"Hello {employee.get('name', 'Employee')}, your attendance for {selected.isoformat()} was modified by {actor_name}.\n{details}\nReason: {payload.modification_reason.strip()}\nModified at: {modified_at_ist}",
-            validity=timedelta(days=90),
-            event_key=f"attendance-historical-modify:{modification_id}",
-            user_ids=[payload.user_id],
-        )
+        # Historical attendance modifications are delivered only to the
+        # Leave Management inbox, not the global notification bell.
+        leave_inbox = db["leave_notifications"]
+        event_key = f"attendance-historical-modify:{modification_id}"
+        if not leave_inbox.find_one({"event_key": event_key}, {"_id": 1}):
+            sequence = db["notification_sequences"].find_one_and_update(
+                {"_id": "leave_notification"}, {"$inc": {"value": 1}},
+                upsert=True, return_document=ReturnDocument.AFTER,
+            )
+            leave_inbox.insert_one({
+                "leave_notification_id": f"L{int(sequence['value']):03d}",
+                "recipient_user_id": payload.user_id,
+                "employee_name": employee.get("name"),
+                "employee_id": employee.get("employee_id"),
+                "leave_request_id": None,
+                "related_user_id": payload.user_id,
+                "related_user_name": employee.get("name"),
+                "approver_user_id": str(actor["_id"]),
+                "approver_name": actor_name,
+                "notification_type": "attendance",
+                "title": "Historical Attendance Modified",
+                "message": f"Hello {employee.get('name', 'Employee')}, your attendance for {selected.strftime('%d %b %Y')} was modified by {actor_name}.\n{details}\nReason: {payload.modification_reason.strip()}\nModified at: {modified_at_org}",
+                "event_key": event_key,
+                "is_read": False, "is_starred": False, "is_deleted": False,
+                "created_at": now, "expires_at": now + timedelta(days=90),
+                "read_at": None, "deleted_at": None,
+            })
     except Exception:
         logger.exception("Historical attendance saved and audited, but employee notification failed for %s %s", payload.user_id, selected.isoformat())
     if payroll_status == "Calculated" and employee_id:
@@ -4926,15 +5109,9 @@ def get_my_attendance(
     response_rows = []
     for record in records:
         row = _to_response(record, user)
-        # Empty punch pairs are Not Marked in the employee-facing attendance view.
-        # This also normalizes legacy auto-generated Absent rows without altering
-        # explicit attendance records in the database.
-        if (
-            not row.get("check_in_time") and not row.get("check_out_time")
-            and str(row.get("status") or "").casefold() == "absent"
-            and not is_wfh_auto_absent(record)
-        ):
-            row["status"] = "Not Marked"
+        # A stored Absent status is authoritative even when the employee has no
+        # punches (for example, an HR-approved correction). Not Marked is used
+        # only when no attendance record exists for the date.
         response_rows.append(row)
     return response_rows
 
@@ -6599,12 +6776,9 @@ def _complete_monthly_report(user_id: str, employee: dict[str, Any], year: int, 
             effective_break_details = "\n".join(break_lines) if break_lines else "No break intervals recorded"
         resolved_status = status_text
         protected_statuses = {"holiday", "weekly off", "leave", "medical leave", "not applicable", "before joining"}
-        auto_absent = is_wfh_auto_absent(record)
-        if not check_in and not check_out and status_text.casefold() == "absent" and not auto_absent:
-            resolved_status = "Not Marked"
-            half_day["first_half_status"] = "Not Marked"
-            half_day["second_half_status"] = "Not Marked"
-        if status_text.casefold() not in protected_statuses and not (not check_in and not check_out and status_text.casefold() == "absent" and not auto_absent):
+        # Preserve a persisted Absent result regardless of punch availability.
+        # Dates without a stored attendance record are already resolved as Not Marked.
+        if status_text.casefold() not in protected_statuses:
             _status_override = half_day_status_override(
                 half_day,
                 total_duration_minutes=total_duration_minutes,
@@ -6615,9 +6789,8 @@ def _complete_monthly_report(user_id: str, employee: dict[str, Any], year: int, 
             )
             if _status_override:
                 resolved_status = _status_override
-            # No punches means Not Marked, not Absent. Absent is assigned only
-            # when a completed attendance interval falls below the half-day threshold
-            # or an explicit HR/admin attendance record already says Absent.
+            # No record means Not Marked. A persisted Absent status remains
+            # authoritative when no punches are expected for that decision.
         rows.append({
             **{key: value for key, value in base.items() if key not in {"status"}},
             **schedule,

@@ -1,3 +1,4 @@
+import { getOrganizationTimezone } from "../services/organizationTime.js";
 import { HRONE_API_BASE } from "../config/api.js";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import AttendanceDayBreakdown from "../components/AttendanceDayBreakdown";
@@ -26,7 +27,7 @@ const formatLocalDateTime = (value) => {
   const parsed = new Date(value);
   if (Number.isNaN(parsed.getTime())) return "—";
   return new Intl.DateTimeFormat("en-IN", {
-    timeZone: "Asia/Kolkata",
+    timeZone: getOrganizationTimezone(),
     hour: "2-digit",
     minute: "2-digit",
     hour12: true,
@@ -495,7 +496,7 @@ function UserAttendance({ session }) {
                         <tr key={record.attendance_date}>
                           <td className="text-nowrap">
                             {new Date(`${record.attendance_date}T00:00:00`).toLocaleDateString("en-IN", {
-                              timeZone: "Asia/Kolkata", day: "2-digit", month: "short", year: "numeric",
+                              timeZone: getOrganizationTimezone(), day: "2-digit", month: "short", year: "numeric",
                             })}
                             {record.has_attendance_issue && <span className="ms-2 text-warning fw-bold" title={(record.attendance_issue_details || []).join(", ")} aria-label="Attendance issue">⚠</span>}
                           </td>

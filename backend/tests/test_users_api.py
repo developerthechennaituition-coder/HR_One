@@ -356,7 +356,7 @@ class UserApiTests(unittest.TestCase):
             login_user(UserLoginPayload(work_email=self.payload.work_email, password="secret"))
 
         self.assertEqual(context.exception.status_code, 401)
-        self.assertEqual(context.exception.detail, "Invalid email or password")
+        self.assertEqual(context.exception.detail["code"], "INVALID_CREDENTIALS")
 
     @patch("app.main.users_collection")
     def test_login_returns_active_user(self, collection):
@@ -379,7 +379,7 @@ class UserApiTests(unittest.TestCase):
         self.assertNotIn("password_hash", response["user"])
 
     @patch("app.main.users_collection")
-    def test_fifth_failed_login_locks_user_for_fifteen_minutes(self, collection):
+    def test_fifth_failed_login_locks_user_for_five_minutes(self, collection):
         collection.find_one.return_value = {
             "_id": self.user_id,
             "work_email": str(self.payload.work_email),
@@ -392,10 +392,12 @@ class UserApiTests(unittest.TestCase):
             login_user(UserLoginPayload(work_email=self.payload.work_email, password="wrong"))
 
         self.assertEqual(context.exception.status_code, 401)
-        self.assertEqual(context.exception.detail, "Invalid email or password")
+        self.assertEqual(context.exception.detail["code"], "ACCOUNT_LOCKED")
         update = collection.update_one.call_args.args[1]["$set"]
         self.assertEqual(update["failed_attempts"], 5)
         self.assertIn("locked_until", update)
+        self.assertLessEqual(update["locked_until"], datetime.now(timezone.utc) + timedelta(minutes=5, seconds=2))
+        self.assertGreater(update["locked_until"], datetime.now(timezone.utc) + timedelta(minutes=4, seconds=50))
 
     def test_step_nine_routes_are_registered(self):
         routes = {(route.path, method) for route in app.routes for method in (route.methods or set())}

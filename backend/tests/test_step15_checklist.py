@@ -114,7 +114,7 @@ class Step15ChecklistTests(unittest.TestCase):
             login_user(UserLoginPayload(work_email=self.payload.work_email, password="secret"))
 
         self.assertEqual(context.exception.status_code, 401)
-        self.assertEqual(context.exception.detail, "Invalid email or password")
+        self.assertEqual(context.exception.detail["code"], "INVALID_CREDENTIALS")
 
     @patch("app.main.users_collection")
     def test_m01_t09_valid_user_login_returns_protected_session(self, collection):
@@ -133,10 +133,10 @@ class Step15ChecklistTests(unittest.TestCase):
         with self.assertRaises(HTTPException) as context:
             login_user(UserLoginPayload(work_email=self.payload.work_email, password="wrong"))
 
-        self.assertEqual(context.exception.detail, "Invalid email or password")
+        self.assertEqual(context.exception.detail["code"], "INVALID_CREDENTIALS")
 
     @patch("app.main.users_collection")
-    def test_m01_t11_five_failures_lock_for_fifteen_minutes(self, collection):
+    def test_m01_t11_five_failures_lock_for_five_minutes(self, collection):
         collection.find_one.return_value = {"_id": self.user_id, "is_active": True, "failed_attempts": 4, "password_hash": hash_password("secret")}
 
         with self.assertRaises(HTTPException):
@@ -144,7 +144,8 @@ class Step15ChecklistTests(unittest.TestCase):
 
         update = collection.update_one.call_args.args[1]["$set"]
         self.assertEqual(update["failed_attempts"], 5)
-        self.assertGreater(update["locked_until"], datetime.now(timezone.utc) + timedelta(minutes=14))
+        self.assertGreater(update["locked_until"], datetime.now(timezone.utc) + timedelta(minutes=4, seconds=50))
+        self.assertLessEqual(update["locked_until"], datetime.now(timezone.utc) + timedelta(minutes=5, seconds=2))
 
     def test_m01_t12_password_is_not_in_response(self):
         response = serialize_user({"_id": self.user_id, "name": "Anand", "password": "plain", "password_hash": "hash"})

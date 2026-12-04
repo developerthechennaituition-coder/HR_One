@@ -1,3 +1,4 @@
+import { getOrganizationTimezone } from "../services/organizationTime.js";
 import { HRONE_API_BASE } from "../config/api.js";
 import { parseInstant } from "../services/attendanceHistoryFormat.js";
 import { useCallback, useEffect, useState } from "react";
@@ -10,7 +11,7 @@ const ESSL_API_URL = `${API_BASE_URL}/api/attendance/essl`;
 
 const todayInIndia = () => {
   const parts = new Intl.DateTimeFormat("en-CA", {
-    timeZone: "Asia/Kolkata",
+    timeZone: getOrganizationTimezone(),
     year: "numeric",
     month: "2-digit",
     day: "2-digit",
@@ -40,7 +41,7 @@ const emptyConfig = {
 function formatDateTime(value) {
   if (!value) return "—";
   return (parseInstant(value) || new Date(value)).toLocaleString("en-IN", {
-    timeZone: "Asia/Kolkata",
+    timeZone: getOrganizationTimezone(),
   });
 }
 
@@ -526,7 +527,7 @@ function EsslAdminSettings({ session }) {
             </button>
           </div>
           <small className="text-muted d-block mt-2">
-            Response field paths are configured from your ESSL API's actual JSON schema. The endpoint must return the requested punches in one JSON response; pagination is not auto-followed. Naive timestamps are treated as Asia/Kolkata.
+            Response field paths are configured from your ESSL API's actual JSON schema. The endpoint must return the requested punches in one JSON response; pagination is not auto-followed. Naive timestamps are interpreted in the configured organization timezone.
           </small>
         </form>
 
@@ -618,7 +619,7 @@ function EsslAdminSettings({ session }) {
               <input id="essl-attendance-file" className="form-control" type="file" accept=".csv,.xls,.xlsx"
                 onChange={(event) => { setImportFile(event.target.files?.[0] || null); setImportSummary(null); setImportPreview(null); }}
               />
-              <div className="form-text">Maximum 15 MB. Supports ESSL reports with repeated daily headings and up to five IN/OUT pairs.</div>
+              <div className="form-text">Maximum 15 MB. Supports ESSL/eTimeTrackLite .xls, .xlsx and .csv reports, including Daily Attendance Report (In Out Duration Report). For this format, HRMS reads Attendance Date, Emp Code, Name and Punch Records; only explicit in(bio) and out(bio) events are imported. In/Out Duration columns are not used to create punches. Existing ESSL raw-punch exports and daily IN/OUT-column reports remain supported.</div>
             </div>
             <div className="col-md-4">
               <button type="button" className="btn btn-outline-primary w-100" disabled={!importFile || importing}

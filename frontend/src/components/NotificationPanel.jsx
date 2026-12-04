@@ -1,3 +1,4 @@
+import { getOrganizationTimezone } from "../services/organizationTime.js";
 import { useEffect, useState } from "react";
 import { parseInstant } from "../services/attendanceHistoryFormat.js";
 
@@ -7,8 +8,16 @@ import {
   acknowledgeNotification,
   deleteNotification,
   getUnreadNotificationCount,
+  acknowledgeBirthdayReminder,
 } from "../services/notificationApi";
 
+function displayNotificationMessage(value) {
+  if (value == null) return "";
+  return String(value)
+    // Older notifications stored the two-character escape sequence instead of line feeds.
+    .replace(/\\r\\n/g, "\n")
+    .replace(/\\n/g, "\n");
+}
 function NotificationPanel({
   user = {},
   onClose,
@@ -40,7 +49,7 @@ function NotificationPanel({
       return "-";
     }
 
-    return date.toLocaleString("en-IN", { timeZone: "Asia/Kolkata", dateStyle: "medium", timeStyle: "short" });
+    return date.toLocaleString("en-IN", { timeZone: getOrganizationTimezone(), dateStyle: "medium", timeStyle: "short" });
   };
 
   /**
@@ -144,6 +153,21 @@ function NotificationPanel({
         err.message ||
           "Unable to view notification."
       );
+    } finally {
+      setProcessingId(null);
+    }
+  };
+
+  const handleBirthdayNoted = async (notification) => {
+    if (!notification.birthday_event_id) return;
+    try {
+      setProcessingId(notification.id);
+      await acknowledgeBirthdayReminder(notification.birthday_event_id);
+      setNotifications((current) => current.map((item) =>
+        item.id === notification.id ? { ...item, birthday_noted: true } : item
+      ));
+    } catch (err) {
+      alert(err.message || "Unable to acknowledge birthday reminder.");
     } finally {
       setProcessingId(null);
     }
@@ -539,9 +563,35 @@ function NotificationPanel({
                       </div>
 
                       {/* Message */}
-                      <div className="mt-2">
-                        {notification.message}
+                      <div
+                        className={`mt-2 ${["BIRTHDAY_ANNOUNCEMENT", "BIRTHDAY_PERSONAL_GREETING"].includes(notification.notification_type) ? "rounded-3 p-3" : ""}`}
+                        style={{
+                          whiteSpace: "pre-line",
+                          overflowWrap: "anywhere",
+                          wordBreak: "normal",
+                          lineHeight: 1.55,
+                          background: ["BIRTHDAY_ANNOUNCEMENT", "BIRTHDAY_PERSONAL_GREETING"].includes(notification.notification_type) ? "linear-gradient(135deg, #fff7e8, #fff0f5)" : undefined,
+                          border: ["BIRTHDAY_ANNOUNCEMENT", "BIRTHDAY_PERSONAL_GREETING"].includes(notification.notification_type) ? "1px solid #f4d8b8" : undefined,
+                        }}
+                      >
+                        {notification.notification_type === "BIRTHDAY_ANNOUNCEMENT" && <div className="fw-bold mb-2">🎂 Birthday Celebration 🎉</div>}
+                        {displayNotificationMessage(notification.message)}
                       </div>
+
+                      {notification.notification_type === "BIRTHDAY_REMINDER" && notification.birthday_event_id && (
+                        <div className="mt-3">
+                          <button
+                            type="button"
+                            className={`btn btn-sm ${notification.birthday_noted ? "btn-outline-success" : "btn-primary"}`}
+                            disabled={isProcessing || notification.birthday_noted}
+                            onClick={() => handleBirthdayNoted(notification)}
+                          >
+                            <i className={`bi ${notification.birthday_noted ? "bi-check-circle" : "bi-check2-circle"} me-1`} />
+                            {notification.birthday_noted ? "Birthday Noted" : "Birthday Noted"}
+                          </button>
+                          <div className="small text-muted mt-1">Acknowledgement applies only to your account.</div>
+                        </div>
+                      )}
 
                       {/* Dates */}
                       <div className="small text-muted mt-2">

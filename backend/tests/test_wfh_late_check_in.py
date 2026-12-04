@@ -37,7 +37,15 @@ class WfhLateCheckInPermissionTests(unittest.TestCase):
             patcher.start()
             self.addCleanup(patcher.stop)
         self.requests = MagicMock()
-        self.requests.find_one.return_value = None
+        self.normal_permission = None
+        self.late_permission = None
+        def find_permission(query):
+            if query.get("request_type") == {"$exists": False}:
+                return self.normal_permission
+            if query.get("request_type") == WFH_LATE_CHECK_IN_REQUEST_TYPE:
+                return self.late_permission
+            return None
+        self.requests.find_one.side_effect = find_permission
         self.requests.insert_one.return_value = MagicMock(inserted_id=ObjectId())
         self.users = MagicMock()
         self.users.find_one.return_value = self.manager
@@ -67,7 +75,6 @@ class WfhLateCheckInPermissionTests(unittest.TestCase):
     def test_check_in_within_normal_window_is_unchanged(self):
         self.check_in_at(at(9, 30))
         self.check_in_at(at(10, 0))
-        self.requests.find_one.assert_not_called()
         self.requests.insert_one.assert_not_called()
         self.notify.assert_not_called()
 
@@ -98,7 +105,7 @@ class WfhLateCheckInPermissionTests(unittest.TestCase):
         self.assertEqual(request_id, str(self.requests.insert_one.return_value.inserted_id))
 
     def test_repeated_attempt_with_pending_request_does_not_duplicate(self):
-        self.requests.find_one.return_value = {"_id": ObjectId(), "status": "pending", "end_time": "12:00"}
+        self.late_permission = {"_id": ObjectId(), "status": "pending", "end_time": "12:00", "request_type": WFH_LATE_CHECK_IN_REQUEST_TYPE}
 
         detail = self.assert_blocked(at(10, 40))
 
@@ -115,7 +122,7 @@ class WfhLateCheckInPermissionTests(unittest.TestCase):
         self.notify.assert_not_called()
 
     def test_approved_request_allows_check_in_until_extended_deadline(self):
-        self.requests.find_one.return_value = {"_id": ObjectId(), "status": "approved", "end_time": "12:00"}
+        self.late_permission = {"_id": ObjectId(), "status": "approved", "end_time": "12:00", "request_type": WFH_LATE_CHECK_IN_REQUEST_TYPE}
 
         self.check_in_at(at(11, 59))
         self.check_in_at(at(12, 0))
@@ -125,7 +132,7 @@ class WfhLateCheckInPermissionTests(unittest.TestCase):
         self.requests.insert_one.assert_not_called()
 
     def test_rejected_request_keeps_check_in_blocked(self):
-        self.requests.find_one.return_value = {"_id": ObjectId(), "status": "rejected", "end_time": "12:00"}
+        self.late_permission = {"_id": ObjectId(), "status": "rejected", "end_time": "12:00", "request_type": WFH_LATE_CHECK_IN_REQUEST_TYPE}
 
         detail = self.assert_blocked(at(10, 30))
 
@@ -134,8 +141,10 @@ class WfhLateCheckInPermissionTests(unittest.TestCase):
 
     def test_approval_for_another_date_is_not_accepted(self):
         def find_one(query):
-            if query.get("permission_date") == "2026-10-26":
-                return {"_id": ObjectId(), "status": "approved", "end_time": "12:00"}
+            if query.get("request_type") == {"$exists": False}:
+                return None
+            if query.get("request_type") == WFH_LATE_CHECK_IN_REQUEST_TYPE and query.get("permission_date") == "2026-10-26":
+                return {"_id": ObjectId(), "status": "approved", "end_time": "12:00", "request_type": WFH_LATE_CHECK_IN_REQUEST_TYPE}
             return None
 
         self.requests.find_one.side_effect = find_one
@@ -201,8 +210,24 @@ class WfhLateCheckInPermissionTests(unittest.TestCase):
         _, _, capped = attendance._wfh_check_in_deadlines(self.user, at(15, 0))
         self.assertEqual(capped.strftime("%H:%M"), "15:30")
 
+    def test_approved_permission_covering_wfh_start_moves_check_in_window_to_permission_end(self):
+        self.normal_permission = {"_id": ObjectId(), "status": "approved", "start_time": "09:00", "end_time": "11:00"}
+        _, normal, extended = attendance._wfh_check_in_deadlines(self.user, at(11, 30))
+        self.assertEqual((normal.strftime("%H:%M"), extended.strftime("%H:%M")), ("12:00", "14:00"))
+        self.check_in_at(at(11, 30))
+        self.requests.insert_one.assert_not_called()
+
+    def test_approved_first_half_leave_moves_check_in_window_to_half_day_end(self):
+        with patch.object(attendance, "_approved_leaves_for_date", return_value=[{"day_part": "first_half"}]), patch.object(
+            attendance, "_schedule_fields_for_date", return_value={"half_day_working_duration": 270}
+        ):
+            _, normal, extended = attendance._wfh_check_in_deadlines(self.user, at(13, 30))
+            self.assertEqual((normal.strftime("%H:%M"), extended.strftime("%H:%M")), ("14:30", "16:30"))
+            self.check_in_at(at(13, 30))
+        self.requests.insert_one.assert_not_called()
+
     def test_status_reports_pending_request_for_employee_page(self):
-        self.requests.find_one.return_value = {"_id": ObjectId(), "status": "pending", "end_time": "12:00"}
+        self.late_permission = {"_id": ObjectId(), "status": "pending", "end_time": "12:00", "request_type": WFH_LATE_CHECK_IN_REQUEST_TYPE}
         with patch.object(attendance, "company_now", return_value=at(10, 30)):
             state = attendance._wfh_late_check_in_status(self.user)
 

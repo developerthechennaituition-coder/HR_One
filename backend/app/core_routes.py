@@ -12,7 +12,6 @@ import threading
 import hashlib
 import re
 from datetime import date, datetime, timedelta, timezone
-from zoneinfo import ZoneInfo
 
 from bson import ObjectId
 from fastapi import APIRouter, Depends, FastAPI, Header, HTTPException, Query, Request, status
@@ -72,7 +71,7 @@ from app.db.mongodb import (
 
 router = APIRouter()
 logger = logging.getLogger(__name__)
-ORGANIZATION_TIMEZONE = ZoneInfo(os.getenv("ORG_TIMEZONE", "Asia/Kolkata"))
+from app.timezone import ORG_TIMEZONE as ORGANIZATION_TIMEZONE, ORG_TIMEZONE_NAME
 
 def log_event(message: str):
     """Write important HRMS events with a local timestamp for operational tracing."""
@@ -1580,12 +1579,18 @@ def get_user(user_id: str):
 def update_user(user_id: str, payload: UserPayload):
     object_id = parse_object_id(user_id, "user")
     validate_unique_user_fields(payload, object_id)
+    existing_user = users_collection.find_one({"_id": object_id}, {"employee_id": 1})
+    if existing_user is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="User not found")
     now = datetime.now(timezone.utc)
+    update_values = payload.model_dump()
+    # Employee IDs are immutable through normal User Management updates.
+    update_values["employee_id"] = existing_user.get("employee_id", "")
     try:
         result = users_collection.update_one(
             {"_id": object_id},
             {"$set": {
-                **payload.model_dump(),
+                **update_values,
                 "work_email": str(payload.work_email).strip().lower(),
                 "role_id": payload.role.lower().replace(" ", "_"),
                 "updated_at": now,
@@ -1645,23 +1650,82 @@ def login_user(payload: UserLoginPayload):
     })
     if user is None:
         log_event(f"Login failed: identifier={identifier}")
-        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid email or password")
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail={
+                "code": "INVALID_CREDENTIALS",
+                "message": "The Work Email, Employee ID or password is incorrect. Check your details and try again.",
+            },
+        )
     if not user.get("is_active", False):
         log_event(f"Login denied for inactive user: identifier={identifier}")
-        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid email or password")
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail={
+                "code": "INVALID_CREDENTIALS",
+                "message": "The Work Email, Employee ID or password is incorrect. Check your details and try again.",
+            },
+        )
     now = datetime.now(timezone.utc)
     locked_until = user.get("locked_until")
+    # Older MongoDB records may contain timezone-naive UTC datetimes, while
+    # current timestamps are timezone-aware. Normalize legacy values before
+    # comparing them so a stale lock cannot crash the login endpoint.
+    if isinstance(locked_until, datetime) and locked_until.tzinfo is None:
+        locked_until = locked_until.replace(tzinfo=timezone.utc)
     if locked_until and locked_until > now:
+        # Shorten any lock created by the previous 15-minute policy so an
+        # already-locked account is not forced to wait longer than 5 minutes
+        # after this policy is deployed.
+        maximum_remaining_lock = now + timedelta(minutes=5)
+        if locked_until > maximum_remaining_lock:
+            locked_until = maximum_remaining_lock
+            users_collection.update_one(
+                {"_id": user["_id"]},
+                {"$set": {"locked_until": locked_until}},
+            )
         log_event(f"Login denied for locked user: identifier={identifier}")
-        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid email or password")
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail={
+                "code": "ACCOUNT_LOCKED",
+                "message": "Your account is temporarily locked after 5 unsuccessful sign-in attempts.",
+                "locked_until": locked_until.isoformat(),
+            },
+        )
+
+    # Start a fresh five-attempt cycle after the previous lock has expired.
+    if locked_until:
+        users_collection.update_one(
+            {"_id": user["_id"]},
+            {"$set": {"failed_attempts": 0}, "$unset": {"locked_until": ""}},
+        )
+        user["failed_attempts"] = 0
+
     if not verify_password(payload.password, user.get("password_hash")):
-        failed_attempts = user.get("failed_attempts", 0) + 1
+        failed_attempts = int(user.get("failed_attempts", 0) or 0) + 1
         update_fields = {"failed_attempts": failed_attempts}
         if failed_attempts >= 5:
-            update_fields["locked_until"] = now + timedelta(minutes=15)
+            locked_until = now + timedelta(minutes=5)
+            update_fields["locked_until"] = locked_until
         users_collection.update_one({"_id": user["_id"]}, {"$set": update_fields})
         log_event(f"Login failed: identifier={identifier}, failed_attempts={failed_attempts}")
-        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid email or password")
+        if failed_attempts >= 5:
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail={
+                    "code": "ACCOUNT_LOCKED",
+                    "message": "Your account has been locked after 5 unsuccessful sign-in attempts.",
+                    "locked_until": locked_until.isoformat(),
+                },
+            )
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail={
+                "code": "INVALID_CREDENTIALS",
+                "message": "The Work Email, Employee ID or password is incorrect. Check your details and try again.",
+            },
+        )
     users_collection.update_one(
         {"_id": user["_id"]},
         {
@@ -2166,7 +2230,7 @@ def _holiday_day(value) -> date:
 
 
 def _ist_stamp() -> str:
-    return datetime.now(ORGANIZATION_TIMEZONE).strftime("%d %b %Y, %I:%M %p IST")
+    return datetime.now(ORGANIZATION_TIMEZONE).strftime("%d %b %Y, %I:%M %p %Z")
 
 
 def _notify_calendar_employees(calendar: dict, title: str, message: str, event_key: str, days: int = 14, user_ids: list[str] | None = None) -> None:
@@ -2958,9 +3022,15 @@ def get_employee(employee_id: str):
 def update_employee(employee_id: str, payload: EmployeePayload):
     object_id = parse_employee_id(employee_id)
     now = datetime.now(timezone.utc)
+    existing_employee = employees_collection.find_one({"_id": object_id, "is_active": True}, {"employee_id": 1})
+    if existing_employee is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Employee not found")
+    update_values = payload.model_dump()
+    # Employee ID is immutable through normal Employee Master updates.
+    update_values["employee_id"] = existing_employee.get("employee_id", "")
     result = employees_collection.update_one(
         {"_id": object_id, "is_active": True},
-        {"$set": {**payload.model_dump(), "updated_at": now}},
+        {"$set": {**update_values, "updated_at": now}},
     )
     if result.matched_count == 0:
         raise HTTPException(

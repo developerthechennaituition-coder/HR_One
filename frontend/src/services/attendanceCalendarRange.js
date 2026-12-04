@@ -1,8 +1,9 @@
+import { getOrganizationTimezone } from "./organizationTime.js";
 // Shared date rules for the attendance calendars (My Attendance, Profile,
 // Team Member Details). The calendar covers the employee's joining date
 // through today + 89 days (a 90-day forward window); dates after today are
 // shown for holidays/leave but never selectable for attendance actions.
-// All dates are ISO "YYYY-MM-DD" strings in company time (Asia/Kolkata).
+// All dates are ISO "YYYY-MM-DD" strings in configured organization time.
 
 export const CALENDAR_FORWARD_DAYS = 89;
 
@@ -12,7 +13,7 @@ const ISO_DATE = /^\d{4}-\d{2}-\d{2}$/;
 
 export function companyToday() {
   const parts = new Intl.DateTimeFormat("en-CA", {
-    timeZone: "Asia/Kolkata", year: "numeric", month: "2-digit", day: "2-digit",
+    timeZone: getOrganizationTimezone(), year: "numeric", month: "2-digit", day: "2-digit",
   }).formatToParts(new Date());
   const values = Object.fromEntries(parts.map(({ type, value }) => [type, value]));
   return `${values.year}-${values.month}-${values.day}`;

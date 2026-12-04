@@ -104,6 +104,7 @@ function WeeklyOffSelection({ user }) {
 
   const toggleDate = (item) => {
     setError("");
+    if (!item.can_select || ["Leave", "Casual Leave", "Medical Leave", "Holiday"].includes(String(item.current_status || ""))) return;
     if (selectedDates.includes(item.attendance_date)) {
       setSelectedDates(selectedDates.filter((value) => value !== item.attendance_date));
       return;
@@ -238,7 +239,8 @@ function WeeklyOffSelection({ user }) {
                     const checked = selectedDates.includes(item.attendance_date);
                     const remaining = monthEntitlements.get(item.period)?.remaining || 0;
                     const monthlyLimitReached = !checked && (selectedPerMonth[item.period] || 0) >= remaining;
-                    const disabled = !item.can_select || (monthlyLimitReached && remaining > 0) || submitting;
+                    const leaveDate = ["Leave", "Casual Leave", "Medical Leave"].includes(String(item.current_status || ""));
+                    const disabled = !item.can_select || leaveDate || (monthlyLimitReached && remaining > 0) || submitting;
                     return (
                       <div className="col-12 col-sm-6 col-lg-4" key={item.attendance_date}>
                         <label className={`border rounded p-3 h-100 d-flex gap-2 align-items-start ${disabled ? "bg-light text-muted" : "cursor-pointer"}`}>
@@ -254,7 +256,8 @@ function WeeklyOffSelection({ user }) {
                             <span className="fw-semibold d-block">{dateLabel(item.attendance_date)}</span>
                             <span className="small d-block">Attendance: {item.current_status}</span>
                             {item.can_select && <span className="small text-warning-emphasis d-block">{item.approval_reason ? "Requires HR Admin approval" : "Requires Reporting Manager approval"}</span>}
-                            {!item.can_select && <span className="small text-danger d-block">{item.reason}</span>}
+                            {leaveDate && <span className="small text-danger d-block">Leave – Not Selectable</span>}
+                            {!item.can_select && !leaveDate && <span className="small text-danger d-block">{item.is_holiday ? `Company Holiday – Not Selectable${item.holiday_name ? `: ${item.holiday_name}` : ""}` : item.reason}</span>}
                           </span>
                         </label>
                       </div>
@@ -265,7 +268,7 @@ function WeeklyOffSelection({ user }) {
                   <button type="submit" className="btn btn-primary" disabled={submitting || selectedDates.length === 0}>
                     {submitting ? <><span className="spinner-border spinner-border-sm me-2" role="status" />Saving...</> : "Save Weekly Off dates"}
                   </button>
-                  <span className="small text-muted">Normal Weekly Off requests require Reporting Manager approval. Weekly Off requests selected one day before or after an approved holiday require HR Admin approval. Cancellation requests must be approved by the person who originally approved the Weekly Off.</span>
+                  <span className="small text-muted">Normal Weekly Off requests go to the Reporting Manager. HR Admin approval is required for dates immediately before or after an approved holiday, an already recorded Weekly Off or Leave date, or another Weekly Off selected within 3 calendar days. Cancellation requests must be approved by the person who originally approved the Weekly Off.</span>
                 </div>
               </form>
             </div>

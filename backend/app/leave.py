@@ -6,6 +6,8 @@ import calendar
 import base64
 import binascii
 import logging
+import re
+from app.timezone import ORG_TIMEZONE
 from datetime import date, datetime, timedelta, timezone
 from typing import Any
 
@@ -135,6 +137,7 @@ class LeaveApplicationCreate(BaseModel):
     attachment_name: str | None = Field(default=None, max_length=255)
     attachment_content_base64: str | None = Field(default=None, max_length=7_000_000)
     attachment_content_type: str | None = Field(default=None, max_length=100)
+    supporting_document_days: int = Field(default=3, ge=1, le=3)
 
     @field_validator("reason")
     @classmethod
@@ -154,6 +157,13 @@ class LeaveApplicationCreate(BaseModel):
 
 
 class LeaveDecisionPayload(BaseModel):
+    remarks: str | None = Field(default=None, max_length=1000)
+
+
+class SupportingDocumentPayload(BaseModel):
+    attachment_name: str = Field(min_length=1, max_length=255)
+    attachment_content_base64: str = Field(min_length=1, max_length=7_000_000)
+    attachment_content_type: str | None = Field(default=None, max_length=100)
     remarks: str | None = Field(default=None, max_length=1000)
 
 
@@ -718,7 +728,7 @@ def _monthly_leave_usage(
     used = pending = 0.0
     for request in leave_requests_collection.find({
         "user_id": user_id, "leave_type_id": leave_type_id,
-        "status": {"$in": ["approved", "pending", "pending_hr_admin"]},
+        "status": {"$in": ["approved", "pending", "pending_hr_admin", "partially_approved"]},
         "from_date": {"$lt": end.isoformat()}, "to_date": {"$gte": start.isoformat()},
     }):
         dates = request.get("leave_dates") or []
@@ -883,7 +893,7 @@ def _working_dates(user: dict[str, Any], start: date, end: date) -> list[date]:
 
 
 def _overlap_exists(user_id: str, start: date, end: date, exclude_request_id: str | None = None) -> bool:
-    query: dict[str, Any] = {"user_id": user_id, "status": {"$in": ["pending", "approved"]}, "from_date": {"$lte": end.isoformat()}, "to_date": {"$gte": start.isoformat()}}
+    query: dict[str, Any] = {"user_id": user_id, "status": {"$in": ["pending", "approved", "partially_approved"]}, "from_date": {"$lte": end.isoformat()}, "to_date": {"$gte": start.isoformat()}}
     if exclude_request_id:
         query["_id"] = {"$ne": _parse_object_id(exclude_request_id, "leave request")}
     return leave_requests_collection.find_one(query) is not None
@@ -1035,7 +1045,7 @@ def _ml_cycle_balance(
     used = pending = 0.0
     for request in leave_requests_collection.find({
         "user_id": user_id, "leave_type_id": ml_id,
-        "status": {"$in": ["approved", "pending", "pending_hr_admin"]},
+        "status": {"$in": ["approved", "pending", "pending_hr_admin", "partially_approved"]},
     }, {"leave_dates": 1, "day_part": 1, "status": 1}):
         dates = [date.fromisoformat(str(value)[:10]) for value in (request.get("leave_dates") or []) if value]
         count = sum(cycle_start <= selected_date < cycle_end for selected_date in dates)
@@ -1133,12 +1143,43 @@ def _request_response(record: dict[str, Any], viewer: dict[str, Any] | None = No
     result = _serialize(record)
     result.pop("attachment_data", None)
     result.pop("attachment_content_type", None)
+    result.pop("supporting_document_history_data", None)
+    safe_history = []
+    for item in result.get("supporting_document_history") or []:
+        clean_item = {key: value for key, value in item.items() if key not in {"content", "data", "attachment_data"}}
+        for date_key in ("uploaded_at", "reviewed_at"):
+            if isinstance(clean_item.get(date_key), datetime):
+                clean_item[date_key] = clean_item[date_key].isoformat()
+        safe_history.append(clean_item)
+    if "supporting_document_history" in result:
+        result["supporting_document_history"] = safe_history
     leave_type = leave_types_collection.find_one({"_id": _parse_object_id(result["leave_type_id"], "leave type")})
     result["leave_type_code"] = leave_type.get("code") if leave_type else None
     result["leave_type_name"] = leave_type.get("name") if leave_type else None
     user = users_collection.find_one({"_id": _parse_object_id(result["user_id"], "user")})
     result["employee_name"] = user.get("name") if user else None
     result["employee_id"] = user.get("employee_id") if user else None
+    employee_details = employee_details_collection.find_one(
+        {"user_id": str(result["user_id"])},
+        {"department": 1, "department_id": 1, "department_name": 1},
+    ) or {}
+    department_value = (
+        (user or {}).get("department_name")
+        or employee_details.get("department_name")
+        or (user or {}).get("department")
+        or employee_details.get("department")
+        or employee_details.get("department_id")
+    )
+    if isinstance(department_value, dict):
+        department_value = department_value.get("department_name") or department_value.get("name") or department_value.get("id")
+    if department_value and ObjectId.is_valid(str(department_value)):
+        department_record = db["departments"].find_one(
+            {"_id": ObjectId(str(department_value))},
+            {"department_name": 1, "name": 1},
+        )
+        if department_record:
+            department_value = department_record.get("department_name") or department_record.get("name") or department_value
+    result["department_name"] = str(department_value) if department_value else None
     result["day_part_label"] = {"full_day": "Full Day", "first_half": "First Half", "second_half": "Second Half"}.get(result.get("day_part"), "Full Day")
     approver_id = str(record.get("approver_id") or "")
     assigned = users_collection.find_one({"_id": ObjectId(approver_id)}, {"name": 1}) if ObjectId.is_valid(approver_id) else None
@@ -1173,6 +1214,32 @@ def _safe_notify(send: Any, *args: Any, **kwargs: Any) -> bool:
         return False
 
 
+
+def _format_leave_notification_message(message: str) -> str:
+    """Remove internal request IDs and render embedded ISO timestamps in the organization timezone."""
+    value = str(message or "")
+    value = re.sub(
+        r"(?i)(Medical Leave\s+request)\s+[0-9a-f]{24}",
+        r"\1",
+        value,
+    )
+    # Legacy and current messages may contain raw ISO deadlines.
+    iso_pattern = re.compile(
+        r"(?<![\w])\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?"
+    )
+    def _to_ist(match: re.Match[str]) -> str:
+        raw = match.group(0)
+        try:
+            parsed = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+            if parsed.tzinfo is None:
+                parsed = parsed.replace(tzinfo=timezone.utc)
+            formatted = parsed.astimezone(ORG_TIMEZONE).strftime("%d %b %Y, %I:%M %p %Z")
+            return formatted.replace(" AM ", " am ").replace(" PM ", " pm ")
+        except (ValueError, OverflowError):
+            return raw
+    return iso_pattern.sub(_to_ist, value)
+
+
 def _notify(
     user_id: str,
     title: str,
@@ -1197,6 +1264,7 @@ def _notify(
             approver_id = leave_request.get("approved_by") or leave_request.get("reporting_manager_approved_by")
             if approver_id and ObjectId.is_valid(approver_id):
                 approver = users_collection.find_one({"_id": ObjectId(approver_id)}, {"name": 1})
+    message = _format_leave_notification_message(message)
     now = datetime.now(timezone.utc)
     sequence = notification_sequences_collection.find_one_and_update(
         {"_id": "leave_notification"},
@@ -1325,8 +1393,6 @@ def apply_leave(payload: LeaveApplicationCreate, authorization: str | None = Hea
 
     # The company rule controls whether ML requires a supporting document.
     # Validate the actual binary signature instead of trusting browser MIME metadata.
-    if requires_supporting_document and not payload.attachment_content_base64:
-        raise HTTPException(status_code=400, detail="A supporting document is required for Medical Leave. Please upload a PDF, PNG or JPEG file.")
     if has_attachment_metadata:
         if not is_medical_leave:
             raise HTTPException(status_code=400, detail="Supporting documents can only be uploaded with ML - Medical Leave requests.")
@@ -1349,6 +1415,10 @@ def apply_leave(payload: LeaveApplicationCreate, authorization: str | None = Hea
             detected_mime = "image/jpeg"
         else:
             raise HTTPException(status_code=400, detail="Unsupported or invalid file content. Upload a genuine PDF, PNG or JPEG document.")
+        extension = str(payload.attachment_name or "").rsplit(".", 1)[-1].lower()
+        expected_extension = {"application/pdf": "pdf", "image/png": "png", "image/jpeg": None}[detected_mime]
+        if extension not in ({"jpg", "jpeg"} if detected_mime == "image/jpeg" else {expected_extension}):
+            raise HTTPException(status_code=400, detail="The file extension does not match the actual document content")
 
         declared_mime = (payload.attachment_content_type or "").split(";", 1)[0].strip().lower()
         mime_aliases = {"image/jpg": "image/jpeg", "image/pjpeg": "image/jpeg", "image/x-png": "image/png", "application/x-pdf": "application/pdf", "": detected_mime, "application/octet-stream": detected_mime}
@@ -1409,7 +1479,17 @@ def apply_leave(payload: LeaveApplicationCreate, authorization: str | None = Hea
         # working days (weekends + holidays removed) - used by Attendance integration
         "leave_dates": [d.isoformat() for d in working_dates],
         "reason": payload.reason.strip(), "attachment_name": payload.attachment_name,
-        "status": initial_status, "approval_stage": approval_stage,
+        "status": initial_status,
+        "supporting_document_required": requires_supporting_document,
+        "supporting_document_status": (
+            "submitted" if attachment_bytes is not None else
+            ("pending_upload" if requires_supporting_document else "not_required")
+        ),
+        "supporting_document_deadline_days": payload.supporting_document_days if requires_supporting_document and attachment_bytes is None else None,
+        "supporting_document_deadline": (now + timedelta(days=payload.supporting_document_days)) if requires_supporting_document and attachment_bytes is None else None,
+        "supporting_document_version": 1 if attachment_bytes is not None else 0,
+        "supporting_document_history": ([{"version": 1, "name": payload.attachment_name, "content_type": attachment_mime_type, "uploaded_at": now, "status": "submitted"}] if attachment_bytes is not None else []),
+        "approval_stage": approval_stage,
         "approver_id": approver_id,
         "reporting_manager_id": manager_id,
         "approval_history": [_history_entry("assigned", approval_stage, approver, now)],
@@ -1440,9 +1520,57 @@ def apply_leave(payload: LeaveApplicationCreate, authorization: str | None = Hea
     return _request_response(record, user)
 
 
+def process_medical_leave_document_deadlines() -> None:
+    """Public scheduler entry point for document reminders and deadline expiry."""
+    _expire_medical_document_deadlines()
+
+
+def _expire_medical_document_deadlines() -> None:
+    """Mark overdue partially-approved medical requests once and notify both parties."""
+    now = datetime.now(timezone.utc)
+    reminder_due = list(leave_requests_collection.find({
+        "status": "partially_approved", "supporting_document_required": True,
+        "supporting_document_deadline": {"$gt": now, "$lte": now + timedelta(hours=24)},
+        "supporting_document_status": {"$in": ["pending_upload", "rejected"]},
+        "supporting_document_reminder_sent": {"$ne": True},
+    }))
+    for reminder in reminder_due:
+        marked = leave_requests_collection.update_one(
+            {"_id": reminder["_id"], "supporting_document_reminder_sent": {"$ne": True}, "supporting_document_deadline": {"$gt": now}},
+            {"$set": {"supporting_document_reminder_sent": True, "supporting_document_reminder_sent_at": now}},
+        )
+        if marked.modified_count:
+            reminder_id = str(reminder["_id"])
+            reminder_message = f"The supporting-document deadline for your Medical Leave request {reminder_id} is within 24 hours. Please upload the document before {reminder.get('supporting_document_deadline').isoformat()}."
+            _safe_notify(_notify, str(reminder.get("user_id")), "Medical Leave Supporting Document Deadline Reminder", reminder_message, request_id=reminder_id)
+            reminder_approver = str(reminder.get("approver_id") or "")
+            if ObjectId.is_valid(reminder_approver):
+                _safe_notify(_notify, reminder_approver, "Medical Leave Supporting Document Deadline Reminder", reminder_message, request_id=reminder_id)
+    overdue = list(leave_requests_collection.find({
+        "status": "partially_approved",
+        "supporting_document_required": True,
+        "supporting_document_deadline": {"$lte": now},
+        "supporting_document_status": {"$in": ["pending_upload", "rejected"]},
+    }))
+    for record in overdue:
+        changed = leave_requests_collection.update_one(
+            {"_id": record["_id"], "status": "partially_approved", "supporting_document_status": record.get("supporting_document_status"), "supporting_document_deadline": {"$lte": now}},
+            {"$set": {"supporting_document_status": "expired", "updated_at": now}},
+        )
+        if not changed.modified_count:
+            continue
+        request_id = str(record["_id"])
+        message = f"The supporting-document submission deadline for Medical Leave request {request_id} has expired. The request remains Partially Approved and requires HR review."
+        _safe_notify(_notify, str(record.get("user_id")), "Medical Leave Document Deadline Expired", message, request_id=request_id)
+        approver_id = str(record.get("approver_id") or "")
+        if ObjectId.is_valid(approver_id):
+            _safe_notify(_notify, approver_id, "Medical Leave Document Deadline Expired", message, request_id=request_id)
+
+
 @router.get("/my-requests")
 def my_leave_requests(authorization: str | None = Header(default=None)):
     user = _current_user(authorization)
+    _expire_medical_document_deadlines()
     records = leave_requests_collection.find({"user_id": str(user["_id"])}).sort("created_at", -1)
     return [_request_response(record, user) for record in records]
 
@@ -1461,6 +1589,7 @@ def get_leave_request(request_id: str, authorization: str | None = Header(defaul
 @router.get("/requests/{request_id}/attachment")
 def download_leave_attachment(
     request_id: str,
+    inline: bool = Query(default=False),
     authorization: str | None = Header(default=None),
 ):
     user = _current_user(authorization)
@@ -1489,14 +1618,147 @@ def download_leave_attachment(
     return Response(
         content=bytes(attachment_data),
         media_type=record.get("attachment_content_type") or "application/octet-stream",
-        headers={"Content-Disposition": f'inline; filename="{filename}"'},
+        headers={
+            "Content-Disposition": f'{"inline" if inline else "attachment"}; filename="{filename}"',
+            "X-Content-Type-Options": "nosniff",
+            "Cache-Control": "private, no-store",
+        },
     )
+
+
+@router.post("/requests/{request_id}/supporting-document")
+def upload_medical_supporting_document(request_id: str, payload: SupportingDocumentPayload, authorization: str | None = Header(default=None)):
+    employee = _current_user(authorization)
+    object_id = _parse_object_id(request_id, "leave request")
+    record = leave_requests_collection.find_one({"_id": object_id})
+    if not record:
+        raise HTTPException(status_code=404, detail="Leave request not found")
+    if str(record.get("user_id")) != str(employee["_id"]):
+        raise HTTPException(status_code=403, detail="Only the employee who submitted this leave request can upload its supporting document")
+    if record.get("status") != "partially_approved" or not record.get("supporting_document_required"):
+        raise HTTPException(status_code=409, detail="This request is not awaiting a Medical Leave supporting document")
+    deadline = record.get("supporting_document_deadline")
+    if not isinstance(deadline, datetime):
+        raise HTTPException(status_code=409, detail="The supporting document deadline is missing. Contact HR Admin.")
+    if deadline.tzinfo is None:
+        deadline = deadline.replace(tzinfo=timezone.utc)
+    now = datetime.now(timezone.utc)
+    if now > deadline:
+        leave_requests_collection.update_one({"_id": object_id, "status": "partially_approved"}, {"$set": {"supporting_document_status": "expired", "updated_at": now}})
+        raise HTTPException(status_code=410, detail="The selected supporting document submission deadline has expired")
+    try:
+        content = base64.b64decode(payload.attachment_content_base64, validate=True)
+    except (binascii.Error, ValueError) as error:
+        raise HTTPException(status_code=400, detail="Supporting document data is invalid") from error
+    if not content or len(content) > 5 * 1024 * 1024:
+        raise HTTPException(status_code=400, detail="Supporting document must be non-empty and no larger than 5 MB")
+    if content.startswith(b"%PDF-"):
+        detected = "application/pdf"
+    elif content.startswith(b"\x89PNG\r\n\x1a\n"):
+        detected = "image/png"
+    elif content.startswith(b"\xff\xd8\xff"):
+        detected = "image/jpeg"
+    else:
+        raise HTTPException(status_code=400, detail="Upload a genuine PDF, PNG or JPEG document")
+    extension = payload.attachment_name.rsplit(".", 1)[-1].lower() if "." in payload.attachment_name else ""
+    allowed_extensions = {"application/pdf": {"pdf"}, "image/png": {"png"}, "image/jpeg": {"jpg", "jpeg"}}
+    if extension not in allowed_extensions[detected]:
+        raise HTTPException(status_code=400, detail="The file extension does not match the actual document content")
+    declared = (payload.attachment_content_type or "").split(";", 1)[0].strip().lower()
+    aliases = {"image/jpg": "image/jpeg", "image/pjpeg": "image/jpeg", "application/x-pdf": "application/pdf", "": detected, "application/octet-stream": detected}
+    if aliases.get(declared, declared) != detected:
+        raise HTTPException(status_code=400, detail="The file content does not match its declared file type")
+    version = int(record.get("supporting_document_version", 0)) + 1
+    history_item = {"version": version, "name": payload.attachment_name, "content_type": detected, "uploaded_at": now, "status": "submitted", "remarks": payload.remarks}
+    updated = leave_requests_collection.update_one(
+        {"_id": object_id, "status": "partially_approved", "supporting_document_deadline": {"$gte": now}, "supporting_document_version": int(record.get("supporting_document_version", 0))},
+        {"$set": {"attachment_name": payload.attachment_name, "attachment_data": Binary(content), "attachment_content_type": detected, "supporting_document_status": "submitted", "supporting_document_version": version, "updated_at": now}, "$push": {"supporting_document_history": history_item}},
+    )
+    if not updated.matched_count:
+        raise HTTPException(status_code=409, detail="The request changed or the supporting document deadline expired. Refresh and try again.")
+    request_id = str(object_id)
+    approver_id = str(record.get("approver_id") or "")
+    if ObjectId.is_valid(approver_id):
+        _safe_notify(_notify, approver_id, "Medical Leave Supporting Document Submitted", f"{employee.get('name', 'Employee')} uploaded supporting document version {version} for Medical Leave request {request_id}. Please review it.", request_id=request_id)
+    _safe_notify(_notify, str(employee["_id"]), "Supporting Document Submitted", f"Your supporting document for Medical Leave request {request_id} was submitted and is awaiting approver review.", request_id=request_id)
+    _audit(employee, "MEDICAL_LEAVE_DOCUMENT_SUBMITTED", request_id, {"version": version})
+    return _request_response(leave_requests_collection.find_one({"_id": object_id}), employee)
+
+
+@router.put("/requests/{request_id}/supporting-document/{decision}")
+def decide_medical_supporting_document(request_id: str, decision: str, payload: LeaveDecisionPayload, authorization: str | None = Header(default=None)):
+    approver = _current_user(authorization)
+    if decision not in {"approve", "reject"}:
+        raise HTTPException(status_code=400, detail="Decision must be approve or reject")
+    object_id = _parse_object_id(request_id, "leave request")
+    record = leave_requests_collection.find_one({"_id": object_id})
+    if not record:
+        raise HTTPException(status_code=404, detail="Leave request not found")
+    if record.get("status") != "partially_approved" or record.get("supporting_document_status") != "submitted" or not record.get("attachment_data"):
+        raise HTTPException(status_code=409, detail="No submitted supporting document is awaiting review")
+    if str(record.get("approver_id")) != str(approver["_id"]):
+        raise HTTPException(status_code=403, detail="Only the assigned Leave Approver can review this document")
+    if decision == "reject" and not (payload.remarks or "").strip():
+        raise HTTPException(status_code=400, detail="Please provide a reason for rejecting the supporting document")
+    now = datetime.now(timezone.utc)
+    history = record.get("supporting_document_history") or []
+    version = int(record.get("supporting_document_version", 1))
+    if history and history[-1].get("version") == version:
+        history[-1]["status"] = "approved" if decision == "approve" else "rejected"
+        history[-1]["reviewed_at"] = now
+        history[-1]["reviewed_by"] = str(approver["_id"])
+        history[-1]["reviewer_name"] = approver.get("name")
+        history[-1]["review_remarks"] = payload.remarks
+    new_status = "approved" if decision == "approve" else "rejected"
+    set_fields = {"supporting_document_status": new_status, "supporting_document_history": history, "supporting_document_reviewed_at": now, "supporting_document_reviewed_by": str(approver["_id"]), "supporting_document_review_remarks": payload.remarks, "updated_at": now}
+    if decision == "approve":
+        set_fields.update({"status": "approved", "approval_stage": "completed", "supporting_document_approved_at": now})
+    updated = leave_requests_collection.update_one({"_id": object_id, "status": "partially_approved", "supporting_document_status": "submitted", "supporting_document_version": version}, {"$set": set_fields})
+    if not updated.matched_count:
+        raise HTTPException(status_code=409, detail="The document was already reviewed or replaced. Refresh the request.")
+    if decision == "approve":
+        _update_balance(record["user_id"], record["leave_type_id"], int(record["from_date"][:4]), used_delta=float(record["days"]), pending_delta=-float(record["days"]))
+        approved_record = leave_requests_collection.find_one({"_id": object_id})
+        sync_leave_for_today(approved_record)
+        _notify(record["user_id"], "Medical Leave Approved", f"Your Medical Leave supporting document has been approved by {approver.get('name', 'your approver')}. Your leave request is now Approved.", request_id=request_id)
+        _audit(approver, "MEDICAL_LEAVE_DOCUMENT_APPROVED", request_id, {"version": version})
+    else:
+        _notify(record["user_id"], "Medical Leave Supporting Document Rejected", f"Your supporting document for Medical Leave request {request_id} was rejected. Reason: {payload.remarks}. You may upload a corrected document before {record.get('supporting_document_deadline').isoformat()}.", request_id=request_id)
+        _audit(approver, "MEDICAL_LEAVE_DOCUMENT_REJECTED", request_id, {"version": version, "remarks": payload.remarks})
+    return _request_response(leave_requests_collection.find_one({"_id": object_id}), approver)
+
+
+@router.put("/requests/{request_id}/expired-document/reject")
+def reject_expired_medical_leave(request_id: str, payload: LeaveDecisionPayload, authorization: str | None = Header(default=None)):
+    actor = _current_user(authorization)
+    if not _is_hr_admin(actor):
+        raise HTTPException(status_code=403, detail="Only HR Admin can resolve an expired Medical Leave document request")
+    if not (payload.remarks or "").strip():
+        raise HTTPException(status_code=400, detail="Please enter the HR Admin resolution remarks")
+    object_id = _parse_object_id(request_id, "leave request")
+    record = leave_requests_collection.find_one({"_id": object_id})
+    if not record:
+        raise HTTPException(status_code=404, detail="Leave request not found")
+    if record.get("status") != "partially_approved" or record.get("supporting_document_status") != "expired":
+        raise HTTPException(status_code=409, detail="This request is not awaiting HR Admin resolution for an expired document")
+    now = datetime.now(timezone.utc)
+    updated = leave_requests_collection.update_one(
+        {"_id": object_id, "status": "partially_approved", "supporting_document_status": "expired"},
+        {"$set": {"status": "rejected", "approval_stage": "completed", "supporting_document_resolution": "rejected_by_hr_admin", "supporting_document_resolution_remarks": payload.remarks, "supporting_document_resolved_by": str(actor["_id"]), "supporting_document_resolved_at": now, "updated_at": now}},
+    )
+    if not updated.matched_count:
+        raise HTTPException(status_code=409, detail="This request was already resolved")
+    _update_balance(record["user_id"], record["leave_type_id"], int(record["from_date"][:4]), pending_delta=-float(record["days"]))
+    _notify(record["user_id"], "Medical Leave Request Rejected", f"Your Medical Leave request was rejected by HR Admin because the supporting-document deadline expired. Remarks: {payload.remarks}", request_id=request_id)
+    _audit(actor, "MEDICAL_LEAVE_EXPIRED_DOCUMENT_RESOLVED", request_id, {"decision": "rejected", "remarks": payload.remarks})
+    return _request_response(leave_requests_collection.find_one({"_id": object_id}), actor)
 
 
 @router.get("/pending")
 def pending_leave_requests(authorization: str | None = Header(default=None)):
     """Pending requests assigned to the current user as the single approver."""
     user = _current_user(authorization)
+    _expire_medical_document_deadlines()
     user_id = str(user["_id"])
     records = list(leave_requests_collection.find({
         "status": {"$in": list(PENDING_STATUSES)},
@@ -1512,14 +1774,40 @@ def pending_leave_requests(authorization: str | None = Header(default=None)):
         approval_role = "reporting_manager"
     else:
         approval_role = None
+    document_reviews = list(leave_requests_collection.find({
+        "status": "partially_approved", "approver_id": user_id,
+        "supporting_document_status": "submitted", "user_id": {"$ne": user_id},
+    }).sort("updated_at", 1))
+    expired_document_reviews = list(leave_requests_collection.find({
+        "status": "partially_approved", "supporting_document_status": "expired",
+    }).sort("updated_at", 1)) if _is_hr_admin(user) else []
+    # Read-only status panels are scoped to requests assigned to / approved by this approver.
+    partially_approved_requests = list(leave_requests_collection.find({
+        "status": "partially_approved",
+        "approver_id": user_id,
+        "user_id": {"$ne": user_id},
+    }).sort("updated_at", -1).limit(200))
+    approved_requests = list(leave_requests_collection.find({
+        "status": "approved",
+        "user_id": {"$ne": user_id},
+        "$or": [
+            {"approved_by": user_id},
+            {"reporting_manager_approved_by": user_id},
+            {"approver_id": user_id},
+        ],
+    }).sort("updated_at", -1).limit(200))
     # Cancellation requests for leave this user originally approved.
     cancellations = list(leave_requests_collection.find({
         "status": "approved", "cancellation.status": "pending", "cancellation.approver_id": user_id,
     }).sort("cancellation.requested_at", 1))
     return {
-        "can_approve": bool(records or cancellations or approval_role),
+        "can_approve": bool(records or document_reviews or expired_document_reviews or cancellations or approval_role or partially_approved_requests or approved_requests),
         "approval_role": approval_role,
         "requests": [_request_response(record, user) for record in records],
+        "document_reviews": [_request_response(record, user) for record in document_reviews],
+        "expired_document_reviews": [_request_response(record, user) for record in expired_document_reviews],
+        "partially_approved_requests": [_request_response(record, user) for record in partially_approved_requests],
+        "approved_requests": [_request_response(record, user) for record in approved_requests],
         "cancellation_requests": [_request_response(record, user) for record in cancellations],
     }
 
@@ -1552,31 +1840,41 @@ def approve_leave(request_id: str, payload: LeaveDecisionPayload, authorization:
     now = datetime.now(timezone.utc)
     days = float(record["days"])
     stage = record.get("approval_stage")
+    needs_document = bool(record.get("supporting_document_required")) and not record.get("attachment_data")
+    target_status = "partially_approved" if needs_document else "approved"
+    update_fields = {
+        "status": target_status,
+        "approval_stage": "completed",
+        "approved_stage": stage,
+        "approved_by": str(approver["_id"]),
+        "approver_name": approver.get("name"),
+        "remarks": payload.remarks,
+        "decided_at": now,
+        "updated_at": now,
+    }
+    if not needs_document:
+        update_fields["supporting_document_status"] = "approved" if record.get("supporting_document_required") else record.get("supporting_document_status", "not_required")
     updated = leave_requests_collection.update_one(
         # Atomic: still pending and still assigned to this approver.
         {"_id": object_id, "status": record.get("status"), "approver_id": str(approver["_id"])},
-        {"$set": {
-            "status": "approved",
-            "approval_stage": "completed",
-            "approved_stage": stage,
-            "approved_by": str(approver["_id"]),
-            "approver_name": approver.get("name"),
-            "remarks": payload.remarks,
-            "decided_at": now,
-            "updated_at": now,
-        }, "$push": {"approval_history": _history_entry("approved", stage, approver, now, remarks=payload.remarks)}},
+        {"$set": update_fields, "$push": {"approval_history": _history_entry("partially_approved" if needs_document else "approved", stage, approver, now, remarks=payload.remarks)}},
     )
     if updated.matched_count == 0:
         raise HTTPException(status_code=409, detail="Leave request was already processed")
 
     year = int(record["from_date"][:4])
-    _update_balance(record["user_id"], record["leave_type_id"], year, used_delta=days, pending_delta=-days)
-    if str((leave_types_collection.find_one({"_id": _parse_object_id(record["leave_type_id"], "leave type")}) or {}).get("code") or "").upper() == "CL":
+    if not needs_document:
+        _update_balance(record["user_id"], record["leave_type_id"], year, used_delta=days, pending_delta=-days)
+    if str((leave_types_collection.find_one({"_id": _parse_object_id(record["leave_type_id"], "leave type")}) or {}).get("code") or "").upper() == "CL" and not needs_document:
         _commit_cl_monthly_claims(request_id)
     approved_record = leave_requests_collection.find_one({"_id": object_id})
-    sync_leave_for_today(approved_record)
-    _notify(record["user_id"], "Leave Approved", f"Your {days:g} day(s) leave request has been approved by {approver.get('name', 'your approver')}.", request_id=request_id)
-    _audit(approver, "LEAVE_APPROVED", request_id, {"employee_user_id": record["user_id"], "days": days, "stage": stage})
+    if needs_document:
+        _notify(record["user_id"], "Medical Leave Partially Approved", f"Your Medical Leave dates have been partially approved. Upload the required supporting document by {approved_record.get('supporting_document_deadline').isoformat()}.", request_id=request_id)
+        _audit(approver, "LEAVE_PARTIALLY_APPROVED", request_id, {"employee_user_id": record["user_id"], "days": days, "stage": stage})
+    else:
+        sync_leave_for_today(approved_record)
+        _notify(record["user_id"], "Leave Approved", f"Your {days:g} day(s) leave request has been approved by {approver.get('name', 'your approver')}.", request_id=request_id)
+        _audit(approver, "LEAVE_APPROVED", request_id, {"employee_user_id": record["user_id"], "days": days, "stage": stage})
     return _request_response(approved_record, approver)
 
 
@@ -1917,7 +2215,12 @@ def leave_notifications(authorization: str | None = Header(default=None), limit:
             "$or": [{"expires_at": {"$gt": now}}, {"expires_at": None}, {"expires_at": {"$exists": False}}],
         }
     ).sort("created_at", -1).limit(limit)
-    return [_serialize(record) for record in records]
+    response = []
+    for record in records:
+        item = _serialize(record)
+        item["message"] = _format_leave_notification_message(item.get("message", ""))
+        response.append(item)
+    return response
 
 # Employee permission workflow (separate from full/half-day leave requests).
 class PermissionApplicationCreate(BaseModel):

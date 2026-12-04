@@ -1,3 +1,4 @@
+import { getOrganizationTimezone, getOrganizationTimezoneLabel } from "../services/organizationTime.js";
 import { HRONE_API_BASE } from "../config/api.js";
 import { useState } from "react";
 import AuthLayout, { AuthAlert } from "../components/AuthLayout";
@@ -9,6 +10,22 @@ const API_BASE_URL = (
 ).replace(/\/+$/, "");
 
 const API_URL = `${API_BASE_URL}/api/auth/login`;
+
+const formatLockExpiry = (value) => {
+  if (!value) return "the displayed expiry time";
+  const parsed = new Date(value);
+  if (Number.isNaN(parsed.getTime())) return "the displayed expiry time";
+  return new Intl.DateTimeFormat("en-IN", {
+    timeZone: getOrganizationTimezone(),
+    day: "2-digit",
+    month: "short",
+    year: "numeric",
+    hour: "2-digit",
+    minute: "2-digit",
+    second: "2-digit",
+    hour12: true,
+  }).format(parsed) + ` ${getOrganizationTimezoneLabel(parsed)}`;
+};
 
 const greeting = () => {
   const hour = new Date().getHours();
@@ -43,7 +60,22 @@ function Login({ onLogin }) {
         }),
       });
       if (!response.ok) {
-        throw new Error("Invalid email or password");
+        const payload = await response.json().catch(() => ({}));
+        const detail = payload?.detail;
+        if (detail?.code === "ACCOUNT_LOCKED") {
+          const expiry = formatLockExpiry(detail.locked_until);
+          throw new Error(
+            `${detail.message || "Your account is temporarily locked."} You can try signing in again after ${expiry}.`,
+          );
+        }
+        if (detail?.code === "INVALID_CREDENTIALS") {
+          throw new Error(detail.message);
+        }
+        throw new Error(
+          typeof detail === "string" && detail
+            ? detail
+            : "Sign-in failed. Check your Work Email or Employee ID and password, then try again.",
+        );
       }
       const session = await response.json();
       sessionStorage.setItem("hrms_session", JSON.stringify(session));

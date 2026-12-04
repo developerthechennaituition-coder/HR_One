@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+from app.timezone import ORG_TIMEZONE
 from datetime import date, datetime, timedelta, timezone
 from typing import Any, Literal
 
@@ -58,6 +59,8 @@ def _public_request(request: dict[str, Any]) -> dict[str, Any]:
         "employee_name": request.get("employee_name", ""),
         "department": request.get("department", ""),
         "attendance_date": item.get("attendance_date"),
+        "related_holiday_name": request.get("related_holiday_name") or item.get("related_holiday_name"),
+        "related_holiday_date": request.get("related_holiday_date") or item.get("related_holiday_date"),
         "original_status": item.get("original_status", "Not Marked"),
         "status": request.get("status"),
         "approval_required": bool(request.get("approval_required")),
@@ -110,6 +113,22 @@ def _needs_approval(day_status: str, record: dict[str, Any] | None) -> tuple[boo
     return True, f"Current attendance is {day_status}; HR Admin approval is required before it can be changed."
 
 
+def _related_holiday(user: dict[str, Any], selected: date) -> tuple[str | None, str | None]:
+    """Resolve the nearest applicable holiday immediately adjacent to a Weekly Off date."""
+    holidays = attendance_request_logic.leave._holiday_names(
+        user, selected - timedelta(days=1), selected + timedelta(days=1),
+    )
+    nearby = [
+        (abs((holiday_date - selected).days), holiday_date, name)
+        for holiday_date, name in holidays.items()
+        if abs((holiday_date - selected).days) == 1
+    ]
+    if not nearby:
+        return None, None
+    _, holiday_date, holiday_name = min(nearby, key=lambda value: (value[0], value[1]))
+    return str(holiday_name), holiday_date.isoformat()
+
+
 def _holiday_proximity_reason(user: dict[str, Any], selected: date) -> str | None:
     """Only the calendar day immediately before or after a holiday needs HR Admin."""
     holidays = attendance_request_logic.leave._holiday_names(
@@ -136,7 +155,7 @@ def _previous_weekly_off_within_three_days(
     """Return the nearest earlier selected/approved Weekly Off within 1–3 days."""
     candidates: set[date] = {
         value for value in (additional_dates or [])
-        if value < selected and 1 <= (selected - value).days <= 3
+        if value < selected and 1 <= (selected - value).days <= 1
     }
     user_id = str(user.get("_id") or "")
     for request in attendance_requests_collection.find({
@@ -152,21 +171,71 @@ def _previous_weekly_off_within_three_days(
                 prior = date.fromisoformat(str(value)[:10])
             except (TypeError, ValueError):
                 continue
-            if prior < selected and 1 <= (selected - prior).days <= 3:
+            if prior < selected and 1 <= (selected - prior).days <= 1:
                 candidates.add(prior)
     # Include legacy/manual Weekly Off attendance records that predate this
     # selection workflow, without treating the selected date itself as prior.
     for record in attendance_collection.find({
         "user_id": user_id, "status": "Weekly Off",
-        "attendance_date": {"$lt": selected.isoformat(), "$gte": (selected - timedelta(days=3)).isoformat()},
+        "attendance_date": {"$lt": selected.isoformat(), "$gte": (selected - timedelta(days=1)).isoformat()},
     }, {"attendance_date": 1}):
         try:
             prior = date.fromisoformat(str(record.get("attendance_date"))[:10])
         except (TypeError, ValueError):
             continue
-        if 1 <= (selected - prior).days <= 3:
+        if 1 <= (selected - prior).days <= 1:
             candidates.add(prior)
     return max(candidates) if candidates else None
+
+
+def _adjacent_recorded_weekly_off_or_leave(
+    user: dict[str, Any], selected: date,
+) -> tuple[str | None, str | None]:
+    """Find an already-recorded Weekly Off or approved leave one day either side."""
+    user_id = str(user.get("_id") or "")
+    start = (selected - timedelta(days=1)).isoformat()
+    end = (selected + timedelta(days=1)).isoformat()
+    candidates: list[tuple[int, date, str]] = []
+
+    # Attendance is the authoritative source for Weekly Off and leave dates
+    # already reflected in the employee's attendance calendar.
+    for item in attendance_collection.find({
+        "user_id": user_id,
+        "attendance_date": {"$gte": start, "$lte": end, "$ne": selected.isoformat()},
+        "status": {"$in": ["Weekly Off", "Leave", "Casual Leave", "Medical Leave"]},
+    }, {"attendance_date": 1, "status": 1}):
+        try:
+            other_date = date.fromisoformat(str(item.get("attendance_date"))[:10])
+        except (TypeError, ValueError):
+            continue
+        if abs((other_date - selected).days) == 1:
+            kind = "Weekly Off" if item.get("status") == "Weekly Off" else "Leave"
+            candidates.append((abs((other_date - selected).days), other_date, kind))
+
+    # Also check approved leave requests, including dates not yet backfilled
+    # into attendance by the daily synchronization job.
+    leave_collection = attendance_request_logic.leave.leave_requests_collection
+    for item in leave_collection.find({
+        "user_id": user_id,
+        "status": "approved",
+        "leave_dates": {"$in": [start, end]},
+    }, {"leave_dates": 1}):
+        for raw_date in item.get("leave_dates") or []:
+            try:
+                other_date = date.fromisoformat(str(raw_date)[:10])
+            except (TypeError, ValueError):
+                continue
+            if abs((other_date - selected).days) == 1:
+                candidates.append((abs((other_date - selected).days), other_date, "Leave"))
+
+    if not candidates:
+        return None, None
+    _, other_date, kind = sorted(candidates, key=lambda value: (value[0], value[1]))[0]
+    relation = "before" if other_date > selected else "after"
+    return kind, (
+        f"An existing {kind} is recorded on {other_date.isoformat()}, immediately "
+        f"{relation} this Weekly Off date; HR Admin approval is required."
+    )
 
 
 def _approval_requirement(
@@ -185,8 +254,9 @@ def _approval_requirement(
         "HR Admin approval is required because the gap is less than 4 days."
         if previous_date else None
     )
-    reasons = [value for value in (reason, holiday_reason, previous_reason) if value]
-    return bool(required or holiday_reason or previous_reason), " ".join(reasons) or None
+    _, adjacent_record_reason = _adjacent_recorded_weekly_off_or_leave(user, selected)
+    reasons = [value for value in (reason, holiday_reason, previous_reason, adjacent_record_reason) if value]
+    return bool(required or holiday_reason or previous_reason or adjacent_record_reason), " ".join(reasons) or None
 
 
 def _resolve_weekly_off_approver(user: dict[str, Any], approval_stage: str) -> tuple[str, dict[str, Any]]:
@@ -432,7 +502,11 @@ def my_weekly_off_selections(authorization: str | None = Header(default=None)):
         day_status = attendance_request_logic._day_status(selected, record, ctx)
         reason = None
         claim = _existing_claim(user_id, iso)
-        if joining and selected < joining:
+        holiday_map = attendance_request_logic.leave._holiday_names(user, selected, selected)
+        holiday_name = holiday_map.get(selected)
+        if holiday_name:
+            reason = f"Company Holiday – Not Selectable: {holiday_name}"
+        elif joining and selected < joining:
             reason = "This date is before your joining date."
         elif claim:
             reason = "A Weekly Off selection or attendance request already covers this date."
@@ -440,6 +514,8 @@ def my_weekly_off_selections(authorization: str | None = Header(default=None)):
             reason = f"Payroll for {period} is {summary['payroll_status']}; this month is locked."
         elif summary["remaining"] <= 0:
             reason = f"The monthly entitlement of {summary['limit']} Weekly Off days has been used."
+        elif day_status in {"Leave", "Casual Leave", "Medical Leave"}:
+            reason = "Leave – Not Selectable"
         elif day_status == "Weekly Off":
             reason = "This date is already recorded as a Weekly Off."
         approval_required, approval_reason = _approval_requirement(user, selected, day_status, record)
@@ -447,7 +523,9 @@ def my_weekly_off_selections(authorization: str | None = Header(default=None)):
         eligible_dates.append({
             "attendance_date": iso,
             "day": selected.strftime("%A"),
-            "current_status": day_status,
+            "current_status": "Holiday" if holiday_name else day_status,
+            "is_holiday": bool(holiday_name),
+            "holiday_name": holiday_name,
             "can_select": reason is None,
             "reason": reason,
             "approval_required": approval_required,
@@ -474,6 +552,11 @@ def create_weekly_off_selections(
     today = company_today()
     last_date = today + timedelta(days=FORWARD_DAYS)
     selected_dates = sorted(payload.attendance_dates)
+    holiday_map = attendance_request_logic.leave._holiday_names(user, min(selected_dates), max(selected_dates))
+    holiday_dates = [selected for selected in selected_dates if selected in holiday_map]
+    if holiday_dates:
+        labels = ", ".join(f"{item.isoformat()} ({holiday_map[item]})" for item in holiday_dates)
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, f"Company holidays cannot be selected as Weekly Off: {labels}.")
     if len(set(selected_dates)) != len(selected_dates):
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, "Each Weekly Off date can be selected only once.")
     if any(selected < today or selected > last_date for selected in selected_dates):
@@ -507,6 +590,11 @@ def create_weekly_off_selections(
         ctx = contexts[selected.strftime("%Y-%m")]
         record = ctx["records"].get(iso)
         current_status = attendance_request_logic._day_status(selected, record, ctx)
+        if current_status in {"Leave", "Casual Leave", "Medical Leave"}:
+            raise HTTPException(
+                status.HTTP_409_CONFLICT,
+                "Weekly Off cannot be requested for this date because Leave attendance is already recorded.",
+            )
         if current_status == "Weekly Off":
             raise HTTPException(status.HTTP_409_CONFLICT, f"{iso} is already recorded as a Weekly Off.")
         earlier_submitted_dates = selected_dates[:selected_index]
@@ -516,9 +604,15 @@ def create_weekly_off_selections(
         previous_weekly_off_date = _previous_weekly_off_within_three_days(
             user, selected, earlier_submitted_dates,
         )
-        holiday_adjacent = bool(_holiday_proximity_reason(user, selected))
+        related_holiday_name, related_holiday_date = _related_holiday(user, selected)
+        holiday_adjacent = bool(related_holiday_name)
+        adjacent_special_type, adjacent_special_reason = _adjacent_recorded_weekly_off_or_leave(user, selected)
         attendance_conflict, _ = _needs_approval(current_status, record)
-        approval_stage = "hr_admin" if holiday_adjacent or attendance_conflict or previous_weekly_off_date else "reporting_manager"
+        approval_stage = (
+            "hr_admin"
+            if holiday_adjacent or previous_weekly_off_date or adjacent_special_reason or attendance_conflict
+            else "reporting_manager"
+        )
         approval_stage, approver = _resolve_weekly_off_approver(user, approval_stage)
         payroll_status = summaries[selected.strftime("%Y-%m")]["payroll_status"]
         if _existing_claim(user_id, iso):
@@ -531,12 +625,23 @@ def create_weekly_off_selections(
             "original_status": current_status,
             "original_attendance": original_attendance if record else None,
             "approval_required": True,
-            "approval_reason": approval_reason or "Reporting Manager approval is required.",
+            "approval_reason": (
+                approval_reason or (
+                    "HR Admin approval is required because this date is immediately before or after a holiday."
+                    if holiday_adjacent else
+                    "HR Admin approval is required because this date is close to an existing Weekly Off or Leave date."
+                    if adjacent_special_reason or previous_weekly_off_date else
+                    "Reporting Manager approval is required for a general Weekly Off date."
+                )
+            ),
             "approval_stage": approval_stage,
+            "adjacent_recorded_date_type": adjacent_special_type,
             "approver_id": str(approver["_id"]),
             "approver_name": approver.get("name", ""),
             "payroll_status": payroll_status,
             "previous_weekly_off_date": previous_weekly_off_date.isoformat() if previous_weekly_off_date else None,
+            "related_holiday_name": related_holiday_name,
+            "related_holiday_date": related_holiday_date,
         })
 
     created: list[dict[str, Any]] = []
@@ -564,7 +669,11 @@ def create_weekly_off_selections(
                     "requested_status": "Weekly Off",
                     "original_status": item["original_status"],
                     "original_attendance": item["original_attendance"],
+                    "related_holiday_name": item.get("related_holiday_name"),
+                    "related_holiday_date": item.get("related_holiday_date"),
                 }],
+                "related_holiday_name": item.get("related_holiday_name"),
+                "related_holiday_date": item.get("related_holiday_date"),
                 "attendance_dates": [item["iso"]],
                 "periods": [item["period"]],
                 "status": "pending",
@@ -615,7 +724,7 @@ def create_weekly_off_selections(
     notification_results = [_notify_approver(request) for request in pending_requests]
     notification_sent = all(notification_results) if pending_requests else True
     return {
-        "message": "Weekly Off dates submitted successfully. Requests are pending approval from the assigned Reporting Manager or HR Admin.",
+        "message": "Weekly Off dates submitted successfully. Holiday-adjacent requests go to HR Admin; other eligible Weekly Off requests go to your Reporting Manager.",
         "requests": [_public_request(item) for item in attendance_requests_collection.find({"_id": {"$in": [r["_id"] for r in created]}})],
         "notification_sent": notification_sent,
     }
@@ -744,6 +853,95 @@ def pending_weekly_off_selections(authorization: str | None = Header(default=Non
     return [_public_request(item) for item in records]
 
 
+
+
+def _notify_reporting_manager_after_hr_decision(request: dict[str, Any], cancellation: bool = False) -> None:
+    """Send an idempotent informational notice after an HR Admin decision."""
+    employee_id = str(request.get("user_id") or "")
+    employee = users_collection.find_one({"_id": ObjectId(employee_id)}) if ObjectId.is_valid(employee_id) else None
+    if not employee:
+        return
+    manager_value = attendance_request_logic.leave._get_reporting_manager_id(employee)
+    manager_id = str(manager_value or "")
+    if not ObjectId.is_valid(manager_id):
+        return
+    manager = users_collection.find_one({"_id": ObjectId(manager_id), "is_active": True})
+    if not manager:
+        return
+    item = (request.get("dates") or [{}])[0]
+    iso = item.get("attendance_date") or ""
+    selected = date.fromisoformat(iso) if iso else None
+    holiday_name = request.get("related_holiday_name") or item.get("related_holiday_name")
+    holiday_iso = request.get("related_holiday_date") or item.get("related_holiday_date")
+    if selected and not holiday_iso:
+        holiday_name, holiday_iso = _related_holiday(employee, selected)
+    holiday_label = holiday_name or "Not applicable"
+    holiday_date_label = date.fromisoformat(holiday_iso).strftime("%d %B %Y") if holiday_iso else "Not applicable"
+    weekly_off_label = selected.strftime("%d %B %Y") if selected else iso
+    request_id = _request_id(request)
+    event = "cancellation_approved" if cancellation else "approved"
+    key = f"weekly_off:{request_id}:hr_admin_manager_info:{event}"
+    collection = attendance_request_logic.leave_notifications_collection
+    sequences = attendance_request_logic.notification_sequences_collection
+    if collection.find_one({"weekly_off_event_key": key}):
+        return
+    cancellation_data = request.get("cancellation") or {}
+    approved_at = cancellation_data.get("reviewed_at") if cancellation else request.get("reviewed_at")
+    if approved_at and hasattr(approved_at, "strftime"):
+        approved_label = approved_at.astimezone(ORG_TIMEZONE).strftime("%d %B %Y, %I:%M %p")
+    else:
+        approved_label = "Recorded"
+    employee_name = request.get("employee_name") or employee.get("name") or "Employee"
+    employee_number = request.get("employee_id") or employee.get("employee_id") or ""
+    department = request.get("department") or ""
+    if cancellation:
+        title = "Team Member Weekly Off Cancellation Approved"
+        message = (
+            f"Dear {manager.get('name') or 'Reporting Manager'},\n\n"
+            "This is to inform you that the cancellation request for the approved Weekly Off of your team member "
+            "has been successfully approved by HR Admin.\n\n"
+            "Employee Details:\n"
+            f"Employee Name: {employee_name}\nEmployee ID: {employee_number}\n"
+            f"Department: {department}\nOriginal Weekly Off Date: {weekly_off_label}\n"
+            f"Related Holiday: {holiday_label}\nHoliday Date: {holiday_date_label}\n"
+            f"Cancellation Approved By: HR Admin\nCancellation Approval Date: {approved_label}\n\n"
+            "The Weekly Off cancellation has been processed successfully in the Attendance Module.\n\n"
+            "This notification is for your information and reference.\n\nRegards,\nHR Administration"
+        )
+    else:
+        title = "Team Member Weekly Off Approved by HR Admin"
+        message = (
+            f"Dear {manager.get('name') or 'Reporting Manager'},\n\n"
+            "This is to inform you that the Weekly Off request submitted by your team member "
+            "has been successfully approved by HR Admin.\n\n"
+            "Employee Details:\n"
+            f"Employee Name: {employee_name}\nEmployee ID: {employee_number}\n"
+            f"Department: {department}\nApproved Weekly Off Date: {weekly_off_label}\n"
+            f"Related Holiday: {holiday_label}\nHoliday Date: {holiday_date_label}\n"
+            f"Approved By: HR Admin\nApproval Date: {approved_label}\n\n"
+            "The approved Weekly Off has been recorded in the Attendance Module.\n\n"
+            "This notification is for your information and reference.\n\nRegards,\nHR Administration"
+        )
+    try:
+        sequence = sequences.find_one_and_update({"_id": "leave_notification"}, {"$inc": {"value": 1}}, upsert=True, return_document=ReturnDocument.AFTER)
+        collection.insert_one({
+            "leave_notification_id": f"L{int(sequence['value']):03d}",
+            "weekly_off_event_key": key, "recipient_user_id": manager_id,
+            "employee_name": employee_name, "employee_id": employee_number,
+            "weekly_off_request_id": request_id, "related_user_id": employee_id,
+            "related_user_name": employee_name, "approver_user_id": str(request.get("reviewed_by") or ""),
+            "approver_name": "HR Admin", "notification_type": "weekly_off_manager_information",
+            "title": title, "message": message, "is_read": False, "is_starred": False,
+            "is_deleted": False, "created_at": datetime.now(timezone.utc), "expires_at": None,
+            "read_at": None, "deleted_at": None,
+            "related_holiday_name": holiday_name, "related_holiday_date": holiday_iso,
+        })
+    except DuplicateKeyError:
+        return
+    except Exception:
+        logger.exception("Could not notify Reporting Manager for Weekly Off %s", request.get("request_number"))
+
+
 @router.put("/{request_id}/decision")
 def decide_weekly_off_selection(
     request_id: str,
@@ -811,6 +1009,8 @@ def decide_weekly_off_selection(
     attendance_request_logic._audit(approver, "WEEKLY_OFF_APPROVED", request, {"attendance_date": request["attendance_dates"][0]})
     final_request = attendance_requests_collection.find_one({"_id": request["_id"]})
     _notify_employee_decision(final_request or updated, True, approver)
+    if stage == "hr_admin" and str(approver.get("role") or "").strip().lower() in {"hr admin", "administrator"}:
+        _notify_reporting_manager_after_hr_decision(final_request or updated, cancellation=False)
     return _public_request(final_request)
 
 
@@ -898,6 +1098,8 @@ def decide_weekly_off_cancellation(
         raise
     final_request = attendance_requests_collection.find_one({"_id": request["_id"]})
     _notify_employee_cancellation_decision(final_request or request, payload.action == "approve", approver)
+    if payload.action == "approve" and (cancellation.get("approval_stage") or request.get("approval_stage")) == "hr_admin" and is_hr_admin:
+        _notify_reporting_manager_after_hr_decision(final_request or request, cancellation=True)
     return _public_request(final_request)
 
 

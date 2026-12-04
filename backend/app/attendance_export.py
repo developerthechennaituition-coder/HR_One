@@ -52,8 +52,8 @@ def _time_text(value: Any) -> str:
     try:
         parsed = datetime.fromisoformat(raw.replace("Z", "+00:00"))
         if parsed.tzinfo is not None:
-            from zoneinfo import ZoneInfo
-            parsed = parsed.astimezone(ZoneInfo("Asia/Kolkata"))
+            from app.timezone import ORG_TIMEZONE
+            parsed = parsed.astimezone(ORG_TIMEZONE)
         return parsed.strftime("%H:%M:%S")
     except ValueError:
         return raw

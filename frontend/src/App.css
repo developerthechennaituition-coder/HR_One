@@ -192,3 +192,139 @@
   background: #f8f9fa;
   box-shadow: inset 0 -1px 0 rgba(0, 0, 0, 0.08);
 }
+
+
+/* Responsive notification panel and long-form notification content. */
+.notification-panel {
+  max-width: calc(100vw - 24px);
+  box-sizing: border-box;
+}
+.notification-panel .notification-item {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.notification-panel .notification-item button {
+  max-width: 100%;
+}
+@media (max-width: 575.98px) {
+  .notification-panel {
+    position: fixed !important;
+    top: 68px !important;
+    left: 12px !important;
+    right: 12px !important;
+    width: auto !important;
+    max-width: none !important;
+    max-height: calc(100dvh - 84px);
+  }
+  .notification-panel-body {
+    max-height: calc(100dvh - 150px) !important;
+  }
+}
+
+/* WFH Attendance: clean, responsive employee-facing security workspace. */
+.wfh-attendance-page {
+  color: #172338;
+  min-width: 0;
+}
+.wfh-attendance-page > .d-flex:first-child {
+  padding: .35rem .15rem .15rem;
+}
+.wfh-attendance-page .card {
+  border: 1px solid #e2e8f0 !important;
+  border-radius: 14px;
+  box-shadow: 0 5px 20px rgba(25, 45, 80, .055) !important;
+}
+.wfh-attendance-page .card-body {
+  padding: clamp(1rem, 2.2vw, 1.5rem);
+}
+.wfh-attendance-page .wfh-camera-frame {
+  width: min(100%, 560px);
+  margin-inline: auto;
+  overflow: hidden;
+  border-radius: 18px;
+  border: 1px solid #dbe4f0;
+  background: #101827;
+}
+.wfh-attendance-page .wfh-camera-video {
+  display: block;
+  width: 100%;
+  max-height: min(58vh, 480px);
+  aspect-ratio: 4 / 3;
+  object-fit: cover;
+}
+.wfh-attendance-page .progress {
+  height: 8px;
+  border-radius: 999px;
+  background: #e8edf5;
+}
+.wfh-attendance-page .progress-bar {
+  border-radius: 999px;
+}
+.wfh-attendance-page .alert {
+  border-radius: 12px;
+  overflow-wrap: anywhere;
+}
+.wfh-attendance-page button {
+  touch-action: manipulation;
+}
+@media (max-width: 767.98px) {
+  .wfh-attendance-page {
+    padding-inline: .65rem;
+  }
+  .wfh-attendance-page > .d-flex:first-child {
+    margin-bottom: 1rem !important;
+  }
+  .wfh-attendance-page h2 {
+    font-size: 1.35rem;
+    line-height: 1.35;
+  }
+  .wfh-attendance-page .card-body {
+    padding: 1rem;
+  }
+  .wfh-attendance-page .modal-dialog {
+    margin: .5rem;
+  }
+  .wfh-attendance-page .modal-content {
+    max-height: calc(100dvh - 1rem);
+    overflow-y: auto;
+  }
+}
+
+/* WFH action failures (location/face/check-in/check-out) use a clear,
+   keyboard/screen-reader friendly responsive dialog rather than inline text. */
+.wfh-error-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 1200;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 1rem;
+  background: rgba(15, 23, 42, .58);
+  backdrop-filter: blur(2px);
+}
+.wfh-error-dialog {
+  width: min(100%, 520px);
+  padding: clamp(1rem, 3vw, 1.5rem);
+  border: 1px solid #fecaca;
+  border-radius: 16px;
+  background: #fff;
+  box-shadow: 0 24px 70px rgba(15, 23, 42, .25);
+  color: #172338;
+  overflow-wrap: anywhere;
+}
+.wfh-error-icon {
+  display: grid;
+  place-items: center;
+  flex: 0 0 42px;
+  width: 42px;
+  height: 42px;
+  border-radius: 50%;
+  color: #b42318;
+  background: #fee4e2;
+  font-size: 1.15rem;
+}
+@media (max-width: 575.98px) {
+  .wfh-error-backdrop { align-items: flex-end; padding: .65rem; }
+  .wfh-error-dialog { border-radius: 16px; margin-bottom: env(safe-area-inset-bottom); }
+}

@@ -571,3 +571,18 @@
 .payroll-th-filter > span { display: block; margin-bottom: 4px; }
 .payroll-column-filter { width: 100%; max-width: 100%; padding: 4px 6px; font-size: 11px; font-weight: 500; color: #344054; background: #fff; border: 1px solid #d6e0ec; border-radius: 6px; text-transform: none; letter-spacing: 0; }
 .payroll-column-filter:focus { outline: 0; border-color: #3984e8; box-shadow: 0 0 0 3px rgba(39, 123, 235, .12); }
+
+/* WFH attendance workspace: responsive layout and accessible face challenge. */
+.wfh-attendance-page { width:100%; min-width:0; max-width:1500px; margin-inline:auto; overflow-wrap:anywhere; }
+.wfh-attendance-page > *, .wfh-attendance-page .card, .wfh-attendance-page .card-body { min-width:0; }
+.wfh-attendance-page .wfh-camera-frame { width:min(100%, 520px); max-width:100%; margin-inline:auto; border-radius:12px; overflow:hidden; background:#101828; }
+.wfh-attendance-page .wfh-camera-video { display:block; width:100%; max-height: min(65vh, 520px); aspect-ratio:4/3; object-fit:cover; }
+.wfh-attendance-page [role="dialog"] { max-width:100%; overflow-wrap:anywhere; }
+.wfh-attendance-page .btn { white-space:normal; }
+@media (max-width: 576px) {
+ .wfh-attendance-page { padding-left:0; padding-right:0; }
+ .wfh-attendance-page .card-body { padding: .9rem; }
+ .wfh-attendance-page .d-flex > .btn { min-height:40px; }
+ .wfh-attendance-page .wfh-camera-video { max-height:55vh; }
+ .wfh-attendance-page dl.row dt, .wfh-attendance-page dl.row dd { overflow-wrap:anywhere; }
+}

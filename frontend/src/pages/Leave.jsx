@@ -1,3 +1,4 @@
+import { getOrganizationTimezone, getOrganizationTimezoneLabel } from "../services/organizationTime.js";
 import { HRONE_API_BASE } from "../config/api.js";
 import { parseInstant } from "../services/attendanceHistoryFormat.js";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
@@ -75,7 +76,7 @@ function formatDateTime(value) {
   if (!value) return "";
   const parsed = parseInstant(value);
   return !parsed ? "" : parsed.toLocaleString("en-IN", {
-    timeZone: "Asia/Kolkata",
+    timeZone: getOrganizationTimezone(),
     day: "2-digit",
     month: "short",
     year: "numeric",
@@ -88,6 +89,7 @@ function formatDateTime(value) {
 function badgeClass(status) {
   const value = String(status || "").toLowerCase();
   if (value === "approved") return "badge bg-success";
+  if (value === "partially_approved") return "badge bg-info text-dark";
   if (value === "rejected") return "badge bg-danger";
   if (value === "cancelled") return "badge bg-secondary";
   if (value === "pending_hr_admin") return "badge bg-info text-dark";
@@ -97,6 +99,7 @@ function badgeClass(status) {
 // Status text for a leave request under single-approver routing.
 function requestStatusLabel(request) {
   if (request.status === "approved") return "Approved";
+  if (request.status === "partially_approved") return "Partially Approved";
   if (request.status === "rejected") return "Rejected";
   if (request.status === "cancelled") return "Cancelled";
   if (request.routing_problem && !request.approver_id) return "Awaiting Approver Assignment";
@@ -175,6 +178,10 @@ function Leave({ user, onNavigate }) {
   const [balances, setBalances] = useState([]);
   const [requests, setRequests] = useState([]);
   const [pendingRequests, setPendingRequests] = useState([]);
+  const [partiallyApprovedRequests, setPartiallyApprovedRequests] = useState([]);
+  const [approvedRequests, setApprovedRequests] = useState([]);
+  const [documentReviewRequests, setDocumentReviewRequests] = useState([]);
+  const [expiredDocumentReviews, setExpiredDocumentReviews] = useState([]);
   const [permissionRequests, setPermissionRequests] = useState([]);
   const [pendingPermissions, setPendingPermissions] = useState([]);
   // Cancellation requests of approved leave/permission waiting for this user (original approver).
@@ -206,6 +213,8 @@ function Leave({ user, onNavigate }) {
   const [reason, setReason] = useState("");
   const [attachmentName, setAttachmentName] = useState("");
   const [attachmentFile, setAttachmentFile] = useState(null);
+  const [supportingDocumentDays, setSupportingDocumentDays] = useState("3");
+  const [documentPreview, setDocumentPreview] = useState(null);
 
   const [setupType, setSetupType] = useState({ id: "", code: "", name: "", description: "", is_paid: true, allow_half_day: true, requires_attachment: false, is_active: true });
   const [setupPolicy, setSetupPolicy] = useState({ leave_type_id: "", annual_entitlement: 0, allocation_period: "annual", monthly_entitlement: 0, is_unlimited: false, eligible_work_stages: ["Probation", "Employee"], carry_forward_allowed: false, max_carry_forward: 0, accrual_enabled: false, accrual_frequency: "annual", is_active: true });
@@ -288,16 +297,26 @@ function Leave({ user, onNavigate }) {
         if (Array.isArray(pendingData)) {
           // Backward compatibility with the older API response shape.
           setPendingRequests(pendingData);
+          setPartiallyApprovedRequests([]);
+          setApprovedRequests([]);
           setCanViewApprovalQueue(isAdminApprover && pendingData.length > 0);
           setApprovalRole(isAdminApprover ? "admin" : "");
         } else {
           setPendingRequests(pendingData?.requests || []);
+          setPartiallyApprovedRequests(pendingData?.partially_approved_requests || []);
+          setApprovedRequests(pendingData?.approved_requests || []);
+          setDocumentReviewRequests(pendingData?.document_reviews || []);
+          setExpiredDocumentReviews(pendingData?.expired_document_reviews || []);
           setLeaveCancellations(pendingData?.cancellation_requests || []);
           setCanViewApprovalQueue(Boolean(pendingData?.can_approve));
           setApprovalRole(pendingData?.approval_role || "");
         }
       } catch (pendingError) {
         setPendingRequests([]);
+        setPartiallyApprovedRequests([]);
+        setApprovedRequests([]);
+        setDocumentReviewRequests([]);
+        setExpiredDocumentReviews([]);
         setLeaveCancellations([]);
         setCanViewApprovalQueue(false);
         setApprovalRole("");
@@ -332,6 +351,10 @@ function Leave({ user, onNavigate }) {
         if (!cancelled) {
           setNotifications(Array.isArray(notificationData) ? notificationData : notificationData?.notifications || []);
           setPendingRequests(pendingData?.requests || []);
+          setPartiallyApprovedRequests(pendingData?.partially_approved_requests || []);
+          setApprovedRequests(pendingData?.approved_requests || []);
+          setDocumentReviewRequests(pendingData?.document_reviews || []);
+          setExpiredDocumentReviews(pendingData?.expired_document_reviews || []);
           setLeaveCancellations(pendingData?.cancellation_requests || []);
           setCanViewApprovalQueue(Boolean(pendingData?.can_approve));
           setApprovalRole(pendingData?.approval_role || "");
@@ -400,15 +423,14 @@ function Leave({ user, onNavigate }) {
     if (dayPart !== "full_day" && !selectedType?.allow_half_day) return setError("Half-day leave is not allowed for this leave type.");
     if (dayPart !== "full_day" && fromDate !== toDate) return setError("Half-day leave can be applied for a single date only.");
     if (selectedType?.requires_attachment && !attachmentName.trim()) return setError("Attachment reference is required for this leave type.");
-    if (requiresSupportingDocument && !attachmentFile) return setError("A supporting document is required for Medical Leave. Please upload a PDF, PNG or JPEG file.");
     const attachmentMime = attachmentFile ? getSupportingDocumentMime(attachmentFile) : "";
     if (attachmentFile && (attachmentFile.size > 5 * 1024 * 1024 || !attachmentMime)) return setError("Supporting document must be a valid PDF, PNG or JPEG file smaller than 5 MB.");
     setSubmitting(true);
     try {
       const attachmentContent = attachmentFile ? await fileToBase64(attachmentFile) : null;
-      const saved = await apiRequest("/apply", { method: "POST", body: JSON.stringify({ leave_type_id: leaveTypeId, from_date: fromDate, to_date: toDate, day_part: dayPart, reason: reason.trim(), attachment_name: attachmentFile?.name || attachmentName.trim() || null, attachment_content_base64: attachmentContent, attachment_content_type: attachmentMime || null }) });
+      const saved = await apiRequest("/apply", { method: "POST", body: JSON.stringify({ leave_type_id: leaveTypeId, from_date: fromDate, to_date: toDate, day_part: dayPart, reason: reason.trim(), attachment_name: attachmentFile?.name || attachmentName.trim() || null, attachment_content_base64: attachmentContent, attachment_content_type: attachmentMime || null, supporting_document_days: Number(supportingDocumentDays) }) });
       window.dispatchEvent(new Event("hrms-notifications-updated"));
-      setSuccess(`Leave application submitted to your ${saved?.approval_level || "approver"}${saved?.assigned_approver_name ? ` (${saved.assigned_approver_name})` : ""}.${saved?.approver_notified === false ? " The approver notification could not be created; the request is in their queue." : ""}`); setFromDate(""); setToDate(""); setReason(""); setAttachmentName(""); setAttachmentFile(null); setDayPart("full_day"); await loadData();
+      setSuccess(`Leave application submitted to your ${saved?.approval_level || "approver"}${saved?.assigned_approver_name ? ` (${saved.assigned_approver_name})` : ""}.${saved?.approver_notified === false ? " The approver notification could not be created; the request is in their queue." : ""}`); setFromDate(""); setToDate(""); setReason(""); setAttachmentName(""); setAttachmentFile(null); setSupportingDocumentDays("3"); setDayPart("full_day"); await loadData();
     } catch (requestError) { setError(requestError.message || "Unable to submit leave application."); }
     finally { setSubmitting(false); }
   };
@@ -420,7 +442,7 @@ function Leave({ user, onNavigate }) {
     if (permissionEnd <= permissionStart) { setError("End time must be later than start time."); return; }
     if (permissionDate === todayIso) {
       const now = new Date();
-      const parts = new Intl.DateTimeFormat("en-GB", { timeZone: "Asia/Kolkata", hour: "2-digit", minute: "2-digit", hourCycle: "h23" }).formatToParts(now);
+      const parts = new Intl.DateTimeFormat("en-GB", { timeZone: getOrganizationTimezone(), hour: "2-digit", minute: "2-digit", hourCycle: "h23" }).formatToParts(now);
       const currentTime = `${parts.find((part) => part.type === "hour")?.value || "00"}:${parts.find((part) => part.type === "minute")?.value || "00"}`;
       if (permissionStart < currentTime) { setError(`Permission for today must start at ${currentTime} or later.`); return; }
     }
@@ -493,38 +515,68 @@ function Leave({ user, onNavigate }) {
     finally { setProcessingId(""); }
   };
 
+  const closeDocumentPreview = () => {
+    if (documentPreview?.url) URL.revokeObjectURL(documentPreview.url);
+    setDocumentPreview(null);
+  };
+
+  const viewAttachment = async (request) => {
+    const token = getSession()?.token;
+    try {
+      const response = await fetch(`${API_URL}/requests/${request.id}/attachment?inline=true`, {
+        headers: token ? { Authorization: `Bearer ${token}` } : {},
+        cache: "no-store",
+      });
+      if (!response.ok) {
+        let message = "Unable to open the supporting document.";
+        try { const data = await response.json(); message = data?.detail || message; } catch { /* retain fallback */ }
+        throw new Error(message);
+      }
+      const blob = await response.blob();
+      const mime = String(blob.type || response.headers.get("Content-Type") || "").split(";", 1)[0].toLowerCase();
+      if (mime !== "application/pdf" && mime !== "image/png" && mime !== "image/jpeg") {
+        throw new Error("This document format cannot be previewed. Please download it instead.");
+      }
+      if (documentPreview?.url) URL.revokeObjectURL(documentPreview.url);
+      setDocumentPreview({ url: URL.createObjectURL(blob), mime, name: request.attachment_name || "Medical supporting document" });
+    } catch (requestError) {
+      setError(requestError.message || "Unable to open the supporting document.");
+    }
+  };
+
+  useEffect(() => () => {
+    if (documentPreview?.url) URL.revokeObjectURL(documentPreview.url);
+  }, [documentPreview?.url]);
+
   const downloadAttachment = async (request) => {
     const token = getSession()?.token;
-    const previewWindow = window.open("", "_blank");
     try {
       const response = await fetch(`${API_URL}/requests/${request.id}/attachment`, {
         headers: token ? { Authorization: `Bearer ${token}` } : {},
       });
       if (!response.ok) {
-        let message = "Unable to open the supporting document.";
+        let message = "Unable to download the supporting document.";
         try {
           const data = await response.json();
           message = data?.detail || message;
         } catch {
-          // Retain the explicit fallback for non-JSON error responses.
+          // Keep the fallback for non-JSON error responses.
         }
         throw new Error(message);
       }
-      const url = URL.createObjectURL(await response.blob());
-      if (previewWindow) {
-        previewWindow.location.href = url;
-        window.setTimeout(() => URL.revokeObjectURL(url), 60000);
-      } else {
-        const anchor = document.createElement("a");
-        anchor.href = url;
-        anchor.target = "_blank";
-        anchor.rel = "noopener";
-        anchor.click();
-        window.setTimeout(() => URL.revokeObjectURL(url), 60000);
-      }
+      const blob = await response.blob();
+      const url = URL.createObjectURL(blob);
+      const anchor = document.createElement("a");
+      anchor.href = url;
+      const filename = String(request.attachment_name || `medical-supporting-document-${request.id}`)
+        .replaceAll("/", "_").replaceAll("\\\\", "_").replaceAll("\\r", "_").replaceAll("\\n", "_").replaceAll('"', "_");
+      anchor.download = filename;
+      document.body.appendChild(anchor);
+      anchor.click();
+      anchor.remove();
+      window.setTimeout(() => URL.revokeObjectURL(url), 60000);
     } catch (requestError) {
-      if (previewWindow) previewWindow.close();
-      setError(requestError.message || "Unable to open the supporting document.");
+      setError(requestError.message || "Unable to download the supporting document.");
     }
   };
 
@@ -534,6 +586,48 @@ function Leave({ user, onNavigate }) {
     setProcessingId(requestId); setError(""); setSuccess("");
     try { await apiRequest(`/requests/${requestId}/${decision}`, { method: "PUT", body: JSON.stringify({ remarks: remarks.trim() || null }) }); window.dispatchEvent(new Event("hrms-notifications-updated")); setSuccess(`Leave request ${decision === "approve" ? "approved" : "rejected"} successfully.`); await loadData(); }
     catch (requestError) { setError(requestError.message || "Unable to process leave request."); }
+    finally { setProcessingId(""); }
+  };
+
+  const handleUploadSupportingDocument = async (request, file) => {
+    if (!file) return;
+    const mime = getSupportingDocumentMime(file);
+    if (file.size > 5 * 1024 * 1024 || !mime) { setError("Supporting document must be a valid PDF, PNG or JPEG file smaller than 5 MB."); return; }
+    setProcessingId(request.id); setError(""); setSuccess("");
+    try {
+      await apiRequest(`/requests/${request.id}/supporting-document`, { method: "POST", body: JSON.stringify({ attachment_name: file.name, attachment_content_base64: await fileToBase64(file), attachment_content_type: mime }) });
+      window.dispatchEvent(new Event("hrms-notifications-updated"));
+      setSuccess("Supporting document uploaded successfully and sent to the Leave Approver for review.");
+      await loadData();
+    } catch (requestError) { setError(requestError.message || "Unable to upload the supporting document."); }
+    finally { setProcessingId(""); }
+  };
+
+  const handleSupportingDocumentDecision = async (request, decision) => {
+    const remarks = window.prompt(decision === "approve" ? "Approval remarks (optional):" : "Please enter the reason for rejecting this supporting document:", "");
+    if (remarks === null) return;
+    if (decision === "reject" && !remarks.trim()) { setError("A rejection reason is required."); return; }
+    setProcessingId(request.id); setError(""); setSuccess("");
+    try {
+      await apiRequest(`/requests/${request.id}/supporting-document/${decision}`, { method: "PUT", body: JSON.stringify({ remarks: remarks.trim() || null }) });
+      window.dispatchEvent(new Event("hrms-notifications-updated"));
+      setSuccess(decision === "approve" ? "Supporting document approved. Medical Leave is now fully Approved." : "Supporting document rejected. The employee can upload a corrected document before the deadline.");
+      await loadData();
+    } catch (requestError) { setError(requestError.message || "Unable to review the supporting document."); }
+    finally { setProcessingId(""); }
+  };
+
+  const resolveExpiredMedicalLeave = async (request) => {
+    const remarks = window.prompt("HR Admin resolution remarks (required):", "Supporting document submission deadline expired.");
+    if (remarks === null) return;
+    if (!remarks.trim()) { setError("Please enter HR Admin resolution remarks."); return; }
+    setProcessingId(request.id); setError(""); setSuccess("");
+    try {
+      await apiRequest(`/requests/${request.id}/expired-document/reject`, { method: "PUT", body: JSON.stringify({ remarks: remarks.trim() }) });
+      window.dispatchEvent(new Event("hrms-notifications-updated"));
+      setSuccess("Expired Medical Leave request resolved and rejected by HR Admin.");
+      await loadData();
+    } catch (requestError) { setError(requestError.message || "Unable to resolve the expired Medical Leave request."); }
     finally { setProcessingId(""); }
   };
 
@@ -670,10 +764,41 @@ function Leave({ user, onNavigate }) {
     );
   };
 
+  const renderReadOnlyQueue = (rows, title) => (
+    <div className="card border-0 shadow-sm mt-4">
+      <div className="card-header bg-white d-flex flex-wrap justify-content-between gap-2">
+        <div><h5 className="mb-0">{title}</h5><small className="text-muted">View only — no approval actions in this section.</small></div>
+        <span className="badge bg-secondary">{rows.length}</span>
+      </div>
+      <div className="card-body p-0" style={{ maxHeight: "360px", overflowY: "auto" }}>
+        <div className="table-responsive">
+          <table className="table table-hover align-middle mb-0">
+            <thead className="table-light"><tr><th>Employee</th><th>Department</th><th>Leave</th><th>Leave Dates</th><th>Days</th><th>Status</th><th>Supporting Document</th></tr></thead>
+            <tbody>
+              {rows.length === 0 ? <tr><td colSpan="7" className="text-center text-muted py-4">No requests found.</td></tr> : rows.map((request) => (
+                <tr key={request.id}>
+                  <td><strong>{request.employee_name || "Employee"}</strong><div className="small text-muted">{request.employee_id || "—"}</div></td>
+                  <td>{request.department_name || request.department || "—"}</td>
+                  <td><strong>{request.leave_type_code || "—"}</strong><div className="small text-muted">{request.leave_type_name || ""}</div></td>
+                  <td>{formatDate(request.from_date)} – {formatDate(request.to_date)}</td>
+                  <td>{Number(request.days || 0).toFixed(1)}</td>
+                  <td><span className={badgeClass(request.status)}>{requestStatusLabel(request)}</span></td>
+                  <td>
+                    {request.supporting_document_required ? <><div className="small text-capitalize">{String(request.supporting_document_status || "pending_upload").replaceAll("_", " ")}</div>{request.supporting_document_deadline && <div className="small text-muted">Due: {formatDateTime(request.supporting_document_deadline)} {getOrganizationTimezoneLabel(parseInstant(request.supporting_document_deadline) || new Date())}</div>}{request.attachment_name && <div className="d-flex flex-wrap gap-2"><button type="button" className="btn btn-sm btn-outline-primary" onClick={() => viewAttachment(request)}><i className="bi bi-eye me-1" />View</button><button type="button" className="btn btn-sm btn-outline-secondary" onClick={() => downloadAttachment(request)}><i className="bi bi-download me-1" />Download</button></div>}</> : "—"}
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+  );
+
   const renderRequestsTable = (rows, approval = false, cancellation = false) => (
     <div className="table-responsive">
       <table className="table table-hover align-middle mb-0">
-        <thead className="table-light"><tr><th>Employee</th><th>Leave</th><th>Leave Dates</th><th>Applied On <span className="fw-normal text-muted">(IST)</span></th><th>Days</th><th>Reason</th><th>Status</th><th className="text-end">Action</th></tr></thead>
+        <thead className="table-light"><tr><th>Employee</th><th>Leave</th><th>Leave Dates</th><th>Applied On <span className="fw-normal text-muted">({getOrganizationTimezoneLabel()})</span></th><th>Days</th><th>Reason</th><th>Status</th><th className="text-end">Action</th></tr></thead>
         <tbody>{rows.length === 0 ? <tr><td colSpan="8" className="text-center text-muted py-4">No leave requests found.</td></tr> : rows.map((request) => (
           <tr key={request.id}>
             <td>{approval ? <><strong>{request.employee_name || "Employee"}</strong><div className="small text-muted">{request.employee_id || "-"}</div></> : <strong>{request.employee_name || "You"}</strong>}</td>
@@ -681,11 +806,13 @@ function Leave({ user, onNavigate }) {
             <td>{formatDate(request.from_date)} - {formatDate(request.to_date)}<div className="small text-muted">{request.day_part_label}</div></td>
             <td className="text-nowrap">{request.created_at ? <><div className="fw-medium">{formatDateTime(request.created_at).split(", ")[0]}</div><div className="small text-muted">{formatDateTime(request.created_at).split(", ").slice(1).join(", ")}</div></> : <span className="text-muted">—</span>}</td>
             <td>{Number(request.days).toFixed(1)}</td>
-            <td>{request.reason}{request.attachment_name && <div><button type="button" className="btn btn-link btn-sm p-0" onClick={() => downloadAttachment(request)}><i className="bi bi-paperclip me-1" />View: {request.attachment_name}</button></div>}</td>
+            <td>{request.reason}{request.attachment_name && <div className="d-flex flex-wrap gap-2 mt-2"><button type="button" className="btn btn-sm btn-outline-primary" onClick={() => viewAttachment(request)}><i className="bi bi-eye me-1" />View document</button><button type="button" className="btn btn-sm btn-outline-secondary" onClick={() => downloadAttachment(request)}><i className="bi bi-download me-1" />Download</button></div>}</td>
             <td>
               <span className={badgeClass(request.status)}>
                 {requestStatusLabel(request)}
               </span>
+              {request.supporting_document_required && <div className="small mt-1">Document: <strong>{String(request.supporting_document_status || "pending_upload").replaceAll("_", " ")}</strong>{request.supporting_document_deadline && <div className="text-muted">Due: {formatDateTime(request.supporting_document_deadline)}{request.status === "partially_approved" && request.supporting_document_status !== "expired" && <span> · {Math.max(0, Math.ceil((new Date(request.supporting_document_deadline).getTime() - nowMs) / 3600000))} hour(s) remaining</span>}</div>}</div>}
+              {!approval && request.status === "partially_approved" && request.supporting_document_required && request.supporting_document_status !== "expired" && <div className="mt-2"><label className="btn btn-sm btn-outline-primary mb-0">{request.supporting_document_status === "rejected" ? "Upload Replacement" : "Upload Document"}<input type="file" accept=".pdf,.png,.jpg,.jpeg,application/pdf,image/png,image/jpeg" hidden disabled={processingId === request.id || (request.supporting_document_deadline && Date.now() > new Date(request.supporting_document_deadline).getTime())} onChange={(event) => { const file = event.target.files?.[0]; if (file) handleUploadSupportingDocument(request, file); event.target.value = ""; }} /></label>{request.supporting_document_review_remarks && <div className="small text-danger mt-1">Rejection reason: {request.supporting_document_review_remarks}</div>}</div>}
               {approval && request.approval_level && (
                 <div className="small text-muted mt-1">You are the {request.approval_level} approver</div>
               )}
@@ -722,7 +849,7 @@ function Leave({ user, onNavigate }) {
   const visibleLeaveNotifications = notifications.filter((item) => {
     const parsed = item.created_at ? parseInstant(item.created_at) : null;
     const matchesDate = !leaveNotificationDate || (parsed && !Number.isNaN(parsed.getTime()) &&
-      new Intl.DateTimeFormat("en-CA", { timeZone: "Asia/Kolkata" }).format(parsed) === leaveNotificationDate);
+      new Intl.DateTimeFormat("en-CA", { timeZone: getOrganizationTimezone() }).format(parsed) === leaveNotificationDate);
     const matchesStar = leaveNotificationStarFilter === "all" ||
       (leaveNotificationStarFilter === "starred" ? Boolean(item.is_starred) : !item.is_starred);
     return matchesDate && matchesStar;
@@ -772,7 +899,10 @@ function Leave({ user, onNavigate }) {
             <div className="col-md-4"><label className="form-label">From Date</label><input type="date" className="form-control" value={fromDate} min={todayIso} max={leaveMaxDate} onChange={(e) => handleFromDateChange(e.target.value)} required /></div>
             <div className="col-md-4"><label className="form-label">To Date</label><input type="date" className="form-control" value={toDate} min={fromDate || todayIso} max={leaveMaxDate} disabled={dayPart !== "full_day"} onChange={(e) => setToDate(e.target.value)} required /><small className="text-muted">Today up to {formatDate(leaveMaxDate)} (90 days).</small></div>
             <div className="col-md-4"><label className="form-label">Day Type</label><select className="form-select" value={dayPart} onChange={(e) => handleDayPartChange(e.target.value)} disabled={!selectedType?.allow_half_day}><option value="full_day">Full Day</option><option value="first_half">First Half</option><option value="second_half">Second Half</option></select></div>
-            {requiresSupportingDocument && <div className="col-12 col-md-6 col-lg-4"><label className="form-label" htmlFor="leave-supporting-document">Supporting Document <span className="text-danger">*</span></label><input id="leave-supporting-document" type="file" accept=".pdf,.png,.jpg,.jpeg,application/pdf,image/png,image/jpeg" className="form-control" required={requiresSupportingDocument} aria-required="true" onChange={(e) => { const file = e.target.files?.[0] || null; setAttachmentFile(file); setAttachmentName(file?.name || ""); }} /><small className="text-muted">Required by company leave policy. Medical certificate, function invitation, travel ticket or other supporting document. PDF, PNG or JPEG, maximum 5 MB.</small></div>}
+            {requiresSupportingDocument && <>
+              <div className="col-12 col-md-6 col-lg-4"><label className="form-label" htmlFor="leave-supporting-document">Supporting Document (optional at submission)</label><input id="leave-supporting-document" type="file" accept=".pdf,.png,.jpg,.jpeg,application/pdf,image/png,image/jpeg" className="form-control" onChange={(e) => { const file = e.target.files?.[0] || null; setAttachmentFile(file); setAttachmentName(file?.name || ""); }} /><small className="text-muted">You may upload now or submit the request first and provide the medical certificate later. PDF, PNG or JPEG, maximum 5 MB.</small></div>
+              <div className="col-12 col-md-6 col-lg-4"><label className="form-label" htmlFor="supporting-document-days">Time to submit supporting document</label><select id="supporting-document-days" className="form-select" value={supportingDocumentDays} onChange={(e) => setSupportingDocumentDays(e.target.value)}><option value="1">Within 1 day</option><option value="2">Within 2 days</option><option value="3">Within 3 days</option></select><small className="text-muted">Deadline is calculated from the request submission time in the organization timezone. If the document is not attached now, the leave approver can partially approve the request.</small></div>
+            </>}
             <div className="col-12"><label className="form-label">Reason</label><textarea className="form-control" rows="3" maxLength="1000" value={reason} onChange={(e) => setReason(e.target.value)} required /></div>
             {selectedBalance && <div className="col-12"><div className="alert alert-light border mb-0"><strong>{selectedBalance.name}:</strong> {selectedBalance.available === "Unlimited" ? "Unlimited leave available" : `${Number(selectedBalance.available).toFixed(1)} day(s) available. Carry forward: ${Number(selectedBalance.carry_forward).toFixed(1)}.`}{selectedBalance.code === "ML" && selectedBalance.cycle_start && <div className="small text-muted mt-1">Six-month cycle: {formatDate(selectedBalance.cycle_start)} to {formatDate(selectedBalance.cycle_end)}. Balance resets at the next cycle; previous cycle records remain stored.</div>}</div></div>}
             {approvalPreview && <div className="col-12"><div className={`alert ${approvalPreview.problem ? "alert-danger" : "alert-info"} mb-0`} role="status">
@@ -788,7 +918,7 @@ function Leave({ user, onNavigate }) {
         <>
           <div className="card border-0 shadow-sm mb-4"><div className="card-header bg-white"><h5 className="mb-0">Apply Permission</h5><small className="text-muted">Choose the date and exact time interval. Your reporting manager will be notified.</small></div><div className="card-body"><form onSubmit={submitPermission}><div className="row g-3">
             <div className="col-md-3"><label className="form-label">Permission Date</label><input type="date" className="form-control" min={todayIso} max={permissionMaxDate} value={permissionDate} onChange={(e) => setPermissionDate(e.target.value)} required /><small className="text-muted">Today up to {formatDate(permissionMaxDate)}.</small></div>
-            <div className="col-md-3"><label className="form-label">Start Time</label><input type="time" className="form-control" min={permissionDate === todayIso ? new Intl.DateTimeFormat("en-GB", { timeZone: "Asia/Kolkata", hour: "2-digit", minute: "2-digit", hourCycle: "h23" }).format(new Date()) : undefined} value={permissionStart} onChange={(e) => setPermissionStart(e.target.value)} required /></div>
+            <div className="col-md-3"><label className="form-label">Start Time</label><input type="time" className="form-control" min={permissionDate === todayIso ? new Intl.DateTimeFormat("en-GB", { timeZone: getOrganizationTimezone(), hour: "2-digit", minute: "2-digit", hourCycle: "h23" }).format(new Date()) : undefined} value={permissionStart} onChange={(e) => setPermissionStart(e.target.value)} required /></div>
             <div className="col-md-3"><label className="form-label">End Time</label><input type="time" className="form-control" value={permissionEnd} onChange={(e) => setPermissionEnd(e.target.value)} required /></div>
             <div className="col-md-12"><label className="form-label">Reason</label><textarea className="form-control" rows="2" maxLength="1000" value={permissionReason} onChange={(e) => setPermissionReason(e.target.value)} required /></div>
           </div><button className="btn btn-primary mt-3" disabled={submitting}>{submitting ? "Submitting..." : "Submit Permission"}</button></form></div></div>
@@ -800,7 +930,11 @@ function Leave({ user, onNavigate }) {
         <WeeklyOffSelection user={user} />
       ) : activeTab === "approvals" && isApprover ? (
         <>
-        <div className="card border-0 shadow-sm"><div className="card-header bg-white d-flex justify-content-between"><div><h5 className="mb-0">Pending Leave Approvals</h5><small className="text-muted">Review, approve or reject employee leave.</small></div><span className="badge bg-primary">{pendingRequests.length} pending</span></div><div className="card-body p-0">{renderRequestsTable(pendingRequests, true)}</div></div>
+        <div className="card border-0 shadow-sm"><div className="card-header bg-white d-flex justify-content-between"><div><h5 className="mb-0">Pending Leave Approvals</h5><small className="text-muted">Review, approve or reject employee leave.</small></div><span className="badge bg-primary">{pendingRequests.length} pending</span></div><div className="card-body p-0" style={{ maxHeight: "420px", overflowY: "auto" }}>{renderRequestsTable(pendingRequests, true)}</div></div>
+        {renderReadOnlyQueue(partiallyApprovedRequests, "Partially Approved Leave Requests")}
+        {renderReadOnlyQueue(approvedRequests, "Approved Leave Requests")}
+        {documentReviewRequests.length > 0 && <div className="card border-0 shadow-sm mt-4"><div className="card-header bg-white"><h5 className="mb-0">Medical Leave Supporting Document Review</h5><small className="text-muted">Review the employee's uploaded medical certificate before final approval.</small></div><div className="card-body p-0"><div className="table-responsive"><table className="table table-hover align-middle mb-0"><thead className="table-light"><tr><th>Employee</th><th>Leave Dates</th><th>Document</th><th>Uploaded</th><th className="text-end">Decision</th></tr></thead><tbody>{documentReviewRequests.map((request) => <tr key={request.id}><td><strong>{request.employee_name}</strong><div className="small text-muted">{request.employee_id || ""}</div></td><td>{formatDate(request.from_date)} – {formatDate(request.to_date)}</td><td><div className="d-flex flex-wrap gap-2"><button type="button" className="btn btn-sm btn-outline-primary" onClick={() => viewAttachment(request)}><i className="bi bi-eye me-1" />View</button><button type="button" className="btn btn-sm btn-outline-secondary" onClick={() => downloadAttachment(request)}><i className="bi bi-download me-1" />Download</button></div><div className="small text-muted text-break mt-1">{request.attachment_name || "Medical certificate"} · Version {request.supporting_document_version || 1}</div></td><td>{formatDateTime(request.updated_at)}</td><td className="text-end"><div className="d-flex flex-wrap justify-content-end gap-2"><button className="btn btn-sm btn-success" disabled={processingId === request.id} onClick={() => handleSupportingDocumentDecision(request, "approve")}>Approve Document</button><button className="btn btn-sm btn-outline-danger" disabled={processingId === request.id} onClick={() => handleSupportingDocumentDecision(request, "reject")}>Reject Document</button></div></td></tr>)}</tbody></table></div></div></div>}
+        {isHrAdmin && expiredDocumentReviews.length > 0 && <div className="card border-0 shadow-sm mt-4"><div className="card-header bg-white"><h5 className="mb-0">Expired Medical Leave Documents – HR Admin Resolution</h5><small className="text-muted">These requests remain partially approved until HR Admin resolves them.</small></div><div className="card-body p-0"><div className="table-responsive"><table className="table table-hover align-middle mb-0"><thead className="table-light"><tr><th>Employee</th><th>Leave Dates</th><th>Deadline</th><th>Reason</th><th className="text-end">Action</th></tr></thead><tbody>{expiredDocumentReviews.map((request) => <tr key={request.id}><td><strong>{request.employee_name}</strong><div className="small text-muted">{request.employee_id || ""}</div></td><td>{formatDate(request.from_date)} – {formatDate(request.to_date)}</td><td>{formatDateTime(request.supporting_document_deadline)}</td><td>{request.reason}</td><td className="text-end"><button className="btn btn-sm btn-outline-danger" disabled={processingId === request.id} onClick={() => resolveExpiredMedicalLeave(request)}>Reject Request</button></td></tr>)}</tbody></table></div></div></div>}
         {leaveCancellations.length > 0 && <div className="card border-0 shadow-sm mt-4"><div className="card-header bg-white d-flex justify-content-between"><div><h5 className="mb-0">Leave Cancellation Requests</h5><small className="text-muted">Approved leave you approved that the employee asked to cancel. The leave stays approved until you decide.</small></div><span className="badge bg-warning text-dark align-self-start">{leaveCancellations.length} pending</span></div><div className="card-body p-0">{renderRequestsTable(leaveCancellations, true, true)}</div></div>}
         </>
       ) : activeTab === "reports" && isAdminApprover ? (
@@ -823,7 +957,20 @@ function Leave({ user, onNavigate }) {
           </div></form></div></div></div>
         </div>
       ) : (
-        <div className="card border-0 shadow-sm"><div className="card-header bg-white"><h5 className="mb-0">Leave Notifications</h5></div><div className="card-body"><div className="row g-2 mb-3"><div className="col-sm-6 col-md-4"><label className="form-label" htmlFor="leave-notification-date">Date</label><input id="leave-notification-date" type="date" className="form-control" value={leaveNotificationDate} onChange={(event) => setLeaveNotificationDate(event.target.value)} /></div><div className="col-sm-6 col-md-4"><label className="form-label" htmlFor="leave-notification-star">Starred status</label><select id="leave-notification-star" className="form-select" value={leaveNotificationStarFilter} onChange={(event) => setLeaveNotificationStarFilter(event.target.value)}><option value="all">All</option><option value="starred">Starred</option><option value="unstarred">Unstarred</option></select></div></div>{visibleLeaveNotifications.length === 0 ? <div className="text-muted">No leave notifications match the selected filters.</div> : visibleLeaveNotifications.map((item) => <div className={`border rounded p-3 mb-3 ${item.is_read ? "bg-light" : ""}`} key={item.id}><div className="d-flex flex-wrap justify-content-between gap-3"><div className="flex-grow-1"><div className="d-flex align-items-center gap-2"><strong>{item.title}</strong><span className="small text-muted">{item.leave_notification_id}</span>{!item.is_read && <span className="badge bg-primary">New</span>}</div><div className="mt-1">{item.message}</div>        <small className="text-muted">{item.created_at ? formatDateTime(item.created_at) : ""} IST</small></div><div className="d-flex align-items-start gap-2">{item.permission_request_id && <button type="button" className="btn btn-sm btn-outline-primary" onClick={() => setActiveTab("permissions")}>Review request</button>}{item.attendance_request_id && <button type="button" className="btn btn-sm btn-outline-primary" onClick={() => { if (["hr admin", "administrator"].includes(role)) sessionStorage.setItem("hrms_open_attendance_request", item.attendance_request_id); onNavigate?.("attendance"); }}>{["hr admin", "administrator"].includes(role) ? "Review & Respond" : "View request"}</button>}{item.weekly_off_request_id && ["hr admin", "administrator"].includes(role) && <button type="button" className="btn btn-sm btn-outline-primary" onClick={() => setActiveTab("weekly-off")}>Review Weekly Off</button>}<button type="button" className="btn btn-sm btn-outline-warning" title={item.is_starred ? "Unstar" : "Star"} aria-label={item.is_starred ? "Unstar leave notification" : "Star leave notification"} disabled={processingId === item.leave_notification_id} onClick={() => handleLeaveNotificationAction(item, item.is_starred ? "unstar" : "star")}><i className={`bi ${item.is_starred ? "bi-star-fill" : "bi-star"}`} /></button>{!item.is_read && <button type="button" className="btn btn-sm btn-outline-success" title="Mark as read" aria-label="Mark leave notification as read" disabled={processingId === item.leave_notification_id} onClick={() => handleLeaveNotificationAction(item, "read")}><i className="bi bi-check-lg" /></button>}<button type="button" className="btn btn-sm btn-outline-danger" title="Delete" aria-label="Delete leave notification" disabled={processingId === item.leave_notification_id} onClick={() => handleLeaveNotificationAction(item, "delete")}><i className="bi bi-trash" /></button></div></div></div>)}</div></div>
+        <div className="card border-0 shadow-sm"><div className="card-header bg-white"><h5 className="mb-0">Leave Notifications</h5></div><div className="card-body"><div className="row g-2 mb-3"><div className="col-sm-6 col-md-4"><label className="form-label" htmlFor="leave-notification-date">Date</label><input id="leave-notification-date" type="date" className="form-control" value={leaveNotificationDate} onChange={(event) => setLeaveNotificationDate(event.target.value)} /></div><div className="col-sm-6 col-md-4"><label className="form-label" htmlFor="leave-notification-star">Starred status</label><select id="leave-notification-star" className="form-select" value={leaveNotificationStarFilter} onChange={(event) => setLeaveNotificationStarFilter(event.target.value)}><option value="all">All</option><option value="starred">Starred</option><option value="unstarred">Unstarred</option></select></div></div>{visibleLeaveNotifications.length === 0 ? <div className="text-muted">No leave notifications match the selected filters.</div> : visibleLeaveNotifications.map((item) => <div className={`border rounded p-3 mb-3 ${item.is_read ? "bg-light" : ""}`} key={item.id}><div className="d-flex flex-wrap justify-content-between gap-3"><div className="flex-grow-1"><div className="d-flex align-items-center gap-2"><strong>{item.title}</strong><span className="small text-muted">{item.leave_notification_id}</span>{!item.is_read && <span className="badge bg-primary">New</span>}</div><div className="mt-1">{item.message}</div>        <small className="text-muted">{item.created_at ? `${formatDateTime(item.created_at)} ${getOrganizationTimezoneLabel(parseInstant(item.created_at) || new Date())}` : ""}</small></div><div className="d-flex align-items-start gap-2">{item.permission_request_id && <button type="button" className="btn btn-sm btn-outline-primary" onClick={() => setActiveTab("permissions")}>Review request</button>}{item.attendance_request_id && <button type="button" className="btn btn-sm btn-outline-primary" onClick={() => { if (["hr admin", "administrator"].includes(role)) sessionStorage.setItem("hrms_open_attendance_request", item.attendance_request_id); onNavigate?.("attendance"); }}>{["hr admin", "administrator"].includes(role) ? "Review & Respond" : "View request"}</button>}{item.weekly_off_request_id && ["hr admin", "administrator"].includes(role) && <button type="button" className="btn btn-sm btn-outline-primary" onClick={() => setActiveTab("weekly-off")}>Review Weekly Off</button>}<button type="button" className="btn btn-sm btn-outline-warning" title={item.is_starred ? "Unstar" : "Star"} aria-label={item.is_starred ? "Unstar leave notification" : "Star leave notification"} disabled={processingId === item.leave_notification_id} onClick={() => handleLeaveNotificationAction(item, item.is_starred ? "unstar" : "star")}><i className={`bi ${item.is_starred ? "bi-star-fill" : "bi-star"}`} /></button>{!item.is_read && <button type="button" className="btn btn-sm btn-outline-success" title="Mark as read" aria-label="Mark leave notification as read" disabled={processingId === item.leave_notification_id} onClick={() => handleLeaveNotificationAction(item, "read")}><i className="bi bi-check-lg" /></button>}<button type="button" className="btn btn-sm btn-outline-danger" title="Delete" aria-label="Delete leave notification" disabled={processingId === item.leave_notification_id} onClick={() => handleLeaveNotificationAction(item, "delete")}><i className="bi bi-trash" /></button></div></div></div>)}</div></div>
+      )}
+      {documentPreview && (
+        <div className="position-fixed top-0 start-0 w-100 h-100 d-flex align-items-center justify-content-center p-2 p-md-4" style={{ zIndex: 1080, background: "rgba(15, 23, 42, 0.72)" }} role="dialog" aria-modal="true" aria-label="Medical supporting document preview">
+          <div className="bg-white rounded shadow-lg w-100 d-flex flex-column" style={{ maxWidth: "1100px", height: "min(92vh, 900px)" }}>
+            <div className="d-flex flex-wrap align-items-center justify-content-between gap-2 border-bottom p-3">
+              <div className="fw-semibold text-break">{documentPreview.name}</div>
+              <div className="d-flex gap-2"><button type="button" className="btn btn-sm btn-outline-secondary" onClick={() => { const link = document.createElement("a"); link.href = documentPreview.url; link.download = documentPreview.name; link.click(); }}>Download</button><button type="button" className="btn btn-sm btn-outline-danger" onClick={closeDocumentPreview} aria-label="Close document preview"><i className="bi bi-x-lg" /> Close</button></div>
+            </div>
+            <div className="flex-grow-1 overflow-auto p-2 p-md-3 text-center">
+              {documentPreview.mime === "application/pdf" ? <iframe title={documentPreview.name} src={documentPreview.url} className="w-100 h-100 border rounded" style={{ minHeight: "60vh" }} /> : <img src={documentPreview.url} alt={documentPreview.name} className="img-fluid rounded" style={{ maxHeight: "100%", objectFit: "contain" }} />}
+            </div>
+          </div>
+        </div>
       )}
     </div>
   );

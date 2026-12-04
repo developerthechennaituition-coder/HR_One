@@ -391,6 +391,56 @@ class AttendanceRequestWorkflowTests(unittest.TestCase):
         history = ar.my_attendance_requests(self.employee["auth"])
         self.assertEqual(history[0]["status"], "approved")
 
+    def test_automatic_no_punch_absent_after_not_marked_can_be_approved(self):
+        # A system-generated ESSL absent is an automatic transition from the
+        # Not Marked snapshot, not a competing HR/manual edit.
+        created = ar.create_attendance_request(
+            payload(("2026-09-06", "Weekly Off")), self.employee["auth"],
+        )
+        db["attendance"].insert_one({
+            "user_id": str(self.employee["_id"]), "employee_id": "E-201",
+            "attendance_date": "2026-09-06", "status": "Absent",
+            "attendance_source": "ESSL", "attendance_type": "OFFICE",
+            "check_in_time": None, "check_out_time": None,
+            "first_half_status": "Absent", "second_half_status": "Absent",
+            "marked_by": "system",
+        })
+
+        detail = ar.get_attendance_request(created["id"], self.hr["auth"])
+        self.assertEqual(detail["dates"][0]["current_status"], "Absent")
+        self.assertIsNone(detail["dates"][0].get("eligibility_message"))
+
+        result = ar.respond_to_attendance_request(
+            created["id"], decisions(("2026-09-06", "Weekly Off")), self.hr["auth"],
+        )
+        self.assertEqual(result["status"], "approved")
+        saved = db["attendance"].find_one({
+            "user_id": str(self.employee["_id"]), "attendance_date": "2026-09-06",
+        })
+        self.assertEqual(saved["status"], "Weekly Off")
+        self.assertEqual(saved["attendance_source"], "ATTENDANCE_REQUEST")
+        self.assertEqual(self.calendar_day(self.employee, "2026-09-06")["status"], "Weekly Off")
+
+    def test_explicit_manual_absent_after_not_marked_remains_a_conflict(self):
+        created = ar.create_attendance_request(
+            payload(("2026-09-07", "Present")), self.employee["auth"],
+        )
+        db["attendance"].insert_one({
+            "user_id": str(self.employee["_id"]), "employee_id": "E-201",
+            "attendance_date": "2026-09-07", "status": "Absent",
+            "attendance_source": "MANUAL", "attendance_type": "OFFICE",
+            "check_in_time": None, "check_out_time": None,
+        })
+
+        self.assert_http(
+            409, ar.respond_to_attendance_request,
+            created["id"], decisions(("2026-09-07", "Present")), self.hr["auth"],
+        )
+        saved = db["attendance"].find_one({
+            "user_id": str(self.employee["_id"]), "attendance_date": "2026-09-07",
+        })
+        self.assertEqual((saved["status"], saved["attendance_source"]), ("Absent", "MANUAL"))
+
     def test_existing_records_created_after_submission_are_preserved(self):
         created = ar.create_attendance_request(payload(("2026-09-07", "Present"), ("2026-09-08", "Present")), self.employee["auth"])
         db["attendance"].insert_one({"user_id": str(self.employee["_id"]), "employee_id": "E-201", "attendance_date": "2026-09-08",

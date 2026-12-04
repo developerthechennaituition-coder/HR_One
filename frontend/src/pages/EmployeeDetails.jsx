@@ -1,3 +1,4 @@
+import { getOrganizationTimezone } from "../services/organizationTime.js";
 import { HRONE_API_BASE } from "../config/api.js";
 import { parseInstant } from "../services/attendanceHistoryFormat.js";
 import { useEffect, useMemo, useState } from "react";
@@ -68,7 +69,7 @@ function formatDateTime(value) {
     }
 
     return date.toLocaleString("en-IN", {
-      timeZone: "Asia/Kolkata",
+      timeZone: getOrganizationTimezone(),
       day: "2-digit",
       month: "2-digit",
       year: "numeric",
@@ -1584,6 +1585,7 @@ export default function EmployeeDetails({
             }
             editing={isEditing}
             onChange={handleChange}
+            disabled
           />
 
           <Field

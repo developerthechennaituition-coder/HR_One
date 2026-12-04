@@ -1,3 +1,4 @@
+import { getOrganizationTimezone, getOrganizationTimezoneLabel } from "../services/organizationTime.js";
 import { HRONE_API_BASE } from "../config/api.js";
 import { useEffect, useRef, useState } from "react";
 import { logout } from "../logout";
@@ -55,6 +56,10 @@ function Header({
 }) {
   const [isProfileOpen, setIsProfileOpen] =
     useState(false);
+  const [isClockOpen, setIsClockOpen] = useState(false);
+  const [clockNow, setClockNow] = useState(() => Date.now());
+  const [clockOffset, setClockOffset] = useState(0);
+  const [clockTimezone, setClockTimezone] = useState(getOrganizationTimezone());
 
   const [isReportingManager, setIsReportingManager] =
     useState(false);
@@ -63,6 +68,50 @@ function Header({
 
   const pageTitle =
     pageTitles[activePage] || "Dashboard";
+
+  // The backend is the source of truth for the organization's timezone.
+  // Keep the displayed clock synchronized to its epoch time, not the device TZ.
+  useEffect(() => {
+    let cancelled = false;
+    const loadOrganizationClock = async () => {
+      try {
+        const requestStartedAt = Date.now();
+        const response = await fetch(`${HRONE_API_BASE}/api/system/time`, {
+          cache: "no-store",
+          headers: { Accept: "application/json" },
+        });
+        if (!response.ok) return;
+        const data = await response.json();
+        if (cancelled) return;
+        if (Number.isFinite(data?.server_time_ms)) {
+          const requestMidpoint = (requestStartedAt + Date.now()) / 2;
+          setClockOffset(data.server_time_ms - requestMidpoint);
+        }
+        if (typeof data?.timezone === "string" && data.timezone.trim()) {
+          setClockTimezone(data.timezone);
+        }
+      } catch {
+        // Keep the safe India-time fallback if the clock endpoint is offline.
+      }
+    };
+    loadOrganizationClock();
+    const syncTimer = window.setInterval(loadOrganizationClock, 5 * 60 * 1000);
+    const tickTimer = window.setInterval(() => setClockNow(Date.now()), 1000);
+    return () => {
+      cancelled = true;
+      window.clearInterval(syncTimer);
+      window.clearInterval(tickTimer);
+    };
+  }, []);
+
+  const organizationNow = new Date(clockNow + clockOffset);
+  const clockDate = new Intl.DateTimeFormat("en-IN", {
+    timeZone: clockTimezone, weekday: "long", day: "2-digit", month: "long", year: "numeric",
+  }).format(organizationNow);
+  const clockTime = new Intl.DateTimeFormat("en-IN", {
+    timeZone: clockTimezone, hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: true,
+  }).format(organizationNow);
+  const clockZoneLabel = getOrganizationTimezoneLabel(organizationNow);
 
   // ==========================================================
   // CHECK REPORTING MANAGER STATUS
@@ -202,6 +251,39 @@ function Header({
           user={user}
           onNavigate={onNavigate}
         />
+
+        {/* Organization date and time */}
+        <div className="organization-clock-wrap">
+          <button
+            type="button"
+            className="organization-clock-trigger"
+            aria-label="View current organization date and time"
+            aria-expanded={isClockOpen}
+            aria-haspopup="dialog"
+            title="Current organization date and time"
+            onClick={() => setIsClockOpen((open) => !open)}
+          >
+            <span className="organization-clock-icon" aria-hidden="true">
+              <i className="bi bi-calendar2-week" />
+              <i className="bi bi-clock-fill" />
+            </span>
+          </button>
+          {isClockOpen && (
+            <section className="organization-clock-panel" role="dialog" aria-label="Current organization date and time">
+              <div className="d-flex align-items-start justify-content-between gap-3">
+                <div>
+                  <div className="small text-muted mb-1">Organization date &amp; time</div>
+                  <div className="fw-semibold organization-clock-date">{clockDate}</div>
+                  <div className="organization-clock-time" aria-live="off">{clockTime}</div>
+                  <div className="small text-muted">{clockZoneLabel} · {clockTimezone}</div>
+                </div>
+                <button type="button" className="btn btn-sm btn-outline-secondary" onClick={() => setIsClockOpen(false)} aria-label="Close">
+                  <i className="bi bi-x-lg" aria-hidden="true" />
+                </button>
+              </div>
+            </section>
+          )}
+        </div>
 
         {/* User Profile Menu */}
         <div

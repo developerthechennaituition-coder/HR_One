@@ -1,3 +1,4 @@
+import { getOrganizationTimezone } from "../services/organizationTime.js";
 import { useEffect, useMemo, useState } from "react";
 import { HRONE_API_BASE } from "../config/api.js";
 
@@ -5,7 +6,7 @@ const API = `${HRONE_API_BASE}/api/attendance`;
 
 function currentMonthParts() {
   const parts = new Intl.DateTimeFormat("en-CA", {
-    timeZone: "Asia/Kolkata", year: "numeric", month: "2-digit",
+    timeZone: getOrganizationTimezone(), year: "numeric", month: "2-digit",
   }).formatToParts(new Date());
   const values = Object.fromEntries(parts.map(({ type, value }) => [type, value]));
   return { month: Number(values.month), year: Number(values.year) };

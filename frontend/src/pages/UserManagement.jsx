@@ -467,10 +467,13 @@ function UserManagement() {
                 id={`user-${name}`}
                 name={name}
                 type={type}
-                required
-                className={`form-control ${fieldErrors[name] ? "is-invalid" : ""}`}
+                required={name !== "employee_id" || !editingId}
+                readOnly={name === "employee_id" && Boolean(editingId)}
+                aria-readonly={name === "employee_id" && Boolean(editingId) ? "true" : undefined}
+                className={`form-control ${name === "employee_id" && editingId ? "bg-light" : ""} ${fieldErrors[name] ? "is-invalid" : ""}`}
                 value={formValues[name]}
                 onChange={(event) => {
+                  if (name === "employee_id" && editingId) return;
                   setFormValues({
                     ...formValues,
                     [name]: event.target.value,
