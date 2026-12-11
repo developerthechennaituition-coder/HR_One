@@ -81,6 +81,17 @@ def _require_hr_admin(user: dict[str, Any]) -> None:
         )
 
 
+
+
+def _stored_reporting_manager_id(user: dict[str, Any] | None) -> str:
+    if not user:
+        return ""
+    manager_id = str(user.get("reporting_manager_id") or "")
+    if manager_id:
+        return manager_id
+    details = employee_details_collection.find_one({"user_id": str(user.get("_id") or "")}, {"reporting_manager_id": 1}) or {}
+    return str(details.get("reporting_manager_id") or "")
+
 def _is_reporting_manager(user_id: str) -> bool:
     """
     A user is considered a Reporting Manager when at least one
@@ -100,17 +111,69 @@ def _is_reporting_manager(user_id: str) -> bool:
         },
     )
 
-    return manager is not None
+    if manager is not None:
+        return True
+    return employee_details_collection.find_one(
+        {"reporting_manager_id": user_id},
+        {"_id": 1},
+    ) is not None
+
+
+def _has_line_manager_team(user_id: str) -> bool:
+    """True when an active employee's Reporting Manager reports to this user."""
+    if not ObjectId.is_valid(user_id):
+        return False
+    direct_ids = {str(item["_id"]) for item in users_collection.find(
+        {"reporting_manager_id": user_id, "is_active": True}, {"_id": 1}
+    )}
+    for detail in employee_details_collection.find({"reporting_manager_id": user_id}, {"user_id": 1}):
+        value = str(detail.get("user_id") or "")
+        if ObjectId.is_valid(value) and users_collection.find_one(
+            {"_id": ObjectId(value), "is_active": True}, {"_id": 1}
+        ):
+            direct_ids.add(value)
+    if not direct_ids:
+        return False
+    if users_collection.find_one(
+        {"reporting_manager_id": {"$in": list(direct_ids)}, "is_active": True}, {"_id": 1}
+    ):
+        return True
+    return employee_details_collection.find_one(
+        {"reporting_manager_id": {"$in": list(direct_ids)}}, {"_id": 1}
+    ) is not None
 
 
 def _require_reporting_manager(user: dict[str, Any]) -> None:
     user_id = str(user["_id"])
-
-    if not _is_reporting_manager(user_id):
+    if not (_is_reporting_manager(user_id) or _has_line_manager_team(user_id)):
         raise HTTPException(
             status_code=403,
-            detail="Only Reporting Managers can access Team Members",
+            detail="Only an assigned Reporting Manager or Line Manager can access Team Members",
         )
+
+
+def _team_member_for_manager(manager: dict[str, Any], member_id: str) -> dict[str, Any] | None:
+    """Return a descendant only when the reporting chain leads back to this manager."""
+    if not ObjectId.is_valid(member_id):
+        return None
+    manager_id = str(manager["_id"])
+    member = users_collection.find_one({"_id": ObjectId(member_id), "is_active": True})
+    if not member or member_id == manager_id:
+        return None
+    seen = {member_id}
+    current_id = _stored_reporting_manager_id(member)
+    depth = 0
+    while ObjectId.is_valid(current_id) and current_id not in seen and depth < 100:
+        if current_id == manager_id:
+            member["_team_view_level"] = depth
+            return member
+        seen.add(current_id)
+        parent = users_collection.find_one({"_id": ObjectId(current_id), "is_active": True})
+        if not parent:
+            break
+        current_id = _stored_reporting_manager_id(parent)
+        depth += 1
+    return None
 
 
 # ============================================================
@@ -212,14 +275,22 @@ def _serialize_team_member(
             or ("Active" if user.get("is_active") else "Inactive")
         ),
 
-        "reporting_manager_id": user.get(
-            "reporting_manager_id"
-        ),
+        "reporting_manager_id": _stored_reporting_manager_id(user),
         "reporting_manager": (
             _serialize_manager(reporting_manager)
             if reporting_manager
             else None
         ),
+        "working_category": details.get("working_category"),
+        "working_type": details.get("working_type"),
+        "scheduled_work_start_time": details.get("scheduled_work_start_time"),
+        "scheduled_work_end_time": details.get("scheduled_work_end_time"),
+        "scheduled_work_duration": details.get("scheduled_work_duration"),
+        "working_schedule_starting_date": details.get("working_schedule_starting_date"),
+        "working_days": details.get("working_days") or details.get("working_days_per_week") or details.get("weekly_working_days"),
+        "break_details": details.get("break_details") or details.get("breaks") or [],
+        "break_start_time": details.get("break_start_time"),
+        "break_end_time": details.get("break_end_time"),
     }
 
 
@@ -263,20 +334,25 @@ def reporting_manager_status(
 
     user_id = str(user["_id"])
 
-    is_manager = _is_reporting_manager(user_id)
+    is_reporting_manager = _is_reporting_manager(user_id)
+    is_line_manager = _has_line_manager_team(user_id)
 
     return {
-        "is_reporting_manager": is_manager,
+        "is_reporting_manager": is_reporting_manager or is_line_manager,
+        "is_line_manager": is_line_manager,
         "user_id": user_id,
-        "team_member_count": (
-            users_collection.count_documents(
-                {
-                    "reporting_manager_id": user_id,
-                    "is_active": True,
-                }
-            )
-            if is_manager
-            else 0
+        "team_member_count": users_collection.count_documents(
+            {"reporting_manager_id": user_id, "is_active": True}
+        ),
+        "line_team_member_count": (
+            users_collection.count_documents({
+                "reporting_manager_id": {"$in": [
+                    str(item["_id"]) for item in users_collection.find(
+                        {"reporting_manager_id": user_id, "is_active": True}, {"_id": 1}
+                    )
+                ]},
+                "is_active": True,
+            }) if is_line_manager else 0
         ),
     }
 
@@ -380,6 +456,13 @@ def get_reporting_manager(
             }
         )
 
+    line_manager = (
+        users_collection.find_one(
+            {"_id": ObjectId(_stored_reporting_manager_id(manager)), "is_active": True}
+        )
+        if manager and ObjectId.is_valid(_stored_reporting_manager_id(manager))
+        else None
+    )
     return {
         "user_id": user_id,
         "reporting_manager_id": (
@@ -392,6 +475,7 @@ def get_reporting_manager(
             if manager
             else None
         ),
+        "line_manager": _serialize_manager(line_manager) if line_manager else None,
         **_approver_assignments(target),
     }
 
@@ -671,65 +755,83 @@ def set_reporting_manager(
 
 @router.get("/team-members/list")
 def get_team_members(
+    manager_id: str | None = None,
+    view_as: str = "reporting_manager",
     authorization: str | None = Header(default=None),
 ):
-    """
-    Returns only the direct reports of the logged-in
-    Reporting Manager.
-    """
+    """Return direct reports or employees whose Reporting Manager reports to this Line Manager."""
+    viewer = _current_user(authorization)
+    _require_reporting_manager(viewer)
+    viewer_id = str(viewer["_id"])
+    if view_as not in {"reporting_manager", "line_manager"}:
+        raise HTTPException(status_code=400, detail="Invalid team view.")
 
-    manager = _current_user(authorization)
+    selected_id = str(manager_id or viewer_id)
+    if selected_id != viewer_id:
+        selected_manager = _team_member_for_manager(viewer, selected_id)
+        if not selected_manager:
+            raise HTTPException(status_code=403, detail="You can only view teams within your reporting hierarchy.")
+        query = {"reporting_manager_id": selected_id, "is_active": True}
+        manager_for_response = selected_manager
+    elif view_as == "reporting_manager":
+        query = {"reporting_manager_id": viewer_id, "is_active": True}
+        manager_for_response = viewer
+    else:
+        direct_ids = {str(item["_id"]) for item in users_collection.find(
+            {"reporting_manager_id": viewer_id, "is_active": True}, {"_id": 1}
+        )}
+        for detail in employee_details_collection.find({"reporting_manager_id": viewer_id}, {"user_id": 1}):
+            value = str(detail.get("user_id") or "")
+            if ObjectId.is_valid(value) and users_collection.find_one(
+                {"_id": ObjectId(value), "is_active": True}, {"_id": 1}
+            ):
+                direct_ids.add(value)
+        direct_ids = list(direct_ids)
+        query = {"reporting_manager_id": {"$in": direct_ids}, "is_active": True} if direct_ids else {"_id": {"$exists": False}}
+        manager_for_response = viewer
 
-    _require_reporting_manager(manager)
-
-    manager_id = str(manager["_id"])
-
-    users = list(
-        users_collection.find(
-            {
-                "reporting_manager_id": manager_id,
-                "is_active": True,
-            }
-        ).sort(
-            "name",
-            1,
-        )
-    )
+    users_by_id = {str(item["_id"]): item for item in users_collection.find(query)}
+    if selected_id != viewer_id or view_as == "reporting_manager":
+        legacy_manager_ids = [selected_id]
+    else:
+        legacy_manager_ids = direct_ids if view_as == "line_manager" else [selected_id]
+    if legacy_manager_ids:
+        for detail in employee_details_collection.find({"reporting_manager_id": {"$in": legacy_manager_ids}}, {"user_id": 1, "reporting_manager_id": 1}):
+            employee_id = str(detail.get("user_id") or "")
+            if not ObjectId.is_valid(employee_id) or employee_id in users_by_id:
+                continue
+            account = users_collection.find_one({"_id": ObjectId(employee_id), "is_active": True})
+            if account:
+                users_by_id[employee_id] = account
 
     result = []
-
-    for user in users:
-
+    for user in users_by_id.values():
         user_id = str(user["_id"])
-
-        details = employee_details_collection.find_one(
-            {
-                "user_id": user_id,
-            }
+        details = employee_details_collection.find_one({"user_id": user_id})
+        actual_rm_id = _stored_reporting_manager_id(user)
+        actual_rm = users_collection.find_one(
+            {"_id": ObjectId(actual_rm_id), "is_active": True}
+        ) if ObjectId.is_valid(actual_rm_id) else None
+        item = _serialize_team_member(user, details, actual_rm)
+        item["has_team_members"] = (
+            users_collection.find_one({"reporting_manager_id": user_id, "is_active": True}, {"_id": 1}) is not None
+            or employee_details_collection.find_one({"reporting_manager_id": user_id}, {"_id": 1}) is not None
         )
+        item["team_view_level"] = "line_manager" if selected_id == viewer_id and view_as == "line_manager" else "reporting_manager"
+        result.append(item)
 
-        result.append(
-            _serialize_team_member(
-                user,
-                details,
-                manager,
-            )
-        )
-
+    result.sort(key=lambda item: (
+        str((item.get("reporting_manager") or {}).get("name") or "").casefold(),
+        str((item.get("reporting_manager") or {}).get("employee_id") or "").casefold(),
+        str(item.get("name") or "").casefold(),
+    ))
     return {
-        "reporting_manager": {
-            "id": manager_id,
-            "employee_id": manager.get("employee_id"),
-            "name": manager.get("name"),
-        },
+        "reporting_manager": _serialize_manager(manager_for_response),
+        "view_as": view_as if selected_id == viewer_id else "reporting_manager",
         "count": len(result),
         "team_members": result,
     }
 
-
-# ============================================================
-# TEAM MEMBER FULL PROFILE
-# ============================================================
 
 @router.get("/team-members/{member_id}")
 def get_team_member(
@@ -752,13 +854,7 @@ def get_team_member(
 
     manager_id = str(manager["_id"])
 
-    member = users_collection.find_one(
-        {
-            "_id": ObjectId(member_id),
-            "reporting_manager_id": manager_id,
-            "is_active": True,
-        }
-    )
+    member = _team_member_for_manager(manager, member_id)
 
     if not member:
         raise HTTPException(
@@ -774,11 +870,24 @@ def get_team_member(
         }
     )
 
-    return _serialize_team_member(
-        member,
-        details,
-        manager,
+    actual_manager_id = _stored_reporting_manager_id(member)
+    actual_reporting_manager = users_collection.find_one(
+        {"_id": ObjectId(actual_manager_id), "is_active": True}
+    ) if ObjectId.is_valid(actual_manager_id) else None
+    result = _serialize_team_member(member, details, actual_reporting_manager)
+    result["team_view_level"] = member.get("_team_view_level", 0)
+    reporting_manager = actual_reporting_manager
+    line_manager = (
+        users_collection.find_one({"_id": ObjectId(_stored_reporting_manager_id(reporting_manager)), "is_active": True})
+        if reporting_manager and ObjectId.is_valid(_stored_reporting_manager_id(reporting_manager))
+        else None
     )
+    result["line_manager"] = _serialize_manager(line_manager) if line_manager else None
+    for field in ("hod_id", "hr_admin_id"):
+        assigned_id = str(member.get(field) or "")
+        assigned = users_collection.find_one({"_id": ObjectId(assigned_id), "is_active": True}) if ObjectId.is_valid(assigned_id) else None
+        result[field.removesuffix("_id")] = _serialize_manager(assigned) if assigned else None
+    return result
 
 # ============================================================
 # TEAM MEMBER ATTENDANCE
@@ -822,13 +931,7 @@ def get_team_member_attendance(
     # Verify that employee belongs to this manager
     # --------------------------------------------------------
 
-    member = users_collection.find_one(
-        {
-            "_id": ObjectId(member_id),
-            "reporting_manager_id": manager_id,
-            "is_active": True,
-        }
-    )
+    member = _team_member_for_manager(manager, member_id)
 
     if not member:
         raise HTTPException(

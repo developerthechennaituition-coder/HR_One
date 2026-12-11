@@ -7,7 +7,7 @@ import MyHolidayCalendar from "../components/MyHolidayCalendar";
 import { authenticatedFetch as fetch } from "../services/authenticatedFetch";
 import { buildCalendarRange, clampMonth, dateState, isMonthInRange, isSelectableDate, minSelectableDate, monthOptions, yearOptions } from "../services/attendanceCalendarRange";
 import { formatAttendanceClock, parseInstant } from "../services/attendanceHistoryFormat";
-import { attendanceCalendarHalfSymbol, attendanceCalendarLabel, attendanceCalendarPortions, attendanceCalendarStatusKey, formatAttendanceCount, summarizeAttendancePortions } from "../services/attendanceCalendarStatus";
+import { attendanceCalendarHalfSymbol, attendanceCalendarLabel, attendanceCalendarPortions, attendanceCalendarStatusKey, attendanceCalendarSplitBackground, formatAttendanceCount, summarizeAttendancePortions } from "../services/attendanceCalendarStatus";
 import { roleLabel } from "../services/roleLabels";
 
 const API_URL = HRONE_API_BASE + "/api/auth/me";
@@ -1164,8 +1164,7 @@ function Profile({ onNavigate }) {
 
           borderRadius: "8px",
 
-          backgroundColor:
-            colors.background,
+          background: attendanceCalendarSplitBackground(record) || colors.background,
 
           color: colors.text,
 

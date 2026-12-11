@@ -442,6 +442,11 @@ function UserAttendance({ session }) {
                   {[
                     ["Total Duration", summary.total_elapsed_duration || "0h 00m"],
                     ["Net Working Time", summary.total_working_duration || "0h 00m"],
+                    ["Approved OT", summary.total_overtime_duration || "0h 00m"],
+                    ["Compensatory Time Due", `${Math.floor((summary.total_compensatory_time_due_minutes || 0) / 60)}h ${(summary.total_compensatory_time_due_minutes || 0) % 60}m`],
+                    ["Compensatory Time Earned", `${Math.floor((summary.total_compensatory_time_earned_minutes || 0) / 60)}h ${(summary.total_compensatory_time_earned_minutes || 0) % 60}m`],
+                    ["Compensatory Time Settled", `${Math.floor((summary.total_compensatory_time_settled_minutes || 0) / 60)}h ${(summary.total_compensatory_time_settled_minutes || 0) % 60}m`],
+                    ["Compensatory Time Pending", `${Math.floor((summary.total_compensatory_time_pending_minutes || 0) / 60)}h ${(summary.total_compensatory_time_pending_minutes || 0) % 60}m`],
                     ["Break Time", summary.total_break_duration || "0h 00m"],
                     ["Half-Day Present", summary.half_day_present_days ?? 0],
                     ["Present Days", summary.present_days ?? 0],
@@ -477,6 +482,12 @@ function UserAttendance({ session }) {
                         <th>Leave Details</th>
                         <th>Total Duration</th>
                         <th>Net Working Time</th>
+                        <th>Approved OT</th>
+                        <th>OT Reason</th>
+                        <th>Compensatory Time Due</th>
+                        <th>Compensatory Time Earned</th>
+                        <th>Compensatory Time Settled</th>
+                        <th>Compensatory Time Pending</th>
                         <th>Break Time</th>
                         <th>Break Details</th>
                         <th>Half-Day Present</th>
@@ -536,6 +547,12 @@ function UserAttendance({ session }) {
                           </td>
                           <td className="text-nowrap">{record.total_duration || "0h 00m"}</td>
                           <td className="text-nowrap">{record.working_duration || "0h 00m"}</td>
+                          <td className="text-nowrap">{record.overtime_minutes ? `${Math.floor(record.overtime_minutes / 60)}h ${record.overtime_minutes % 60}m` : "—"}</td>
+                          <td>{record.overtime_reason || "—"}</td>
+                          <td className="text-nowrap">{record.compensatory_time_due_minutes ? `${Math.floor(record.compensatory_time_due_minutes / 60)}h ${record.compensatory_time_due_minutes % 60}m` : "—"}</td>
+                          <td className="text-nowrap">{record.compensatory_time_earned_minutes ? `${Math.floor(record.compensatory_time_earned_minutes / 60)}h ${record.compensatory_time_earned_minutes % 60}m` : "—"}</td>
+                          <td className="text-nowrap">{record.compensatory_time_settled_minutes ? `${Math.floor(record.compensatory_time_settled_minutes / 60)}h ${record.compensatory_time_settled_minutes % 60}m` : "—"}</td>
+                          <td className="text-nowrap">{record.compensatory_time_pending_minutes ? `${Math.floor(record.compensatory_time_pending_minutes / 60)}h ${record.compensatory_time_pending_minutes % 60}m` : "—"}</td>
                           <td className="text-nowrap">{record.break_duration || "0h 00m"}</td>
                           <td style={{ minWidth: 240, whiteSpace: "pre-line" }}>
                             {record.break_intervals?.length

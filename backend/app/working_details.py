@@ -7,6 +7,7 @@ schedule without rewriting attendance or payroll records.
 from __future__ import annotations
 
 from datetime import date, datetime, time, timedelta, timezone
+import re
 from typing import Any
 from app.db.mongodb import db
 
@@ -115,6 +116,48 @@ def applicable_schedule(user_id: str, attendance_date: date, user: dict[str, Any
         # threshold used by classify_half_day(), including legacy snapshots.
         "half_day_working_duration_text": format_hours_minutes(half_day_duration) if half_day_duration else "",
     }
+    # A manager-approved adjustment is a one-date override only. Keep the
+    # permanent schedule/history untouched and retain the original snapshot
+    # for attendance details/audit.
+    adjustment = None
+    # Real HRMS user IDs are Mongo ObjectId strings. Avoid an unnecessary
+    # database lookup for legacy/unit callers that pass non-ObjectId labels.
+    if re.fullmatch(r"[0-9a-fA-F]{24}", str(user_id)):
+        adjustment = db["time_adjustment_requests"].find_one({
+            "employee_user_id": str(user_id), "attendance_date": target, "status": "approved"
+        }, {"_id": 0})
+    if adjustment:
+        adjusted_start = adjustment.get("approved_check_in")
+        adjusted_end = adjustment.get("approved_check_out")
+        if adjusted_start and adjusted_end:
+            adjusted_duration = schedule_duration(adjusted_start, adjusted_end)
+            result.update({
+                "original_scheduled_work_start_time": result.get("scheduled_work_start_time"),
+                "original_scheduled_work_end_time": result.get("scheduled_work_end_time"),
+                "original_scheduled_work_duration": result.get("scheduled_work_duration"),
+                "scheduled_work_start_time": adjusted_start,
+                "scheduled_work_end_time": adjusted_end,
+                "scheduled_work_duration": adjusted_duration,
+                "scheduled_work_duration_text": format_hours_minutes(adjusted_duration),
+                "time_adjustment": {
+                    "request_id": adjustment.get("request_id"),
+                    "status": "approved",
+                    "approved_by": adjustment.get("decided_by_name"),
+                    "approved_at": adjustment.get("decided_at"),
+                    "original_check_in": result.get("original_scheduled_work_start_time"),
+                    "original_check_out": result.get("original_scheduled_work_end_time"),
+                    "approved_check_in": adjusted_start,
+                    "approved_check_out": adjusted_end,
+                    "compensatory_time_deducted_minutes": adjustment.get("compensatory_time_deducted_minutes", 0),
+                    "compensatory_time_earned_minutes": adjustment.get("compensatory_time_earned_minutes", 0),
+                    "compensatory_time_due_minutes": adjustment.get("compensatory_time_due_minutes", adjustment.get("remaining_shortage_minutes", 0)),
+                    "compensatory_time_due_status": adjustment.get("compensatory_time_due_status"),
+                    "compensatory_time_settled_minutes": adjustment.get("compensatory_time_settled_minutes", 0),
+                    "compensatory_time_pending_minutes": adjustment.get("compensatory_time_pending_minutes", 0),
+                    "compensatory_time_pending_status": adjustment.get("compensatory_time_pending_status"),
+                    "overtime_request_status": adjustment.get("overtime_request_status"),
+                },
+            })
     return result
 
 

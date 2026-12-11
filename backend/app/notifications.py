@@ -287,6 +287,7 @@ def create_system_notification(
     event_key: str,
     user_ids: list[str] | None = None,
     roles: set[str] | None = None,
+    notification_kind: str = "normal",
 ):
     """Persist idempotent organization notifications in each recipient's inbox."""
     existing_notification = notifications_collection.find_one(
@@ -310,6 +311,7 @@ def create_system_notification(
     document = {
         "notification_id": _next_business_id("common_notification", "N"),
         "notification_type": "organization",
+        "notification_kind": notification_kind,
         "title": title,
         "message": message,
         "created_by_user_id": "system",
@@ -759,6 +761,7 @@ def serialize_notification(
             "",
         ),
         "notification_type": notification.get("notification_type", "announcement"),
+        "notification_kind": notification.get("notification_kind", "normal"),
         "birthday_event_id": notification.get("birthday_event_id"),
         "birthday_employee_id": notification.get("birthday_employee_id"),
         "birthday_noted": bool(
@@ -1123,7 +1126,9 @@ def list_my_notifications(
 
     return {
         "notifications": response,
-        "unread_count": _unread_common_count_for_user(user_id),
+        "normal_unread_count": _unread_common_count_for_user(user_id),
+        "leave_unread_count": _unread_leave_count_for_user(user_id),
+        "unread_count": _unread_common_count_for_user(user_id) + _unread_leave_count_for_user(user_id),
     }
 
 
@@ -1221,7 +1226,37 @@ def get_notification_snapshot(
         },
         {"leave_notification_id": 1},
     )
+    # Lightweight per-module indicators let the sidebar point users to
+    # approval work without treating every general announcement as an approval.
+    unread_recipient_states = list(notification_recipients_collection.find(
+        {"user_id": user_id, "is_read": {"$ne": True}, "is_deleted": {"$ne": True}},
+        {"notification_id": 1},
+    ))
+    unread_common_ids = [item["notification_id"] for item in unread_recipient_states if item.get("notification_id")]
+    unread_common = list(notifications_collection.find(
+        {"_id": {"$in": unread_common_ids}, "is_deleted": {"$ne": True}, "status": {"$ne": "HOLD"}},
+        {"title": 1, "notification_type": 1},
+    )) if unread_common_ids else []
+    unread_leave = list(leave_notifications_collection.find(
+        {"recipient_user_id": user_id, "is_read": {"$ne": True}, "is_deleted": {"$ne": True}, "deleted_at": None},
+        {"title": 1, "notification_type": 1},
+    ))
+    approval_titles = [
+        str(item.get("title") or "").strip().lower()
+        for item in [*unread_common, *unread_leave]
+    ]
+    pending_time_adjustment = db["time_adjustment_requests"].find_one({
+        "status": "pending", "current_approver_id": user_id,
+    }, {"_id": 1}) is not None
+    approval_indicators = {
+        "time_adjustment": pending_time_adjustment,
+        "attendance": any("attendance" in title and any(word in title for word in ("request", "approval", "forward")) for title in approval_titles) or pending_time_adjustment,
+        "leave": any("leave" in title and any(word in title for word in ("request", "approval", "forward")) for title in approval_titles),
+        "permission": any("permission" in title and any(word in title for word in ("request", "approval", "forward")) for title in approval_titles),
+        "weekly_off": any("weekly off" in title and any(word in title for word in ("request", "approval", "forward")) for title in approval_titles),
+    }
     return {
+        "approval_indicators": approval_indicators,
         "notification_ids": [
             *[item["notification_id"] for item in common if item.get("notification_id")],
         ],
@@ -1230,7 +1265,9 @@ def get_notification_snapshot(
             for item in leave
             if item.get("leave_notification_id")
         ],
-        "unread_count": _unread_common_count_for_user(user_id),
+        "normal_unread_count": _unread_common_count_for_user(user_id),
+        "leave_unread_count": _unread_leave_count_for_user(user_id),
+        "unread_count": _unread_common_count_for_user(user_id) + _unread_leave_count_for_user(user_id),
     }
 
 

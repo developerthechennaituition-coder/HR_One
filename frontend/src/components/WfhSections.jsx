@@ -98,8 +98,8 @@ export function WfhPermissionSection({ settings, day, companyDate }) {
         <Fact label="Permitted period">
           {settings?.wfh_permitted_from && settings?.wfh_permitted_to ? `${settings.wfh_permitted_from} to ${settings.wfh_permitted_to}` : "Not configured"}
         </Fact>
-        <Fact label="Starting time">{formatClock(settings?.wfh_permitted_start_time)}</Fact>
-        <Fact label="Ending time">{formatClock(settings?.wfh_permitted_end_time)}</Fact>
+        <Fact label="Scheduled start time">{formatClock(settings?.wfh_permitted_start_time)}</Fact>
+        <Fact label="Scheduled end time">{formatClock(settings?.wfh_permitted_end_time)}</Fact>
         <Fact label="Daily duration">{scheduleMinutes ? formatDuration(scheduleMinutes) : "—"}</Fact>
         <Fact label="Today">
           <button type="button" className="wfh-today-status" onClick={() => setShowTodayDetails(true)}
@@ -135,16 +135,59 @@ export function WfhPermissionSection({ settings, day, companyDate }) {
               <Fact label="Day">{todaySummary?.weekday || todayKey || "—"}</Fact>
               <Fact label="Status"><StatusPill tone={todaySummary?.status === "Working Day" ? "is-ok" : "is-warn"}>{todaySummary?.status || "Working Day"}</StatusPill></Fact>
               <Fact label="Details" wide>{todaySummary?.reason || "WFH permission is configured for this date."}</Fact>
+              {todaySummary?.wfh_permission && <>
+                <Fact label="WFH availability">{todaySummary.wfh_permission.check_in_allowed_today ? "Available" : "Not available"}</Fact>
+                {todaySummary.wfh_permission.blocked_reason && <Fact label="WFH restriction" wide>{todaySummary.wfh_permission.blocked_reason}</Fact>}
+              </>}
               {todaySummary?.holiday && <>
                 <Fact label="Holiday name">{todaySummary.holiday.name || "—"}</Fact>
                 <Fact label="Holiday type">{todaySummary.holiday.type || "—"}</Fact>
                 <Fact label="Holiday date">{todaySummary.holiday.date || companyDate}</Fact>
               </>}
-              {todaySummary?.leave && <>
+              {(todaySummary?.leaves_today || []).length > 0 ? (
+                <Fact label="Leave details" wide>
+                  <ul className="mb-0 ps-3">
+                    {todaySummary.leaves_today.map((item, index) => (
+                      <li key={`${item.leave_type}-${item.day_part}-${index}`}>
+                        <strong>{item.leave_type || "Leave"}</strong> · {item.day_part_label || String(item.day_part || "full_day").replaceAll("_", " ")} · {item.status || "approved"}
+                        {(item.from_date || item.to_date) && <span> · {item.from_date || companyDate} to {item.to_date || companyDate}</span>}
+                        {item.reason && <div>{item.reason}</div>}
+                      </li>
+                    ))}
+                  </ul>
+                </Fact>
+              ) : todaySummary?.leave ? <>
                 <Fact label="Leave type">{todaySummary.leave.leave_type || "Leave"}</Fact>
                 <Fact label="Leave duration">{String(todaySummary.leave.day_part || "full_day").replaceAll("_", " ")}</Fact>
                 <Fact label="Leave status">Approved</Fact>
-              </>}
+              </> : null}
+              {(todaySummary?.permissions_today || []).length > 0 && (
+                <Fact label="Permission details" wide>
+                  <ul className="mb-0 ps-3">
+                    {todaySummary.permissions_today.map((item, index) => (
+                      <li key={item.id || index}>
+                        <strong>{formatClock(item.start_time)} – {formatClock(item.end_time)}</strong> · {item.status || "pending"}
+                        {item.duration_text && <span> · {item.duration_text}</span>}
+                        {item.reason && <div>{item.reason}</div>}
+                      </li>
+                    ))}
+                  </ul>
+                </Fact>
+              )}
+              {todaySummary?.wfh_permission && (
+                <Fact label="Adjusted WFH hours" wide>
+                  {formatClock(todaySummary.wfh_permission.applicable_start)} – {formatClock(todaySummary.wfh_permission.applicable_end)}
+                  {todaySummary.wfh_permission.adjustments?.length > 0 && (
+                    <ul className="mb-0 ps-3">
+                      {todaySummary.wfh_permission.adjustments.map((item, index) => (
+                        <li key={`${item.type}-${item.direction}-${index}`}>
+                          {item.type === "leave" ? `${item.leave_type || "Leave"} (${item.day_part || ""})` : `Permission ${formatClock(item.start_time)} – ${formatClock(item.end_time)}`} · adjusts {item.direction === "check_in" ? "check-in" : "check-out"}
+                        </li>
+                      ))}
+                    </ul>
+                  )}
+                </Fact>
+              )}
               {todaySummary?.weekly_off && <Fact label="Weekly off details" wide>{todaySummary.weekly_off.details || "Weekly off"}</Fact>}
             </dl>
             <footer><button type="button" className="btn btn-primary" onClick={() => setShowTodayDetails(false)}>Close</button></footer>
@@ -159,7 +202,7 @@ export function WfhPermissionSection({ settings, day, companyDate }) {
           </div>
           <div className="wfh-window-item">
             <i className="bi bi-briefcase" aria-hidden="true" />
-            <div><div className="wfh-window-label">Applicable working hours</div><div className="wfh-window-value">{formatClock(permission.applicable_start)} – {formatClock(permission.applicable_end)}</div></div>
+            <div><div className="wfh-window-label">Today&apos;s adjusted work window</div><div className="wfh-window-value">{formatClock(permission.applicable_start)} – {formatClock(permission.applicable_end)}</div></div>
           </div>
           <div className="wfh-window-item">
             <i className="bi bi-box-arrow-right" aria-hidden="true" />

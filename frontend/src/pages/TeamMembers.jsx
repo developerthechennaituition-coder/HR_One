@@ -89,6 +89,15 @@ function TeamMembers({ onNavigate }) {
   const [designation, setDesignation] =
     useState("all");
   const [status, setStatus] = useState("all");
+  const [selectedTeamManagerId, setSelectedTeamManagerId] = useState(() => {
+    try { return sessionStorage.getItem("hrms_team_selected_manager_id") || "all"; } catch { return "all"; }
+  });
+  const [teamPath, setTeamPath] = useState(() => {
+    try { return JSON.parse(sessionStorage.getItem("hrms_team_path") || "[]"); } catch { return []; }
+  });
+  const [viewMode, setViewMode] = useState(() => {
+    try { return sessionStorage.getItem("hrms_team_view_mode") === "line_manager" ? "line_manager" : "reporting_manager"; } catch { return "reporting_manager"; }
+  });
 
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
@@ -99,7 +108,7 @@ function TeamMembers({ onNavigate }) {
    * ============================================================
    */
 
-  const loadTeamMembers = async () => {
+  const loadTeamMembers = async (managerId = "", requestedMode = viewMode) => {
     try {
       setLoading(true);
       setError("");
@@ -123,8 +132,12 @@ function TeamMembers({ onNavigate }) {
        * is actually the Reporting Manager of these employees.
        */
 
+      const params = new URLSearchParams();
+      if (managerId) params.set("manager_id", managerId);
+      else params.set("view_as", requestedMode);
+      const query = params.toString();
       const response = await fetch(
-        `${API_URL}/team-members/list`,
+        `${API_URL}/team-members/list?${query}`,
         {
           method: "GET",
           headers: {
@@ -195,8 +208,16 @@ function TeamMembers({ onNavigate }) {
   };
 
   useEffect(() => {
-    loadTeamMembers();
-  }, []);
+    try {
+      sessionStorage.setItem("hrms_team_view_mode", viewMode);
+      sessionStorage.setItem("hrms_team_selected_manager_id", selectedTeamManagerId);
+      sessionStorage.setItem("hrms_team_path", JSON.stringify(teamPath));
+    } catch { /* Keep the current page usable when storage is unavailable. */ }
+  }, [viewMode, selectedTeamManagerId, teamPath]);
+
+  useEffect(() => {
+    loadTeamMembers("", viewMode);
+  }, [viewMode]);
 
   /*
    * ============================================================
@@ -244,6 +265,13 @@ function TeamMembers({ onNavigate }) {
 
   /*
    * ============================================================
+   * SECOND-LEVEL TEAM MANAGERS
+   * ============================================================
+   * A Reporting Manager can select one of their direct reports
+   * and view that person's direct reports in the same directory.
+   */
+  /*
+   * ============================================================
    * FILTERED MEMBERS
    * ============================================================
    */
@@ -254,6 +282,12 @@ function TeamMembers({ onNavigate }) {
       .toLowerCase();
 
     return members.filter((member) => {
+      const matchesSelectedTeam =
+        selectedTeamManagerId === "all" ||
+        (selectedTeamManagerId === "direct"
+          ? member.team_view_level !== "line_manager"
+          : member.team_view_level === "line_manager" &&
+            String(member.reporting_manager_id || "") === selectedTeamManagerId);
       const memberDepartment =
         member.department ||
         member.department_name ||
@@ -303,6 +337,7 @@ function TeamMembers({ onNavigate }) {
           normalizeStatus(status);
 
       return (
+        matchesSelectedTeam &&
         matchesSearch &&
         matchesDepartment &&
         matchesDesignation &&
@@ -315,6 +350,7 @@ function TeamMembers({ onNavigate }) {
     department,
     designation,
     status,
+    selectedTeamManagerId,
   ]);
 
   /*
@@ -328,6 +364,7 @@ function TeamMembers({ onNavigate }) {
     setDepartment("all");
     setDesignation("all");
     setStatus("all");
+    setSelectedTeamManagerId("all");
   };
 
   /*
@@ -343,6 +380,13 @@ function TeamMembers({ onNavigate }) {
       "team-member-details",
       memberId
     );
+  };
+
+  const returnToPreviousTeam = async () => {
+    const nextPath = teamPath.slice(0, -1);
+    setTeamPath(nextPath);
+    await loadTeamMembers(nextPath.length ? nextPath[nextPath.length - 1].id : "", viewMode);
+    setSelectedTeamManagerId("all");
   };
 
   /*
@@ -372,8 +416,7 @@ function TeamMembers({ onNavigate }) {
             </h3>
 
             <p className="team-members-page-subtitle">
-              View and monitor employees reporting
-              directly to you.
+              {viewMode === "line_manager" ? "View employees whose Reporting Manager reports to you, and navigate their teams." : "View your direct reports and navigate through the reporting hierarchy."}
             </p>
           </div>
 
@@ -387,12 +430,12 @@ function TeamMembers({ onNavigate }) {
 
           <div>
             <span className="team-manager-summary-label">
-              Reporting Manager
+              {viewMode === "line_manager" ? "Line Manager" : "Reporting Manager"}
             </span>
 
             <strong className="team-manager-summary-name">
               {manager?.name ||
-                "Current Reporting Manager"}
+                "Current Manager"}
             </strong>
 
             {manager?.employee_id && (
@@ -405,6 +448,25 @@ function TeamMembers({ onNavigate }) {
 
         </div>
 
+      </div>
+
+      <div className="d-flex flex-wrap align-items-center justify-content-between gap-3 mb-3 p-3 bg-white border rounded-3">
+        <div>
+          <div className="fw-semibold">Team View</div>
+          <div className="small text-muted">Switch between your direct reports and employees reporting through your team.</div>
+        </div>
+        <div className="btn-group" role="group" aria-label="Team hierarchy view">
+          <button type="button" className={`btn ${viewMode === "reporting_manager" ? "btn-primary" : "btn-outline-primary"}`}
+            aria-pressed={viewMode === "reporting_manager"}
+            onClick={() => { setTeamPath([]); setSelectedTeamManagerId("all"); setViewMode("reporting_manager"); }}>
+            Reporting Manager
+          </button>
+          <button type="button" className={`btn ${viewMode === "line_manager" ? "btn-primary" : "btn-outline-primary"}`}
+            aria-pressed={viewMode === "line_manager"}
+            onClick={() => { setTeamPath([]); setSelectedTeamManagerId("all"); setViewMode("line_manager"); }}>
+            Line Manager
+          </button>
+        </div>
       </div>
 
       {/* ======================================================
@@ -542,8 +604,7 @@ function TeamMembers({ onNavigate }) {
             </h5>
 
             <p className="text-muted mb-0">
-              Search and filter your direct team
-              members.
+              Search your direct team and, where available, view the teams reporting to your team members.
             </p>
           </div>
 
@@ -555,8 +616,18 @@ function TeamMembers({ onNavigate }) {
         </div>
 
         <div className="row g-3 mt-1">
+          <div className="col-12 col-md-6 col-lg-4 d-flex align-items-end">
+            {teamPath.length > 0 ? (
+              <div className="d-flex flex-wrap align-items-center gap-2">
+                <button type="button" className="btn btn-outline-secondary" onClick={returnToPreviousTeam}>
+                  <i className="bi bi-arrow-left me-1" /> Back to previous team
+                </button>
+                <span className="small text-muted">Viewing: {teamPath[teamPath.length - 1].name}</span>
+              </div>
+            ) : <span className="small text-muted">Showing your direct reports</span>}
+          </div>
 
-          {/* SEARCH */}
+                    {/* SEARCH */}
 
           <div className="col-12 col-lg-5">
 
@@ -859,6 +930,13 @@ function TeamMembers({ onNavigate }) {
                                   {member.work_email ||
                                     "-"}
                                 </div>
+                                <div className="small text-muted mt-1">
+                                  Reporting Manager: <strong>{member.reporting_manager?.name || "Not assigned"}</strong>
+                                  {member.reporting_manager?.employee_id ? ` (${member.reporting_manager.employee_id})` : ""}
+                                </div>
+                                {member.team_view_level === "line_manager" && (
+                                  <span className="badge bg-light text-dark border mt-1">Line Manager Team</span>
+                                )}
 
                               </div>
 
@@ -977,6 +1055,13 @@ function TeamMembers({ onNavigate }) {
                               {member.work_email ||
                                 "-"}
                             </div>
+                            <div className="small text-muted mt-1">
+                              Reporting Manager: <strong>{member.reporting_manager?.name || "Not assigned"}</strong>
+                              {member.reporting_manager?.employee_id ? ` (${member.reporting_manager.employee_id})` : ""}
+                            </div>
+                            {member.team_view_level === "line_manager" && (
+                              <span className="badge bg-light text-dark border mt-1">Line Manager Team</span>
+                            )}
 
                           </div>
 

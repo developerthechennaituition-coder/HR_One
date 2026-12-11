@@ -1,8 +1,9 @@
 import { getOrganizationTimezone, getOrganizationTimezoneLabel } from "../services/organizationTime.js";
 import { HRONE_API_BASE } from "../config/api.js";
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { logout } from "../logout";
 import NotificationBell from "./NotificationBell";
+import ProjectGuidance from "./ProjectGuidance";
 import { roleLabel } from "../services/roleLabels";
 
 const REPORTING_MANAGER_API =
@@ -23,6 +24,7 @@ const pageTitles = {
   "user-attendance": "Employee Attendance",
   "my-attendance": "My Attendance",
   leave: "Leave Management",
+
   "employee-details": "Employee Details",
   "change-password": "Change Password",
   "403": "Access Denied",
@@ -53,10 +55,14 @@ function Header({
   onNavigate,
   onToggleSidebar,
   isMobileSidebarOpen = false,
+  activeLeaveTab = "dashboard",
+  onUnreadCountChange,
+  onApprovalIndicatorsChange,
 }) {
   const [isProfileOpen, setIsProfileOpen] =
     useState(false);
   const [isClockOpen, setIsClockOpen] = useState(false);
+  const [unreadNotificationCount, setUnreadNotificationCount] = useState(0);
   const [clockNow, setClockNow] = useState(() => Date.now());
   const [clockOffset, setClockOffset] = useState(0);
   const [clockTimezone, setClockTimezone] = useState(getOrganizationTimezone());
@@ -66,8 +72,29 @@ function Header({
 
   const profileMenuRef = useRef(null);
 
-  const pageTitle =
-    pageTitles[activePage] || "Dashboard";
+  const leaveTabTitles = {
+    dashboard: "Leave Management", "my-leave": "My Leave", permissions: "Permission",
+    "weekly-off": "Weekly Off", approvals: "Approval Queue", history: "Approval History",
+    reports: "Leave Reports", setup: "Leave Setup",
+  };
+  const pageTitle = activePage === "leave"
+    ? (leaveTabTitles[activeLeaveTab] || "Leave Management")
+    : (pageTitles[activePage] || "Dashboard");
+
+  useEffect(() => {
+    const baseTitle = `${pageTitle} | HRMS`;
+    document.title = unreadNotificationCount > 0
+      ? `(${unreadNotificationCount > 99 ? "99+" : unreadNotificationCount}) ${baseTitle}`
+      : baseTitle;
+    return () => {
+      document.title = "HRMS";
+    };
+  }, [pageTitle, unreadNotificationCount]);
+
+  const handleUnreadCountChange = useCallback((count) => {
+    setUnreadNotificationCount(count);
+    onUnreadCountChange?.(count);
+  }, [onUnreadCountChange]);
 
   // The backend is the source of truth for the organization's timezone.
   // Keep the displayed clock synchronized to its epoch time, not the device TZ.
@@ -246,10 +273,14 @@ function Header({
 
       <div className="header-right">
 
+        <ProjectGuidance role={user?.role} onNavigate={onNavigate} />
+
         {/* Notification Bell */}
         <NotificationBell
           user={user}
           onNavigate={onNavigate}
+          onUnreadCountChange={handleUnreadCountChange}
+          onApprovalIndicatorsChange={onApprovalIndicatorsChange}
         />
 
         {/* Organization date and time */}

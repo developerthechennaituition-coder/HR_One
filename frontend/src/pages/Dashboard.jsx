@@ -35,6 +35,13 @@ export default function Dashboard({ session, user, onNavigate }) {
   const [team, setTeam] = useState([]);
   const [error, setError] = useState(false);
   const [refresh, setRefresh] = useState(0);
+  useEffect(() => {
+    const refreshAfterMutation = () => {
+      if (document.visibilityState === "visible") setRefresh((value) => value + 1);
+    };
+    window.addEventListener("hrms-data-mutated", refreshAfterMutation);
+    return () => window.removeEventListener("hrms-data-mutated", refreshAfterMutation);
+  }, []);
 
   useEffect(() => {
     let alive = true;

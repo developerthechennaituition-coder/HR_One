@@ -99,6 +99,7 @@ export async function getNotifications() {
   );
 }
 
+
 /**
  * Get unread notification count.
  */
@@ -256,4 +257,13 @@ export async function acknowledgeBirthdayReminder(eventId) {
   return notificationRequest(`/api/birthday/reminders/${encodeURIComponent(eventId)}/acknowledge`, {
     method: "POST",
   });
+}
+
+export async function getLeaveNotifications() {
+  const token = getAuthToken();
+  if (!token) throw new Error("Your session has expired. Please login again.");
+  const response = await fetch(`${API_BASE_URL}/api/leave/notifications?limit=100`, { headers: { Authorization: `Bearer ${token}` } });
+  const data = await response.json().catch(() => []);
+  if (!response.ok) throw new Error(data?.detail || "Unable to load leave notifications.");
+  return Array.isArray(data) ? data : [];
 }

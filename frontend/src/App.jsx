@@ -17,6 +17,21 @@ import { readStoredSession } from "./auth";
 function AppContent() {
   const [session, setSession] = useState(readStoredSession);
 
+  // The authenticated shell is hash-routed. Keep the public /login entry
+  // path out of authenticated URLs such as /login#notifications.
+  useEffect(() => {
+    if (!session) return;
+    const currentPath = window.location.pathname;
+    if (/\/login\/?$/i.test(currentPath)) {
+      const canonicalPath = currentPath.replace(/login\/?$/i, "") || "/";
+      window.history.replaceState(
+        { page: "dashboard" },
+        "",
+        `${canonicalPath}${window.location.search}`
+      );
+    }
+  }, [session]);
+
   useEffect(() => {
     const handleAuthenticationExpired = () => {
       try {

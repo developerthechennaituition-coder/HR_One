@@ -1,5 +1,16 @@
 import { useEffect, useState } from "react";
 
+const PAGE_URLS = {
+  dashboard: "/dashboard", "company-setup": "/company-setup", "holiday-calendar": "/holiday-calendar",
+  employees: "/employees", users: "/users", attendance: "/attendance", "attendance-requests": "/attendance-requests",
+  "my-attendance": "/attendance/my-attendance", "wfh-attendance": "/attendance/wfh-attendance", "wfh-settings": "/attendance/wfh-settings",
+  "user-attendance": "/attendance/employee-attendance", "essl-setup": "/attendance/essl-setup", attendance: "/attendance/daily-attendance", "attendance-requests": "/attendance/attendance-requests", leave: "/leave",
+  "payslip-management": "/payslips", notifications: "/notifications",
+  "leave-dashboard": "/leave/dashboard", "leave-my-leave": "/leave/my-leave",
+  "leave-permissions": "/leave/permissions", "leave-weekly-off": "/leave/weekly-off",
+  "leave-approvals": "/leave/approvals", "leave-history": "/leave/history",
+  "leave-reports": "/leave/reports", "leave-setup": "/leave/setup",
+};
 const PAYROLL_PAGES = [
   ["payroll-dashboard", "Payroll Dashboard", "speedometer2"],
   ["employee-salary-setup", "Employee Salary Setup", "person-vcard"],
@@ -9,35 +20,42 @@ const PAYROLL_PAGES = [
 
 function Sidebar({
   activePage,
+  activeLeaveTab = "dashboard",
   onNavigate,
   isMobileOpen = false,
   role = "",
   canManageUsers,
   canManageAttendance,
   canAccessAttendance,
+  canAccessAttendanceApprovals = false,
   canAccessLeave,
+  canAccessLeaveApprovals = false,
   canManageEmployeeMaster,
+  approvalIndicators = {},
 }) {
   const normalizedRole = String(role || "").trim().toLowerCase();
   const isHrAdmin = normalizedRole === "hr admin";
   const isAdministrator = normalizedRole === "administrator";
+  const showAttendanceApprovals = isHrAdmin || isAdministrator || canAccessAttendanceApprovals || ["reporting manager", "line manager", "hod", "head of department"].includes(normalizedRole);
   const canManageOrganization = isHrAdmin || isAdministrator;
   const canManageUsersForRole = isHrAdmin;
   const [isPayrollOpen, setIsPayrollOpen] = useState(
     ["employee-salary-setup", "payroll-dashboard", "monthly-payroll", "payslip-management"].includes(activePage),
   );
   const attendancePages = [
-    "attendance", "my-attendance", "wfh-attendance", "wfh-settings", "user-attendance", "essl-setup",
+    "attendance", "attendance-requests", "my-attendance", "wfh-attendance", "wfh-settings", "user-attendance", "essl-setup",
   ];
   const [isAttendanceOpen, setIsAttendanceOpen] = useState(attendancePages.includes(activePage));
   const [isOrganizationOpen, setIsOrganizationOpen] = useState(
     ["company-setup", "holiday-calendar"].includes(activePage),
   );
+  const [isLeaveOpen, setIsLeaveOpen] = useState(activePage === "leave");
 
   useEffect(() => {
     if (attendancePages.includes(activePage)) {
       setIsAttendanceOpen(true);
     }
+    if (activePage === "leave") setIsLeaveOpen(true);
     if (["employee-salary-setup", "payroll-dashboard", "monthly-payroll", "payslip-management"].includes(activePage)) {
       setIsPayrollOpen(true);
     }
@@ -51,14 +69,20 @@ function Sidebar({
     onNavigate(page);
   };
 
-  const item = (page, label, icon, onClick) => (
-    <a key={page} href={`#${page}`} className={activePage === page ? "active" : ""}
-      aria-current={activePage === page ? "page" : undefined}
-      onClick={(event) => onClick ? onClick(event) : navigate(event, page)}>
-      <i className={`bi bi-${icon}`} aria-hidden="true" />
-      <span>{label}</span>
-    </a>
-  );
+  const item = (page, label, icon, onClick) => {
+    const hasNewApproval =
+      (page === "leave" && Boolean(approvalIndicators.leave || approvalIndicators.permission || approvalIndicators.weekly_off)) ||
+      (page === "attendance-requests" && Boolean(approvalIndicators.attendance || approvalIndicators.time_adjustment));
+    return (
+      <a key={page} href={PAGE_URLS[page] || `/${page}`} className={(activePage === page || (page.startsWith("leave-") && activePage === "leave" && activeLeaveTab === page.slice(6))) ? "active" : ""}
+        aria-current={(activePage === page || (page.startsWith("leave-") && activePage === "leave" && activeLeaveTab === page.slice(6))) ? "page" : undefined}
+        onClick={(event) => onClick ? onClick(event) : navigate(event, page)}>
+        <i className={`bi bi-${icon}`} aria-hidden="true" />
+        <span>{label}</span>
+        {hasNewApproval && <span className="sidebar-new-approval-dot" title="New approval waiting" aria-label="New approval waiting" />}
+      </a>
+    );
+  };
 
   const payrollPages = isHrAdmin
     ? PAYROLL_PAGES
@@ -88,17 +112,19 @@ function Sidebar({
         )}
         {canManageEmployeeMaster && item("employees", "Employees", "people-fill")}
         {canManageUsersForRole && item("users", "User Management", "person-gear")}
-        {canAccessAttendance && (
+        {true && (
           <div className="sidebar-group sidebar-attendance-group">
             <button type="button"
               className={`sidebar-parent ${isAttendanceOpen ? "expanded" : ""} ${attendancePages.includes(activePage) ? "section-active" : ""}`}
               onClick={() => setIsAttendanceOpen((open) => !open)} aria-expanded={isAttendanceOpen}>
               <i className="bi bi-calendar-check" aria-hidden="true" />
               <span>Attendance</span>
+              {Boolean(approvalIndicators.attendance || approvalIndicators.time_adjustment) && <span className="sidebar-new-approval-dot" title="New attendance approval waiting" aria-label="New attendance approval waiting" />}
               <i className={`bi ${isAttendanceOpen ? "bi-chevron-up" : "bi-chevron-down"} sidebar-chevron`} aria-hidden="true" />
             </button>
             {isAttendanceOpen && <div className="sidebar-submenu">
-              {item("attendance", (isHrAdmin || isAdministrator) ? "Daily Attendance" : "My Attendance", "calendar-check")}
+              {canAccessAttendance && item("attendance", (isHrAdmin || isAdministrator) ? "Daily Attendance" : "My Attendance", "calendar-check")}
+              {showAttendanceApprovals && item("attendance-requests", "Attendance Requests & Approvals", "clipboard-check")}
               {(isHrAdmin || isAdministrator) && item("my-attendance", "My Attendance", "person-check")}
               {(isHrAdmin || isAdministrator) && item("user-attendance", "Employee Attendance", "person-lines-fill")}
               {(normalizedRole === "employee" || normalizedRole === "hr manager" || isHrAdmin || isAdministrator) && item("wfh-attendance", "WFH Attendance", "house-check")}
@@ -107,7 +133,22 @@ function Sidebar({
             </div>}
           </div>
         )}
-        {canAccessLeave && item("leave", "Leave", "calendar2-check")}
+        {canAccessLeave && <div className="sidebar-group sidebar-leave-group">
+          <button type="button" className={`sidebar-parent ${isLeaveOpen ? "expanded" : ""} ${activePage === "leave" ? "section-active" : ""}`} onClick={() => setIsLeaveOpen((open) => !open)} aria-expanded={isLeaveOpen}>
+            <i className="bi bi-calendar2-check" aria-hidden="true" /><span>Leave</span>
+            <i className={`bi ${isLeaveOpen ? "bi-chevron-up" : "bi-chevron-down"} sidebar-chevron`} aria-hidden="true" />
+          </button>
+          {isLeaveOpen && <div className="sidebar-submenu">
+            {item("leave-dashboard", "Leave Management", "grid-1x2")}
+            {item("leave-my-leave", "My Leave", "person-check")}
+            {item("leave-permissions", "Permission", "clock-history")}
+            {item("leave-weekly-off", "Weekly Off", "calendar-week")}
+            {canAccessLeaveApprovals && item("leave-approvals", "Approval Queue", "clipboard-check")}
+            {canAccessLeaveApprovals && item("leave-history", "Approval History", "clock-history")}
+            {(isHrAdmin || isAdministrator || normalizedRole === "hr manager") && item("leave-reports", "Reports", "bar-chart")}
+            {(isHrAdmin || isAdministrator) && item("leave-setup", "Leave Setup", "gear")}
+          </div>}
+        </div>}
         <div className="sidebar-group sidebar-payroll-group">
           {isHrAdmin ? (
             <>

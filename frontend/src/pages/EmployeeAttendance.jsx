@@ -5,6 +5,7 @@ import AttendanceDayBreakdown from "../components/AttendanceDayBreakdown";
 import MyAttendanceCalendar from "../components/MyAttendanceCalendar";
 import { summarizeCalendarDays } from "../services/attendanceCalendarStatus";
 import MyAttendanceRequests from "../components/MyAttendanceRequests";
+import TimeAdjustmentPanel from "../components/TimeAdjustmentPanel";
 import { getAttendanceCalendar } from "../services/attendanceRequestApi";
 import { buildCalendarRange, clampMonth, isMonthInRange, isSelectableDate, minSelectableDate } from "../services/attendanceCalendarRange";
 import { formatAttendanceClock as formatTime } from "../services/attendanceHistoryFormat.js";
@@ -46,7 +47,7 @@ const getAttendanceType = (record) => {
   return "Not Marked";
 };
 
-function EmployeeAttendance({ session, onNavigate }) {
+function EmployeeAttendance({ session, onNavigate, isReportingManager = false }) {
   const token = session?.token;
   const [records, setRecords] = useState([]);
   const [loading, setLoading] = useState(true);
@@ -119,6 +120,18 @@ function EmployeeAttendance({ session, onNavigate }) {
   useEffect(() => {
     loadCalendar();
   }, [loadCalendar]);
+
+  useEffect(() => {
+    const refreshAfterMutation = () => {
+      if (document.visibilityState === "visible") {
+        loadAttendance();
+        loadCalendar();
+        setRefreshKey((value) => value + 1);
+      }
+    };
+    window.addEventListener("hrms-data-mutated", refreshAfterMutation);
+    return () => window.removeEventListener("hrms-data-mutated", refreshAfterMutation);
+  }, [loadAttendance, loadCalendar]);
 
   // Keep the month and selected date valid once the joining date is known.
   useEffect(() => {
@@ -296,6 +309,11 @@ function EmployeeAttendance({ session, onNavigate }) {
               No attendance has been recorded for today. This does not mean you are absent.
             </p>
           )}
+          {(todaysRecord?.attendance_note || todaysRecord?.remarks) && (
+            <div className="alert alert-info mt-3 mb-0" role="status">
+              <strong>Attendance note:</strong> {todaysRecord.attendance_note || todaysRecord.remarks}
+            </div>
+          )}
           {todayRemark && !remarkOpen && <div className="alert alert-light border mt-3 mb-0"><strong>Today's remark:</strong> {todayRemark}</div>}
           {remarkMessage && <div className="alert alert-success mt-3 mb-0" role="status">{remarkMessage}</div>}
           {remarkError && <div className="alert alert-danger mt-3 mb-0" role="alert">{remarkError}</div>}
@@ -346,7 +364,7 @@ function EmployeeAttendance({ session, onNavigate }) {
                     <td>{calendar?.days?.find((day) => day.attendance_date === record.attendance_date)?.early_going_by || "—"}</td>
                     <td>{calendar?.days?.find((day) => day.attendance_date === record.attendance_date)?.late_going_by || "—"}</td>
                     <td>{getSource(record)}</td>
-                    <td>{record.attendance_date === todayDate ? (todayRemark || "—") : "—"}</td>
+                    <td>{record.attendance_note || record.remarks || (record.attendance_date === todayDate ? (todayRemark || "—") : "—")}</td>
                   </tr>
                 ))}
                 {records.length === 0 && (
@@ -383,6 +401,8 @@ function EmployeeAttendance({ session, onNavigate }) {
         calendarDay={selectedCalendarDay}
         refreshKey={refreshKey}
       />
+
+      <TimeAdjustmentPanel />
 
       <MyAttendanceRequests
         calendar={calendar}

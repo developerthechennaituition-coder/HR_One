@@ -41,6 +41,30 @@ from datetime import datetime, timezone
 from uuid import uuid4
 
 
+def _is_hybrid_wfh_auto_absent(record: dict[str, Any] | None, user_id: str | None = None) -> bool:
+    """Only Hybrid employees' automatic WFH absence may be reconciled by office ESSL punches."""
+    if not isinstance(record, dict) or str(record.get("attendance_source") or "").upper() != "WFH_AUTO_ABSENT":
+        return False
+    resolved_user_id = str(user_id or record.get("user_id") or "")
+    if not resolved_user_id:
+        return False
+    details = db["employee_details"].find_one({"user_id": resolved_user_id}, {"working_category": 1}) or {}
+    return details.get("working_category") == "Hybrid"
+
+
+def _essl_update_document(values: dict[str, Any], *, clear_hybrid_wfh_absence: bool) -> dict[str, Any]:
+    update = {"$set": values}
+    if clear_hybrid_wfh_absence:
+        update["$unset"] = {
+            "remarks": "",
+            "wfh_hybrid_office_message": "",
+            "wfh_auto_absent": "",
+            "wfh_scheduled_end_time": "",
+            "wfh_schedule_for_date": "",
+        }
+    return update
+
+
 def create_excel_import_id() -> str:
     """Generate a unique ID for each Excel import."""
     return str(uuid4())
@@ -703,12 +727,19 @@ def _save_daily_attendance(
                 "leave", "half day present", "first half present", "second half present",
             }
             source = str(existing.get("attendance_source") or "").upper()
+            hybrid_wfh_absent = _is_hybrid_wfh_auto_absent(existing, str(user["_id"]))
             protected = source in {"MANUAL", "WFH", "ADMIN", "APPROVED_REQUEST"} or bool(existing.get("is_manually_modified"))
-            if protected or not reconcilable_status or str(existing.get("attendance_type") or "").upper() in {"WFH", "WORK_FROM_HOME"}:
+            wfh_attendance = str(existing.get("attendance_type") or "").upper() in {"WFH", "WORK_FROM_HOME"} and not hybrid_wfh_absent
+            if protected or not reconcilable_status or wfh_attendance:
                 return "protected"
+        else:
+            hybrid_wfh_absent = False
         if _daily_values_match(existing, values):
             return "unchanged"
-        attendance_collection.update_one(key, {"$set": values})
+        attendance_collection.update_one(
+            key,
+            _essl_update_document(values, clear_hybrid_wfh_absence=bool(existing and hybrid_wfh_absent)),
+        )
         return "updated"
 
     try:
@@ -728,11 +759,18 @@ def _save_daily_attendance(
         if raced.get("attendance_source") != "ESSL":
             raced_status = str(raced.get("status") or "").strip().casefold().replace("_", " ")
             raced_source = str(raced.get("attendance_source") or "").upper()
-            if raced_status not in {"weekly off", "weeklyoff", "holiday", "absent", "not marked", "not marked yet", "leave", "half day present", "first half present", "second half present"} or raced_source in {"MANUAL", "WFH", "ADMIN", "APPROVED_REQUEST"} or raced.get("is_manually_modified"):
+            raced_hybrid_wfh_absent = _is_hybrid_wfh_auto_absent(raced, str(user["_id"]))
+            raced_wfh_attendance = str(raced.get("attendance_type") or "").upper() in {"WFH", "WORK_FROM_HOME"} and not raced_hybrid_wfh_absent
+            if raced_status not in {"weekly off", "weeklyoff", "holiday", "absent", "not marked", "not marked yet", "leave", "half day present", "first half present", "second half present"} or raced_source in {"MANUAL", "WFH", "ADMIN", "APPROVED_REQUEST"} or raced.get("is_manually_modified") or raced_wfh_attendance:
                 return "protected"
+        else:
+            raced_hybrid_wfh_absent = False
         if _daily_values_match(raced, values):
             return "unchanged"
-        attendance_collection.update_one(key, {"$set": values})
+        attendance_collection.update_one(
+            key,
+            _essl_update_document(values, clear_hybrid_wfh_absence=bool(raced_hybrid_wfh_absent)),
+        )
         return "updated"
 
 
@@ -1472,10 +1510,14 @@ async def import_essl_attendance_file(
             # raw-punch collection as its source for office intervals.
             if existing_attendance and existing_attendance.get("attendance_source") != "ESSL":
                 old_status = str(existing_attendance.get("status") or "").strip().casefold().replace("_", " ")
+                hybrid_wfh_absent = _is_hybrid_wfh_auto_absent(existing_attendance, user_id)
                 system_reconcilable = old_status in {
                     "weekly off", "weeklyoff", "holiday", "absent", "not marked", "not marked yet",
                     "leave", "half day present", "first half present", "second half present",
-                } and str(existing_attendance.get("attendance_type") or "").upper() not in {"WFH", "WORK_FROM_HOME"}
+                } and (
+                    str(existing_attendance.get("attendance_type") or "").upper() not in {"WFH", "WORK_FROM_HOME"}
+                    or hybrid_wfh_absent
+                )
                 protected_source = str(existing_attendance.get("attendance_source") or "").upper()
                 explicitly_manual = protected_source in {"MANUAL", "WFH", "ADMIN", "APPROVED_REQUEST"} or bool(existing_attendance.get("is_manually_modified"))
                 if explicitly_manual or not system_reconcilable:

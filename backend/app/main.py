@@ -28,6 +28,7 @@ from app.core_routes import router as core_router, _organization_user
 from app.attendance import router as attendance_router, ensure_attendance_indexes, generate_due_wfh_absences, mark_attendance_issues
 from app.essl import router as essl_attendance_router, ensure_essl_indexes
 from app.attendance_requests import router as attendance_requests_router
+from app.time_adjustments import router as time_adjustments_router
 from app.weekly_off_selection import router as weekly_off_selection_router
 from app.weekly_off_birthday import router as weekly_off_birthday_router, run_birthday_notification_sweep, ensure_feature_indexes
 
@@ -178,6 +179,7 @@ app.include_router(
 app.include_router(attendance_router)
 app.include_router(essl_attendance_router)
 app.include_router(attendance_requests_router)
+app.include_router(time_adjustments_router)
 app.include_router(weekly_off_selection_router)
 app.include_router(weekly_off_birthday_router)
 

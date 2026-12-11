@@ -3,7 +3,7 @@ import { useEffect, useRef, useState } from "react";
 import notificationSound from "../assets/notification.wav";
 import { getNotificationSnapshot } from "../services/notificationApi";
 
-function NotificationBell({ onNavigate }) {
+function NotificationBell({ onNavigate, onUnreadCountChange, onApprovalIndicatorsChange }) {
   const [unreadCount, setUnreadCount] = useState(0);
   const previousIdsRef = useRef(null);
   const audioRef = useRef(null);
@@ -109,7 +109,10 @@ function NotificationBell({ onNavigate }) {
         const currentIds = new Set(ids);
         const previousIds = previousIdsRef.current;
 
-        setUnreadCount(Number(snapshot?.unread_count || 0));
+        const unreadCount = Number(snapshot?.unread_count || 0);
+        setUnreadCount(unreadCount);
+        onUnreadCountChange?.(unreadCount);
+        onApprovalIndicatorsChange?.(snapshot?.approval_indicators || {});
         // First load establishes a baseline: old inbox items never make a sound.
         if (previousIds !== null) {
           const newCount = [...currentIds].filter((id) => !previousIds.has(id)).length;
@@ -155,7 +158,7 @@ function NotificationBell({ onNavigate }) {
       window.clearInterval(intervalId);
       window.removeEventListener("hrms-notifications-updated", loadSnapshot);
     };
-  }, []);
+  }, [onUnreadCountChange, onApprovalIndicatorsChange]);
 
   return (
     <div className="notification-wrapper" style={{ position: "relative", overflow: "visible" }}>
@@ -172,6 +175,7 @@ function NotificationBell({ onNavigate }) {
           </span>
         )}
       </button>
+
     </div>
   );
 }

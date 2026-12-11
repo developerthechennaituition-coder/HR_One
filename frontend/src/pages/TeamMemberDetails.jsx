@@ -12,7 +12,7 @@ import { getTeamMemberAttendanceCalendar } from "../services/attendanceRequestAp
 import { isWeeklyOff, useCompanyWeeklyOffs } from "../services/weeklyOff";
 import { buildCalendarRange, clampMonth, dateState, isMonthInRange, isSelectableDate, minSelectableDate } from "../services/attendanceCalendarRange";
 import { formatAttendanceClock } from "../services/attendanceHistoryFormat";
-import { attendanceCalendarHalfSymbol, attendanceCalendarLabel, attendanceCalendarPortions, attendanceCalendarStatusKey, attendanceSourceLabel, formatAttendanceCount, summarizeAttendancePortions } from "../services/attendanceCalendarStatus";
+import { attendanceCalendarHalfSymbol, attendanceCalendarLabel, attendanceCalendarPortions, attendanceCalendarStatusKey, attendanceCalendarSplitBackground, attendanceSourceLabel, formatAttendanceCount, summarizeAttendancePortions } from "../services/attendanceCalendarStatus";
 
 const API_URL =
   HRONE_API_BASE + "/api/reporting-manager";
@@ -968,8 +968,8 @@ function TeamMemberDetails({
         title={state.isFuture ? "Upcoming date · view only" : undefined}
         style={{
           position: "relative",
-          backgroundColor:
-            colors.background,
+          background:
+            attendanceCalendarSplitBackground(record) || colors.background,
 
           color:
             colors.text,
@@ -1250,7 +1250,7 @@ function TeamMemberDetails({
           </span>
 
           <small>
-            Reporting Manager View
+            {member.team_view_level === "line_manager" ? "Line Manager View" : "Reporting Manager View"}
           </small>
 
         </div>
@@ -1825,6 +1825,51 @@ function TeamMemberDetails({
 
         </div>
 
+      </div>
+
+      <div className="team-member-section-card">
+        <div className="team-member-section-heading">
+          <div className="team-member-section-heading-icon"><i className="bi bi-diagram-3" /></div>
+          <div><h5>Employee Reporting Hierarchy</h5><p>Reporting and approval authorities</p></div>
+        </div>
+        <div className="row g-3">
+          {[
+            ["Reporting Manager", member.reporting_manager],
+            ["Line Manager", member.line_manager],
+            ["HOD", member.hod],
+            ["HR Admin", member.hr_admin],
+          ].map(([label, person]) => (
+            <div className="col-12 col-md-6 col-xl-3" key={label}>
+              <div className="team-info-field">
+                <span>{label}</span>
+                <strong>{displayValue(person?.name)}</strong>
+                <small className="text-muted">Employee ID: {displayValue(person?.employee_id)}</small>
+              </div>
+            </div>
+          ))}
+        </div>
+      </div>
+
+      <div className="team-member-section-card">
+        <div className="team-member-section-heading">
+          <div className="team-member-section-heading-icon"><i className="bi bi-clock-history" /></div>
+          <div><h5>Working Schedule Details</h5><p>Configured working hours and break schedule</p></div>
+        </div>
+        <div className="row g-3">
+          {[
+            ["Employee Working Time", [member.working_type, member.scheduled_work_start_time && member.scheduled_work_end_time ? `${member.scheduled_work_start_time} – ${member.scheduled_work_end_time}` : ""].filter(Boolean).join(" · ")],
+            ["Scheduled Check-In Time", member.scheduled_work_start_time],
+            ["Scheduled Check-Out Time", member.scheduled_work_end_time],
+            ["Working Days", Array.isArray(member.working_days) ? member.working_days.join(", ") : member.working_days],
+            ["Break Details", Array.isArray(member.break_details) ? member.break_details.map((item) => typeof item === "string" ? item : [item.name, item.start_time, item.end_time].filter(Boolean).join(" · ")).join("; ") : member.break_details],
+            ["Break Start Time", member.break_start_time],
+            ["Break End Time", member.break_end_time],
+          ].map(([label, value]) => (
+            <div className="col-12 col-md-6 col-xl-4" key={label}>
+              <div className="team-info-field"><span>{label}</span><strong>{displayValue(value)}</strong></div>
+            </div>
+          ))}
+        </div>
       </div>
 
       {/* ======================================================

@@ -50,6 +50,19 @@ def _request_id(request: dict[str, Any]) -> str:
     return str(request["_id"])
 
 
+def _approval_chain_with_employee_ids(chain: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    enriched = []
+    for item in chain:
+        step = dict(item)
+        approver_id = str(step.get("approver_id") or "")
+        approver = users_collection.find_one({"_id": ObjectId(approver_id)}, {"name": 1, "employee_id": 1}) if ObjectId.is_valid(approver_id) else None
+        if approver:
+            step["approver_name"] = step.get("approver_name") or approver.get("name", "")
+            step["approver_employee_id"] = approver.get("employee_id", "")
+        enriched.append(step)
+    return enriched
+
+
 def _public_request(request: dict[str, Any]) -> dict[str, Any]:
     item = (request.get("dates") or [{}])[0]
     return {
@@ -66,6 +79,7 @@ def _public_request(request: dict[str, Any]) -> dict[str, Any]:
         "approval_required": bool(request.get("approval_required")),
         "approval_reason": request.get("approval_reason"),
         "approval_stage": request.get("approval_stage"),
+        "approval_chain": _approval_chain_with_employee_ids(request.get("approval_chain") or []),
         "approver_id": request.get("approver_id"),
         "approver_name": request.get("approver_name"),
         "original_approver_id": request.get("reviewed_by"),
@@ -259,24 +273,13 @@ def _approval_requirement(
     return bool(required or holiday_reason or previous_reason or adjacent_record_reason), " ".join(reasons) or None
 
 
-def _resolve_weekly_off_approver(user: dict[str, Any], approval_stage: str) -> tuple[str, dict[str, Any]]:
-    """Resolve the one authority assigned to this request and validate it."""
-    stage = "hr_admin" if approval_stage == "hr_admin" else "reporting_manager"
-    if stage == "hr_admin":
-        admins = list(users_collection.find(
-            {"is_active": True, "role": {"$regex": r"^\s*(hr admin|administrator)\s*$", "$options": "i"}},
-            {"_id": 1, "name": 1, "role": 1},
-        ).sort("_id", 1).limit(1))
-        if not admins:
-            raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, "No active HR Admin is available to approve this Weekly Off request.")
-        return stage, admins[0]
-    manager_id = attendance_request_logic.leave._get_reporting_manager_id(user)
-    if not manager_id or not ObjectId.is_valid(str(manager_id)):
-        raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, "No valid Reporting Manager is assigned. Please ask HR Admin to assign a Reporting Manager before submitting Weekly Off dates.")
-    manager = users_collection.find_one({"_id": ObjectId(str(manager_id)), "is_active": True})
-    if not manager or str(manager["_id"]) == str(user["_id"]):
-        raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, "The assigned Reporting Manager is unavailable. Please ask HR Admin to update the Reporting Manager assignment.")
-    return stage, manager
+def _resolve_weekly_off_approver(user: dict[str, Any], approval_stage: str = "reporting_manager") -> tuple[str, dict[str, Any]]:
+    """Resolve the first authority; Reporting Manager then Line Manager is final."""
+    stage = approval_stage if approval_stage in {"reporting_manager", "hr_admin"} else "reporting_manager"
+    approver = attendance_request_logic.leave._resolve_stage_approver(
+        user, stage, "Weekly Off requests", status_code=422
+    )
+    return stage, approver
 
 
 def _notify_approver(request: dict[str, Any], cancellation: bool = False) -> bool:
@@ -295,7 +298,7 @@ def _notify_approver(request: dict[str, Any], cancellation: bool = False) -> boo
     if not recipient:
         return False
     stage = cancellation_data.get("approval_stage") or request.get("approval_stage") or "reporting_manager"
-    authority = "HR Admin" if stage == "hr_admin" else "Reporting Manager"
+    authority = {"hr_admin": "HR Admin", "line_manager": "Line Manager"}.get(stage, "Reporting Manager")
     event = "cancellation" if cancellation else "approval"
     attempt_key = str(cancellation_data.get("requested_at") or "legacy") if cancellation else "initial"
     key = f"weekly_off:{request_id}:{event}:{recipient_id}:{attempt_key}"
@@ -312,14 +315,21 @@ def _notify_approver(request: dict[str, Any], cancellation: bool = False) -> boo
         title = "HR Admin Weekly Off Approval Required"
         message = (
             f"{request.get('employee_name', 'Employee')} ({request.get('employee_id', '')}) "
-            f"requested Weekly Off on {item.get('attendance_date')}. "
+            f"requested Weekly Off on {date.fromisoformat(str(item.get('attendance_date'))[:10]).strftime('%A, %d %b %Y') if item.get('attendance_date') else 'the selected date'}. "
             f"{request.get('approval_reason') or 'HR Admin approval is required.'}"
+        )
+    elif stage == "line_manager":
+        title = "Line Manager Weekly Off Approval Required"
+        message = (
+            f"{request.get('employee_name', 'Employee')} ({request.get('employee_id', '')}) "
+            f"submitted a Weekly Off request for {date.fromisoformat(str(item.get('attendance_date'))[:10]).strftime('%A, %d %b %Y') if item.get('attendance_date') else 'the selected date'}. "
+            "The request has reached your Line Manager approval stage. Please review and decide."
         )
     else:
         title = "Weekly Off Approval Required"
         message = (
             f"{request.get('employee_name', 'Employee')} ({request.get('employee_id', '')}) "
-            f"submitted a Weekly Off request for {item.get('attendance_date')}. "
+            f"submitted a Weekly Off request for {date.fromisoformat(str(item.get('attendance_date'))[:10]).strftime('%A, %d %b %Y') if item.get('attendance_date') else 'the selected date'}. "
             "Please review and approve or reject the request."
         )
     try:
@@ -368,7 +378,7 @@ def _notify_employee_decision(request: dict[str, Any], approved: bool, admin: di
         if not recipient:
             return
         action = "approved" if approved else "rejected"
-        authority = "HR Admin" if request.get("approval_stage") == "hr_admin" else "your Reporting Manager"
+        authority = {"hr_admin": "HR Admin", "line_manager": "your Line Manager"}.get(request.get("approval_stage"), "your Reporting Manager")
         sequence = sequences.find_one_and_update(
             {"_id": "leave_notification"}, {"$inc": {"value": 1}},
             upsert=True, return_document=ReturnDocument.AFTER,
@@ -519,6 +529,22 @@ def my_weekly_off_selections(authorization: str | None = Header(default=None)):
         elif day_status == "Weekly Off":
             reason = "This date is already recorded as a Weekly Off."
         approval_required, approval_reason = _approval_requirement(user, selected, day_status, record)
+        approval_preview_chain = []
+        if reason is None:
+            try:
+                if "HR Admin approval is required" in str(approval_reason or ""):
+                    admin = attendance_request_logic.leave._resolve_stage_approver(user, "hr_admin", "Weekly Off requests", status_code=422)
+                    approval_preview_chain = [{"stage": "hr_admin", "approver_id": str(admin["_id"]), "approver_name": admin.get("name", ""), "approver_employee_id": admin.get("employee_id", "")}]
+                else:
+                    manager = attendance_request_logic.leave._resolve_stage_approver(user, "reporting_manager", "Weekly Off requests", status_code=422)
+                    line_manager = attendance_request_logic.leave._resolve_stage_approver(user, "line_manager", "Weekly Off requests", status_code=422)
+                    approval_preview_chain = [
+                        {"stage": "reporting_manager", "approver_id": str(manager["_id"]), "approver_name": manager.get("name", ""), "approver_employee_id": manager.get("employee_id", "")},
+                        {"stage": "line_manager", "approver_id": str(line_manager["_id"]), "approver_name": line_manager.get("name", ""), "approver_employee_id": line_manager.get("employee_id", "")},
+                    ]
+            except HTTPException as exc:
+                approval_preview_chain = []
+                approval_reason = f"{approval_reason or ''} {exc.detail}".strip()
         previous_weekly_off_date = _previous_weekly_off_within_three_days(user, selected)
         eligible_dates.append({
             "attendance_date": iso,
@@ -530,6 +556,7 @@ def my_weekly_off_selections(authorization: str | None = Header(default=None)):
             "reason": reason,
             "approval_required": approval_required,
             "approval_reason": approval_reason,
+            "approval_chain": approval_preview_chain,
             "previous_weekly_off_date": previous_weekly_off_date.isoformat() if previous_weekly_off_date else None,
             "period": period,
         })
@@ -608,11 +635,7 @@ def create_weekly_off_selections(
         holiday_adjacent = bool(related_holiday_name)
         adjacent_special_type, adjacent_special_reason = _adjacent_recorded_weekly_off_or_leave(user, selected)
         attendance_conflict, _ = _needs_approval(current_status, record)
-        approval_stage = (
-            "hr_admin"
-            if holiday_adjacent or previous_weekly_off_date or adjacent_special_reason or attendance_conflict
-            else "reporting_manager"
-        )
+        approval_stage = "hr_admin" if "HR Admin approval is required" in str(approval_reason or "") else "reporting_manager"
         approval_stage, approver = _resolve_weekly_off_approver(user, approval_stage)
         payroll_status = summaries[selected.strftime("%Y-%m")]["payroll_status"]
         if _existing_claim(user_id, iso):
@@ -631,7 +654,7 @@ def create_weekly_off_selections(
                     if holiday_adjacent else
                     "HR Admin approval is required because this date is close to an existing Weekly Off or Leave date."
                     if adjacent_special_reason or previous_weekly_off_date else
-                    "Reporting Manager approval is required for a general Weekly Off date."
+                    "Reporting Manager and Line Manager approval is required for a general Weekly Off date."
                 )
             ),
             "approval_stage": approval_stage,
@@ -643,6 +666,15 @@ def create_weekly_off_selections(
             "related_holiday_name": related_holiday_name,
             "related_holiday_date": related_holiday_date,
         })
+
+    # HR Admin exception dates retain the existing HR Admin authority rule;
+    # ordinary dates follow Reporting Manager then Line Manager.
+    for item in submissions:
+        if "HR Admin approval is required" in str(item.get("approval_reason") or ""):
+            stage, admin = _resolve_weekly_off_approver(user, "hr_admin")
+            item["approval_stage"] = stage
+            item["approver_id"] = str(admin["_id"])
+            item["approver_name"] = admin.get("name", "")
 
     created: list[dict[str, Any]] = []
     claimed_request_ids: list[str] = []
@@ -680,6 +712,16 @@ def create_weekly_off_selections(
                 "approval_required": True,
                 "approval_reason": item["approval_reason"],
                 "approval_stage": item["approval_stage"],
+                "approval_chain": (
+                    [{"stage": "hr_admin", "approver_id": item["approver_id"], "approver_name": item["approver_name"]}]
+                    if "HR Admin approval is required" in str(item.get("approval_reason") or "")
+                    else [
+                        {"stage": "reporting_manager", "approver_id": item["approver_id"], "approver_name": item["approver_name"]},
+                        {"stage": "line_manager", "approver_id": str(attendance_request_logic.leave._resolve_stage_approver(user, "line_manager", "Weekly Off requests", status_code=422)["_id"]),
+                         "approver_name": attendance_request_logic.leave._resolve_stage_approver(user, "line_manager", "Weekly Off requests", status_code=422).get("name", "")},
+                    ]
+                ),
+                "approval_history": [{"stage": item["approval_stage"], "approver_id": item["approver_id"], "action": "assigned", "at": now}],
                 "approver_id": item["approver_id"],
                 "approver_name": item["approver_name"],
                 "previous_weekly_off_date": item["previous_weekly_off_date"],
@@ -724,7 +766,7 @@ def create_weekly_off_selections(
     notification_results = [_notify_approver(request) for request in pending_requests]
     notification_sent = all(notification_results) if pending_requests else True
     return {
-        "message": "Weekly Off dates submitted successfully. Holiday-adjacent requests go to HR Admin; other eligible Weekly Off requests go to your Reporting Manager.",
+        "message": "Weekly Off dates submitted successfully. Requests are reviewed by your Reporting Manager first and then forwarded to your Line Manager for final approval.",
         "requests": [_public_request(item) for item in attendance_requests_collection.find({"_id": {"$in": [r["_id"] for r in created]}})],
         "notification_sent": notification_sent,
     }
@@ -958,12 +1000,13 @@ def decide_weekly_off_selection(
     assigned_approver_id = str(request.get("approver_id") or "")
     if assigned_approver_id and assigned_approver_id != str(approver["_id"]):
         raise HTTPException(status.HTTP_403_FORBIDDEN, "Only the assigned approver can approve or reject this Weekly Off request.")
-    if not assigned_approver_id and str(approver.get("role") or "").strip().lower() not in {"hr admin", "administrator"}:
-        raise HTTPException(status.HTTP_403_FORBIDDEN, "Only HR Admin can review this legacy Weekly Off request.")
-    if stage == "hr_admin":
-        role = str(approver.get("role") or "").strip().lower()
-        if role not in {"hr admin", "administrator"}:
-            raise HTTPException(status.HTTP_403_FORBIDDEN, "Only HR Admin can review this Weekly Off request.")
+    if not assigned_approver_id:
+        applicant = users_collection.find_one({"_id": ObjectId(str(request.get("user_id")))}) if ObjectId.is_valid(str(request.get("user_id"))) else None
+        if not applicant:
+            raise HTTPException(status.HTTP_403_FORBIDDEN, "The Weekly Off applicant could not be verified.")
+        expected_stage, expected = _resolve_weekly_off_approver(applicant)
+        if str(expected["_id"]) != str(approver["_id"]):
+            raise HTTPException(status.HTTP_403_FORBIDDEN, "Only the assigned Reporting Manager can review this legacy Weekly Off request.")
     claimed = attendance_requests_collection.find_one_and_update(
         {"_id": request["_id"], "status": "pending", "$or": [
             {"approver_id": str(approver["_id"])},
@@ -974,12 +1017,77 @@ def decide_weekly_off_selection(
     if not claimed:
         raise HTTPException(status.HTTP_409_CONFLICT, "This Weekly Off request is already being reviewed.")
     request = claimed
+    if payload.action == "approve" and stage == "reporting_manager":
+        next_step = next((item for item in (request.get("approval_chain") or []) if item.get("stage") == "line_manager"), None)
+        if not next_step:
+            applicant = users_collection.find_one({"_id": ObjectId(str(request.get("user_id")))}) if ObjectId.is_valid(str(request.get("user_id"))) else None
+            if not applicant:
+                attendance_requests_collection.update_one({"_id": request["_id"], "status": "processing"}, {"$set": {"status": "pending"}})
+                raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, "The employee account could not be found to resolve the Line Manager.")
+            line_manager = attendance_request_logic.leave._resolve_stage_approver(applicant, "line_manager", "Weekly Off requests", status_code=422)
+            next_step = {"stage": "line_manager", "approver_id": str(line_manager["_id"]), "approver_name": line_manager.get("name", "")}
+        now = datetime.now(timezone.utc)
+        forwarded = attendance_requests_collection.find_one_and_update(
+            {"_id": request["_id"], "status": "processing"},
+            {"$set": {"status": "pending", "approval_stage": "line_manager", "approver_id": next_step["approver_id"],
+                      "approver_name": next_step.get("approver_name", ""), "updated_at": now},
+             "$push": {"approval_history": {"stage": "reporting_manager", "approver_id": str(approver["_id"]), "action": "forwarded",
+                                             "remarks": (payload.remarks or "").strip() or None, "at": now,
+                                             "next_stage": "line_manager", "next_approver_id": next_step["approver_id"]}}},
+            return_document=ReturnDocument.AFTER,
+        )
+        if not forwarded:
+            raise HTTPException(status.HTTP_409_CONFLICT, "This Weekly Off request was already processed.")
+        _notify_approver(forwarded)
+        attendance_request_logic.leave._safe_notify(
+            attendance_request_logic.leave._notify, request["user_id"],
+            "Weekly Off Request Approval Progress",
+            f"Your Weekly Off request was approved by {approver.get('name', 'the approver')} and forwarded to {next_step.get('approver_name') or 'Line Manager'} for the next review.",
+            request_id=request_id,
+        )
+        attendance_request_logic._audit(approver, "WEEKLY_OFF_FORWARDED", request, {"next_approver_id": next_step["approver_id"]})
+        return _public_request(forwarded)
+
     if payload.action == "reject":
         now = datetime.now(timezone.utc)
+        chain = request.get("approval_chain") or []
+        current_index = next((i for i, item in enumerate(chain)
+                              if item.get("stage") == stage and item.get("approver_id") == str(approver["_id"])), -1)
+        if current_index >= 0 and current_index < len(chain) - 1:
+            final_step = chain[-1]
+            forwarded = attendance_requests_collection.find_one_and_update(
+                {"_id": request["_id"], "status": "processing"},
+                {"$set": {"status": "pending", "approval_stage": final_step["stage"],
+                          "approver_id": final_step["approver_id"],
+                          "approver_name": final_step.get("approver_name", ""),
+                          "intermediate_rejection": {"stage": stage, "approver_id": str(approver["_id"]),
+                              "approver_name": approver.get("name", ""), "remarks": (payload.remarks or "").strip() or None, "at": now},
+                          "updated_at": now},
+                 "$push": {"approval_history": {"stage": stage, "approver_id": str(approver["_id"]),
+                     "approver_name": approver.get("name", ""), "action": "rejected_forwarded",
+                     "remarks": (payload.remarks or "").strip() or None, "at": now,
+                     "forwarded_to_stage": final_step["stage"], "forwarded_to_approver_id": final_step["approver_id"]}}},
+                return_document=ReturnDocument.AFTER,
+            )
+            if not forwarded:
+                raise HTTPException(status.HTTP_409_CONFLICT, "This Weekly Off request was already reviewed.")
+            _notify_approver(forwarded)
+            attendance_request_logic.leave._safe_notify(
+                attendance_request_logic.leave._notify, request["user_id"],
+                "Weekly Off Request Escalated for Final Decision",
+                f"Your Weekly Off request was not supported by {approver.get('name', 'the approver')} and has been forwarded to {final_step.get('approver_name') or 'the final approver'} for the final decision. Your attendance has not been changed. Remarks: {(payload.remarks or '').strip() or 'Not provided'}.",
+                notification_type="weekly_off",
+            )
+            attendance_request_logic._audit(approver, "WEEKLY_OFF_REJECTION_FORWARDED", request, {"final_approver_id": final_step["approver_id"]})
+            return _public_request(forwarded)
+
         updated = attendance_requests_collection.find_one_and_update(
             {"_id": request["_id"], "status": "processing"},
             {"$set": {"status": "rejected", "reviewed_by": str(approver["_id"]), "reviewed_by_name": approver.get("name", ""),
-                      "reviewed_at": now, "review_comments": (payload.remarks or "").strip() or None, "updated_at": now}},
+                      "reviewed_at": now, "review_comments": (payload.remarks or "").strip() or None, "updated_at": now},
+             "$push": {"approval_history": {"stage": stage, "approver_id": str(approver["_id"]),
+                 "approver_name": approver.get("name", ""), "action": "rejected",
+                 "remarks": (payload.remarks or "").strip() or None, "at": now}}},
         )
         if not updated:
             raise HTTPException(status.HTTP_409_CONFLICT, "This Weekly Off request was already reviewed.")
@@ -1001,7 +1109,10 @@ def decide_weekly_off_selection(
     updated = attendance_requests_collection.find_one_and_update(
         {"_id": request["_id"], "status": "processing"},
         {"$set": {"status": "approved", "reviewed_by": str(approver["_id"]), "reviewed_by_name": approver.get("name", ""),
-                  "reviewed_at": now, "review_comments": (payload.remarks or "").strip() or None, "updated_at": now}},
+                  "reviewed_at": now, "review_comments": (payload.remarks or "").strip() or None, "updated_at": now},
+         "$push": {"approval_history": {"stage": stage, "approver_id": str(approver["_id"]),
+             "approver_name": approver.get("name", ""), "action": "approved",
+             "remarks": (payload.remarks or "").strip() or None, "at": now}}},
     )
     if not updated:
         raise HTTPException(status.HTTP_409_CONFLICT, "This Weekly Off request was already reviewed.")

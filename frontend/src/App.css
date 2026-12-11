@@ -328,3 +328,20 @@
   .wfh-error-backdrop { align-items: flex-end; padding: .65rem; }
   .wfh-error-dialog { border-radius: 16px; margin-bottom: env(safe-area-inset-bottom); }
 }
+
+
+/* Notification messages retain authored line breaks and wrap safely on narrow screens. */
+.notification-message-text {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  word-break: normal;
+  line-height: 1.55;
+}
+
+/* Keep long native select option lists usable without changing their field layout. */
+select.form-select {
+  max-width: 100%;
+}
+select.form-select option {
+  white-space: normal;
+}

@@ -1,7 +1,6 @@
 import { getOrganizationTimezone } from "../services/organizationTime.js";
 import { HRONE_API_BASE } from "../config/api.js";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import AttendanceRequestInbox from "../components/AttendanceRequestInbox";
 import Pagination from "../components/Pagination";
 import HistoricalAttendanceModal from "../components/HistoricalAttendanceModal";
 import { roleLabel, ROLE_OPTIONS } from "../services/roleLabels";
@@ -1454,7 +1453,6 @@ Daily Attendance manages today's records. Historical Attendance Modification sup
           onWeeklyOffGenerated={() => setAttendanceReloadToken((value) => value + 1)}
         />
       )}
-      <AttendanceRequestInbox />
     </div>
   );
 }

@@ -452,3 +452,159 @@ body {
     padding-right: 0.6rem;
   }
 }
+
+
+/* Keep custom Bootstrap dropdown menus usable when option lists are long. */
+.dropdown-menu {
+  max-height: min(60vh, 24rem);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+
+/* Native select popups are rendered by the browser/OS; keep the control itself
+   within its responsive container without changing native keyboard behavior. */
+.form-select, select {
+  max-width: 100%;
+}
+
+
+/* Shared scroll behavior for custom select widgets used by long HRMS master lists.
+   Native <select> option popups remain browser/OS controlled. */
+.select__menu,
+.react-select__menu,
+.choices__list--dropdown,
+.multiselect-container .optionListContainer {
+  max-height: min(60vh, 24rem);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+
+.select__menu-list,
+.react-select__menu-list,
+.choices__list--dropdown .choices__list,
+.multiselect-container .optionListContainer .optionList {
+  max-height: min(60vh, 24rem);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  -webkit-overflow-scrolling: touch;
+}
+
+
+/* Long option lists: keep custom dropdowns usable without covering the page. */
+.dropdown-menu,
+.select-dropdown-menu,
+.custom-select-options,
+[role="listbox"] {
+  max-height: min(18rem, 55vh);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
+}
+
+.dropdown-menu .dropdown-item,
+[role="option"] {
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+@media (max-width: 576px) {
+  .dropdown-menu,
+  .select-dropdown-menu,
+  .custom-select-options,
+  [role="listbox"] {
+    max-height: min(15rem, 48vh);
+  }
+}
+
+
+/* Keep option lists to roughly five visible rows before vertical scrolling. */
+.dropdown-menu,
+.select-dropdown-menu,
+.custom-select-options,
+[role="listbox"],
+.select__menu,
+.react-select__menu,
+.react-select__menu-list,
+.choices__list--dropdown,
+.multiselect-container .optionListContainer {
+  max-height: min(12rem, 45vh);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+
+
+/* Time adjustment history panels remain usable on short mobile screens. */
+.hrms-time-adjustment-scroll { max-height: min(42vh, 360px); overflow-y: auto; overflow-x: auto; overscroll-behavior: contain; }
+.hrms-time-adjustment-scroll .table { margin-bottom: 0; }
+.hrms-time-adjustment-scroll th, .hrms-time-adjustment-scroll td { vertical-align: middle; }
+@media (max-width: 575.98px) {
+  .hrms-time-adjustment-scroll { max-height: 38vh; }
+  .hrms-time-adjustment-scroll .badge { white-space: normal; text-align: left; line-height: 1.35; display: inline-block; max-width: 100%; }
+}
+/* Long approval labels wrap instead of forcing status columns off-screen. */
+.leave-status-cell, .permission-status-cell { min-width: 120px; white-space: normal; overflow-wrap: anywhere; }
+
+
+/* Responsive custom HRMS dialogs (time adjustment and status detail windows). */
+[role="dialog"][aria-modal="true"] {
+  min-width: 0;
+  min-height: 0;
+}
+[role="dialog"][aria-modal="true"] > .bg-white {
+  min-width: 0;
+  min-height: 0;
+  max-height: calc(100dvh - 1rem);
+}
+[role="dialog"][aria-modal="true"] > .bg-white > .overflow-auto,
+[role="dialog"][aria-modal="true"] > .bg-white > .modal-body {
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  -webkit-overflow-scrolling: touch;
+}
+[role="dialog"][aria-modal="true"] .row > [class*="col-"] {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+@media (max-width: 767.98px) {
+  [role="dialog"][aria-modal="true"] {
+    align-items: stretch !important;
+    justify-content: center !important;
+    padding: .35rem !important;
+  }
+  [role="dialog"][aria-modal="true"] > .bg-white {
+    width: 100% !important;
+    max-width: 100% !important;
+    max-height: calc(100dvh - .7rem) !important;
+    height: auto;
+    border-radius: .65rem !important;
+  }
+  [role="dialog"][aria-modal="true"] > .bg-white > .overflow-auto,
+  [role="dialog"][aria-modal="true"] > .bg-white > .modal-body {
+    flex: 1 1 auto;
+    min-height: 0;
+    padding: .8rem !important;
+  }
+  [role="dialog"][aria-modal="true"] .table-responsive {
+    max-width: 100%;
+    overflow-x: auto;
+    -webkit-overflow-scrolling: touch;
+  }
+  [role="dialog"][aria-modal="true"] .btn {
+    white-space: normal;
+  }
+}
+@media print {
+  body * { visibility: hidden !important; }
+  [role="dialog"][aria-modal="true"],
+  [role="dialog"][aria-modal="true"] * { visibility: visible !important; }
+  [role="dialog"][aria-modal="true"] {
+    position: static !important;
+    display: block !important;
+    background: white !important;
+    padding: 0 !important;
+  }
+  [role="dialog"][aria-modal="true"] .border-top,
+  [role="dialog"][aria-modal="true"] .border-bottom { border: 0 !important; }
+  [role="dialog"][aria-modal="true"] button { display: none !important; }
+}

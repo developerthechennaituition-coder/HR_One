@@ -245,6 +245,7 @@ function normalizeEmployeeDetails(data) {
       "",
 
     working_type: details?.working_type || "",
+    working_category: details?.working_category || "Work From Home",
     scheduled_work_start_time: details?.scheduled_work_start_time || "",
     scheduled_work_end_time: details?.scheduled_work_end_time || "",
     working_schedule_starting_date: details?.schedule_effective_from || getLocalDateString(),
@@ -462,6 +463,7 @@ export default function EmployeeDetails({
 
   const [reportingManager, setReportingManager] =
     useState(null);
+  const [lineManager, setLineManager] = useState(null);
 
   const [managerOptions, setManagerOptions] =
     useState([]);
@@ -518,6 +520,7 @@ export default function EmployeeDetails({
     if (!userId) {
       setEmployee(null);
       setReportingManager(null);
+      setLineManager(null);
       setLoading(false);
       setError(
         "Employee information is not available."
@@ -653,6 +656,7 @@ export default function EmployeeDetails({
               managerData?.reporting_manager ||
               null
           );
+          setLineManager(managerData?.line_manager || null);
 
           setLeaveApprovers({
             hod_id: managerData?.hod_id || "",
@@ -662,10 +666,12 @@ export default function EmployeeDetails({
           });
         } else {
           setReportingManager(null);
+          setLineManager(null);
           setLeaveApprovers(EMPTY_LEAVE_APPROVERS);
         }
       } catch {
         setReportingManager(null);
+        setLineManager(null);
         setLeaveApprovers(EMPTY_LEAVE_APPROVERS);
       }
     } catch (err) {
@@ -974,6 +980,7 @@ export default function EmployeeDetails({
         null,
 
       working_type: employee?.working_type || "",
+      working_category: employee?.working_category || "Work From Home",
       scheduled_work_start_time: employee?.scheduled_work_start_time || "",
       scheduled_work_end_time: employee?.scheduled_work_end_time || "",
       working_schedule_starting_date: employee?.working_schedule_starting_date || getLocalDateString(),
@@ -1888,10 +1895,22 @@ export default function EmployeeDetails({
         <div className="employee-details-section-header">
           <div>
             <h3>Working Details</h3>
-            <p>Employee working type and scheduled daily working hours</p>
+            <p>Employee working category, working type and scheduled daily working hours</p>
           </div>
         </div>
         <div className="employee-details-grid">
+          <SelectField
+            label="Employee Working Category"
+            name="working_category"
+            value={employee.working_category || "Work From Home"}
+            options={[
+              { value: "Work From Office", label: "Work From Office" },
+              { value: "Work From Home", label: "Work From Home" },
+              { value: "Hybrid", label: "Hybrid" },
+            ]}
+            editing={isEditing}
+            onChange={handleChange}
+          />
           <SelectField
             label="Working Type"
             name="working_type"
@@ -2034,6 +2053,14 @@ export default function EmployeeDetails({
             </>
           )}
 
+          <div className="employee-details-field">
+            <label className="employee-details-label">Line Manager Name</label>
+            <div className="employee-details-value">{getDisplayValue(lineManager?.name)}</div>
+          </div>
+          <div className="employee-details-field">
+            <label className="employee-details-label">Line Manager Employee ID</label>
+            <div className="employee-details-value">{getDisplayValue(lineManager?.employee_id)}</div>
+          </div>
         </div>
       </section>
 

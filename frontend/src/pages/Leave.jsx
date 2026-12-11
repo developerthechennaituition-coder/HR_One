@@ -72,6 +72,13 @@ function formatDate(value) {
   return Number.isNaN(parsed.getTime()) ? value : parsed.toLocaleDateString("en-IN", { day: "2-digit", month: "short", year: "numeric" });
 }
 
+function currentOrganizationTime() {
+  const parts = new Intl.DateTimeFormat("en-GB", {
+    timeZone: getOrganizationTimezone(), hour: "2-digit", minute: "2-digit", hourCycle: "h23",
+  }).formatToParts(new Date());
+  return `${parts.find((part) => part.type === "hour")?.value || "00"}:${parts.find((part) => part.type === "minute")?.value || "00"}`;
+}
+
 function formatDateTime(value) {
   if (!value) return "";
   const parsed = parseInstant(value);
@@ -108,10 +115,10 @@ function requestStatusLabel(request) {
 }
 
 const APPROVAL_GUIDANCE = {
-  employee: "Leave days exclude weekly offs and holidays. Employees: 1 day → Reporting Manager, 2 days → HOD, more than 2 days → HR Admin. Approved leave appears in Attendance and your Profile on the leave day itself.",
-  reporting_manager: "Leave days exclude weekly offs and holidays. Reporting Managers: 1 day → HOD, 2 or more days → HR Admin. Permissions go to HOD. Approved leave appears in Attendance and your Profile on the leave day itself.",
-  hod: "Leave days exclude weekly offs and holidays. HODs: all leave requests go to HR Admin. Permissions go to HR Admin. Approved leave appears in Attendance and your Profile on the leave day itself.",
-  hr_admin: "Leave days exclude weekly offs and holidays. HR Admins: all leave and permission requests go to your assigned HR Admin. Approved leave appears in Attendance and your Profile on the leave day itself.",
+  employee: "Leave days exclude weekly offs and holidays. 1 day: Reporting Manager → Line Manager (final). 2 days: Reporting Manager → Line Manager → HOD (final). More than 2 days: Reporting Manager → Line Manager → HOD → HR Admin (final). Permissions follow Reporting Manager → Line Manager (final).",
+  reporting_manager: "Leave days exclude weekly offs and holidays. All requests follow the same authority order: Reporting Manager → Line Manager → HOD (for 2 days) → HR Admin (for more than 2 days). Permissions finish with the Line Manager.",
+  hod: "Leave days exclude weekly offs and holidays. All requests follow the same authority order: Reporting Manager → Line Manager → HOD (for 2 days) → HR Admin (for more than 2 days). Permissions finish with the Line Manager.",
+  hr_admin: "Leave days exclude weekly offs and holidays. All requests follow the same authority order: Reporting Manager → Line Manager → HOD (for 2 days) → HR Admin (for more than 2 days). Permissions finish with the Line Manager.",
 };
 
 function policyFromApi(policy, id) {
@@ -158,7 +165,32 @@ function StatCard({ title, value, subtitle, icon }) {
   );
 }
 
-function Leave({ user, onNavigate }) {
+
+function approvalSubmissionMessage(request, label) {
+  const chain = Array.isArray(request?.approval_chain) ? request.approval_chain : [];
+  const names = chain.map((step) => step.approver_name || ({
+    reporting_manager: "Reporting Manager",
+    line_manager: "Line Manager",
+    hod: "HOD",
+    hr_admin: "HR Admin",
+  }[step.stage] || step.stage)).filter(Boolean);
+  const finalName = names[names.length - 1];
+  if (!names.length) {
+    const pending = request?.approval_level || "Reporting Manager";
+    return `${label} request submitted successfully. It is awaiting approval from your ${pending}.`;
+  }
+  const first = names[0];
+  const finalRole = ({
+    reporting_manager: "Reporting Manager",
+    line_manager: "Line Manager",
+    hod: "HOD",
+    hr_admin: "HR Admin",
+  }[chain[chain.length - 1]?.stage] || "final approver");
+  const sequence = names.join(" → ");
+  return `${label} request submitted successfully. Approval sequence: ${sequence}. It is currently awaiting ${first}'s approval; ${finalName} (${finalRole}) is the final authority.`;
+}
+
+function Leave({ user, onNavigate, initialTab = "dashboard" }) {
   const currentYear = new Date().getFullYear();
   const role = String(user?.role || "").trim().toLowerCase();
   const isAdminApprover = ["hr admin", "administrator", "hr manager"].includes(role);
@@ -167,7 +199,16 @@ function Leave({ user, onNavigate }) {
   const [approvalRole, setApprovalRole] = useState("");
   const isApprover = isAdminApprover || canViewApprovalQueue;
 
-  const [activeTab, setActiveTab] = useState("dashboard");
+  const [activeTab, setActiveTab] = useState(initialTab);
+  useEffect(() => { if (initialTab) setActiveTab(initialTab); }, [initialTab]);
+  const [approvalHistory, setApprovalHistory] = useState([]);
+  const [approvalHistoryLoading, setApprovalHistoryLoading] = useState(false);
+  const [approvalHistoryRefresh, setApprovalHistoryRefresh] = useState(0);
+  const [approvalHistorySearch, setApprovalHistorySearch] = useState("");
+  const [approvalHistoryType, setApprovalHistoryType] = useState("all");
+  const [approvalHistoryStatus, setApprovalHistoryStatus] = useState("all");
+  const [approvalStatus, setApprovalStatus] = useState(null);
+  const [approvalStatusLoading, setApprovalStatusLoading] = useState(false);
   // Ticks every 30s so cancellation buttons disable as soon as the deadline passes.
   const [nowMs, setNowMs] = useState(() => Date.now());
   useEffect(() => {
@@ -197,6 +238,7 @@ function Leave({ user, onNavigate }) {
   const [notifications, setNotifications] = useState([]);
   const [leaveNotificationDate, setLeaveNotificationDate] = useState("");
   const [leaveNotificationStarFilter, setLeaveNotificationStarFilter] = useState("all");
+  const [leaveNotificationReadFilter, setLeaveNotificationReadFilter] = useState("all");
   const [reportYear, setReportYear] = useState(currentYear);
   const [reportMonth, setReportMonth] = useState("");
   const [loading, setLoading] = useState(true);
@@ -205,6 +247,25 @@ function Leave({ user, onNavigate }) {
   const [savingSetup, setSavingSetup] = useState(false);
   const [error, setError] = useState("");
   const [success, setSuccess] = useState("");
+  const messageTimerRef = useRef(null);
+  useEffect(() => {
+    if (messageTimerRef.current) window.clearTimeout(messageTimerRef.current);
+    if (!error && !success) return undefined;
+    messageTimerRef.current = window.setTimeout(() => {
+      setError("");
+      setSuccess("");
+      messageTimerRef.current = null;
+    }, 10000);
+    return () => {
+      if (messageTimerRef.current) window.clearTimeout(messageTimerRef.current);
+      messageTimerRef.current = null;
+    };
+  }, [error, success]);
+  useEffect(() => {
+    setError("");
+    setSuccess("");
+    setApprovalStatus(null);
+  }, [activeTab]);
 
   const [leaveTypeId, setLeaveTypeId] = useState("");
   const [fromDate, setFromDate] = useState("");
@@ -234,6 +295,32 @@ function Leave({ user, onNavigate }) {
 
   // Remember which leave type is open in Leave Setup without re-triggering loadData.
   const setupIdRef = useRef("");
+
+  const loadApprovalHistory = () => { setActiveTab("history"); setApprovalHistoryRefresh((value) => value + 1); };
+
+  useEffect(() => {
+    if (activeTab !== "history") return;
+    let cancelled = false;
+    setApprovalHistoryLoading(true);
+    apiRequest("/approval-history?limit=200")
+      .then((data) => { if (!cancelled) setApprovalHistory(Array.isArray(data) ? data : []); })
+      .catch((err) => { if (!cancelled) setError(err?.message || "Unable to load approval history."); })
+      .finally(() => { if (!cancelled) setApprovalHistoryLoading(false); });
+    return () => { cancelled = true; };
+  }, [activeTab, approvalHistoryRefresh]);
+
+  const openApprovalStatus = async (requestType, requestId) => {
+    setApprovalStatusLoading(true);
+    setApprovalStatus({ loading: true });
+    try {
+      const data = await apiRequest(`/approval-status/${encodeURIComponent(requestType)}/${encodeURIComponent(requestId)}`);
+      setApprovalStatus(data);
+    } catch (err) {
+      setApprovalStatus({ error: err?.message || "Unable to load approval status." });
+    } finally {
+      setApprovalStatusLoading(false);
+    }
+  };
 
   const loadPolicy = useCallback(async (id) => {
     if (!id) return;
@@ -343,6 +430,13 @@ function Leave({ user, onNavigate }) {
 
   useEffect(() => { loadData(); }, [loadData]);
   useEffect(() => {
+    const refreshAfterMutation = () => {
+      if (document.visibilityState === "visible") loadData();
+    };
+    window.addEventListener("hrms-data-mutated", refreshAfterMutation);
+    return () => window.removeEventListener("hrms-data-mutated", refreshAfterMutation);
+  }, [loadData]);
+  useEffect(() => {
     let cancelled = false;
     const refresh = async () => {
       if (document.visibilityState !== "visible") return;
@@ -390,6 +484,15 @@ function Leave({ user, onNavigate }) {
 
   // Leave days and approver as the backend will route them (it re-checks on submit).
   const [approvalPreview, setApprovalPreview] = useState(null);
+  const [permissionApprovalPreview, setPermissionApprovalPreview] = useState(null);
+  useEffect(() => {
+    if (activeTab !== "permissions") return undefined;
+    let cancelled = false;
+    apiRequest("/permissions/approval-preview")
+      .then((data) => { if (!cancelled) setPermissionApprovalPreview(data || null); })
+      .catch((err) => { if (!cancelled) setPermissionApprovalPreview({ problem: err?.message || "Unable to load approval flow." }); });
+    return () => { cancelled = true; };
+  }, [activeTab]);
   useEffect(() => {
     if (!fromDate || !toDate || toDate < fromDate) {
       setApprovalPreview(null);
@@ -430,7 +533,7 @@ function Leave({ user, onNavigate }) {
       const attachmentContent = attachmentFile ? await fileToBase64(attachmentFile) : null;
       const saved = await apiRequest("/apply", { method: "POST", body: JSON.stringify({ leave_type_id: leaveTypeId, from_date: fromDate, to_date: toDate, day_part: dayPart, reason: reason.trim(), attachment_name: attachmentFile?.name || attachmentName.trim() || null, attachment_content_base64: attachmentContent, attachment_content_type: attachmentMime || null, supporting_document_days: Number(supportingDocumentDays) }) });
       window.dispatchEvent(new Event("hrms-notifications-updated"));
-      setSuccess(`Leave application submitted to your ${saved?.approval_level || "approver"}${saved?.assigned_approver_name ? ` (${saved.assigned_approver_name})` : ""}.${saved?.approver_notified === false ? " The approver notification could not be created; the request is in their queue." : ""}`); setFromDate(""); setToDate(""); setReason(""); setAttachmentName(""); setAttachmentFile(null); setSupportingDocumentDays("3"); setDayPart("full_day"); await loadData();
+      setSuccess(`${approvalSubmissionMessage(saved, "Leave")}${saved?.approver_notified === false ? " The approver notification could not be created; the request is in their queue." : ""}`); setFromDate(""); setToDate(""); setReason(""); setAttachmentName(""); setAttachmentFile(null); setSupportingDocumentDays("3"); setDayPart("full_day"); await loadData();
     } catch (requestError) { setError(requestError.message || "Unable to submit leave application."); }
     finally { setSubmitting(false); }
   };
@@ -440,18 +543,12 @@ function Leave({ user, onNavigate }) {
     setError(""); setSuccess("");
     if (!permissionDate || !permissionReason.trim()) { setError("Select a permission date and enter a reason."); return; }
     if (permissionEnd <= permissionStart) { setError("End time must be later than start time."); return; }
-    if (permissionDate === todayIso) {
-      const now = new Date();
-      const parts = new Intl.DateTimeFormat("en-GB", { timeZone: getOrganizationTimezone(), hour: "2-digit", minute: "2-digit", hourCycle: "h23" }).formatToParts(now);
-      const currentTime = `${parts.find((part) => part.type === "hour")?.value || "00"}:${parts.find((part) => part.type === "minute")?.value || "00"}`;
-      if (permissionStart < currentTime) { setError(`Permission for today must start at ${currentTime} or later.`); return; }
-    }
     if (permissionDate < todayIso || permissionDate > permissionMaxDate) { setError(`Permission can be applied only from today to ${formatDate(permissionMaxDate)}.`); return; }
     setSubmitting(true);
     try {
       const saved = await apiRequest("/permissions", { method: "POST", body: JSON.stringify({ permission_date: permissionDate, start_time: permissionStart, end_time: permissionEnd, reason: permissionReason.trim() }) });
       window.dispatchEvent(new Event("hrms-notifications-updated"));
-      setSuccess(`Permission request submitted to your ${saved?.approval_level || "approver"}${saved?.approver_name ? ` (${saved.approver_name})` : ""}.${saved?.approver_notified === false ? " The approver notification could not be created; the request is in their queue." : ""}`);
+      setSuccess(`${approvalSubmissionMessage(saved, "Permission")}${saved?.approver_notified === false ? " The approver notification could not be created; the request is in their queue." : ""}`);
       setPermissionReason(""); await loadData();
     } catch (requestError) { setError(requestError.message || "Unable to submit permission request."); }
     finally { setSubmitting(false); }
@@ -473,7 +570,7 @@ function Leave({ user, onNavigate }) {
     const approved = request.status === "approved";
     let body;
     if (approved) {
-      const reason = window.prompt("This leave is already approved. Your cancellation request goes to the person who approved it. Reason (optional):", "");
+      const reason = window.prompt("This leave is already approved. Your cancellation request will follow the same Reporting Manager → Line Manager → HOD → HR Admin approval hierarchy configured for this leave. Reason (optional):", "");
       if (reason === null) return;
       body = JSON.stringify({ reason: reason.trim() || null });
     } else if (!window.confirm("Are you sure you want to cancel this leave request?")) return;
@@ -481,14 +578,14 @@ function Leave({ user, onNavigate }) {
     try {
       const saved = await apiRequest(`/requests/${request.id}/cancel`, { method: "PUT", ...(body ? { body } : {}) });
       window.dispatchEvent(new Event("hrms-notifications-updated"));
-      setSuccess(approved ? `Cancellation request sent to ${saved?.cancellation?.approver_name || "the original approver"}. The leave stays approved until they decide.` : "Leave request cancelled successfully.");
+      setSuccess(approved ? `Cancellation request submitted to the leave approval hierarchy. The leave remains approved until the required approvers complete their review.` : "Leave request cancelled successfully.");
       await loadData();
     }
     catch (requestError) { setError(requestError.message || "Unable to cancel leave request."); await loadData(); }
     finally { setProcessingId(""); }
   };
 
-  // Original approver decides a cancellation of approved leave or permission.
+  // Current assigned approver decides or forwards a cancellation through the leave approval hierarchy.
   const handleCancellationDecision = async (kind, requestId, decision) => {
     const remarks = window.prompt(`${decision === "approve" ? "Approve" : "Reject"} cancellation — remarks (optional):`, "");
     if (remarks === null) return;
@@ -631,12 +728,17 @@ function Leave({ user, onNavigate }) {
     finally { setProcessingId(""); }
   };
 
-  const loadReport = async () => {
-    if (!isAdminApprover) return;
+  const loadReport = () => { if (isAdminApprover) setActiveTab("reports"); };
+
+  useEffect(() => {
+    if (activeTab !== "reports" || !isAdminApprover) return;
+    let cancelled = false;
     setError("");
-    try { setReport(await apiRequest(`/reports?year=${reportYear}${reportMonth ? `&month=${reportMonth}` : ""}`)); setActiveTab("reports"); }
-    catch (requestError) { setError(requestError.message || "Unable to load leave report."); }
-  };
+    apiRequest(`/reports?year=${reportYear}${reportMonth ? `&month=${reportMonth}` : ""}`)
+      .then((data) => { if (!cancelled) setReport(data); })
+      .catch((requestError) => { if (!cancelled) setError(requestError.message || "Unable to load leave report."); });
+    return () => { cancelled = true; };
+  }, [activeTab, isAdminApprover, reportYear, reportMonth]);
 
   const downloadReport = async () => {
     const session = getSession();
@@ -770,7 +872,7 @@ function Leave({ user, onNavigate }) {
         <div><h5 className="mb-0">{title}</h5><small className="text-muted">View only — no approval actions in this section.</small></div>
         <span className="badge bg-secondary">{rows.length}</span>
       </div>
-      <div className="card-body p-0" style={{ maxHeight: "360px", overflowY: "auto" }}>
+      <div className="card-body p-0 leave-approval-queue-scroll" style={{ maxHeight: "420px", overflowY: "auto", overscrollBehavior: "contain" }}>
         <div className="table-responsive">
           <table className="table table-hover align-middle mb-0">
             <thead className="table-light"><tr><th>Employee</th><th>Department</th><th>Leave</th><th>Leave Dates</th><th>Days</th><th>Status</th><th>Supporting Document</th></tr></thead>
@@ -796,12 +898,13 @@ function Leave({ user, onNavigate }) {
   );
 
   const renderRequestsTable = (rows, approval = false, cancellation = false) => (
-    <div className="table-responsive">
+    <>
+    <div className="table-responsive d-none d-md-block">
       <table className="table table-hover align-middle mb-0">
         <thead className="table-light"><tr><th>Employee</th><th>Leave</th><th>Leave Dates</th><th>Applied On <span className="fw-normal text-muted">({getOrganizationTimezoneLabel()})</span></th><th>Days</th><th>Reason</th><th>Status</th><th className="text-end">Action</th></tr></thead>
         <tbody>{rows.length === 0 ? <tr><td colSpan="8" className="text-center text-muted py-4">No leave requests found.</td></tr> : rows.map((request) => (
           <tr key={request.id}>
-            <td>{approval ? <><strong>{request.employee_name || "Employee"}</strong><div className="small text-muted">{request.employee_id || "-"}</div></> : <strong>{request.employee_name || "You"}</strong>}</td>
+            <td><strong>{approval ? (request.employee_name || "Employee") : (request.employee_name || "You")}</strong><div className="small text-muted">Employee ID: {request.employee_id || "—"}</div></td>
             <td><strong>{request.leave_type_code}</strong><div className="small text-muted">{request.leave_type_name}</div></td>
             <td>{formatDate(request.from_date)} - {formatDate(request.to_date)}<div className="small text-muted">{request.day_part_label}</div></td>
             <td className="text-nowrap">{request.created_at ? <><div className="fw-medium">{formatDateTime(request.created_at).split(", ")[0]}</div><div className="small text-muted">{formatDateTime(request.created_at).split(", ").slice(1).join(", ")}</div></> : <span className="text-muted">—</span>}</td>
@@ -812,6 +915,34 @@ function Leave({ user, onNavigate }) {
                 {requestStatusLabel(request)}
               </span>
               {request.supporting_document_required && <div className="small mt-1">Document: <strong>{String(request.supporting_document_status || "pending_upload").replaceAll("_", " ")}</strong>{request.supporting_document_deadline && <div className="text-muted">Due: {formatDateTime(request.supporting_document_deadline)}{request.status === "partially_approved" && request.supporting_document_status !== "expired" && <span> · {Math.max(0, Math.ceil((new Date(request.supporting_document_deadline).getTime() - nowMs) / 3600000))} hour(s) remaining</span>}</div>}</div>}
+              {Array.isArray(request.approval_chain) && request.approval_chain.length > 1 && (
+                <div className="d-flex flex-wrap gap-1 mt-2" aria-label="Approval progress">
+                  {request.approval_chain.map((step, index) => {
+                    const stageLabels = {
+                      reporting_manager: "Reporting Manager",
+                      line_manager: "Line Manager",
+                      hod: "HOD",
+                      hr_admin: "HR Admin",
+                    };
+                    const currentIndex = request.approval_chain.findIndex((item) => item.stage === request.approval_stage);
+                    const completed = request.status === "approved" ||
+                      (request.status === "partially_approved" && index <= currentIndex) ||
+                      (currentIndex >= 0 && index < currentIndex);
+                    const isCurrent = ["pending", "pending_hr_admin"].includes(request.status) && index === currentIndex;
+                    const rejected = request.status === "rejected" && index === currentIndex;
+                    return (
+                      <span
+                        key={`${step.stage}-${step.approver_id}`}
+                        className={`badge rounded-pill ${completed ? "bg-success" : rejected ? "bg-danger" : isCurrent ? "bg-primary" : "bg-light text-secondary border"}`}
+                        title={`${stageLabels[step.stage] || step.stage}: ${step.approver_name || "Assigned approver"}${step.approver_employee_id ? ` (${step.approver_employee_id})` : ""}` }
+                      >
+                        {completed ? "✓ " : rejected ? "✕ " : isCurrent ? "● " : ""}
+                        {stageLabels[step.stage] || step.stage}
+                      </span>
+                    );
+                  })}
+                </div>
+              )}
               {!approval && request.status === "partially_approved" && request.supporting_document_required && request.supporting_document_status !== "expired" && <div className="mt-2"><label className="btn btn-sm btn-outline-primary mb-0">{request.supporting_document_status === "rejected" ? "Upload Replacement" : "Upload Document"}<input type="file" accept=".pdf,.png,.jpg,.jpeg,application/pdf,image/png,image/jpeg" hidden disabled={processingId === request.id || (request.supporting_document_deadline && Date.now() > new Date(request.supporting_document_deadline).getTime())} onChange={(event) => { const file = event.target.files?.[0]; if (file) handleUploadSupportingDocument(request, file); event.target.value = ""; }} /></label>{request.supporting_document_review_remarks && <div className="small text-danger mt-1">Rejection reason: {request.supporting_document_review_remarks}</div>}</div>}
               {approval && request.approval_level && (
                 <div className="small text-muted mt-1">You are the {request.approval_level} approver</div>
@@ -825,8 +956,11 @@ function Leave({ user, onNavigate }) {
               {["approved", "rejected"].includes(request.status) && request.approver_name && (
                 <div className="small text-muted mt-1">By {request.approver_name}{request.approval_level ? ` (${request.approval_level})` : ""}</div>
               )}
+              {request.status === "rejected" && request.remarks && (
+                <div className="small text-danger mt-1">Rejection reason: {request.remarks}</div>
+              )}
               {request.cancellation?.status === "pending" && (
-                <div className="small text-warning-emphasis mt-1 text-break">Cancellation requested{cancellation ? "" : ` — waiting for ${request.cancellation.approver_name || "the original approver"}`}{request.cancellation.reason ? `: ${request.cancellation.reason}` : ""}</div>
+                <div className="small text-warning-emphasis mt-1 text-break">Cancellation requested{cancellation ? "" : ` — waiting for ${request.cancellation.approver_name || "the next approver"}`}{request.cancellation.reason ? `: ${request.cancellation.reason}` : ""}</div>
               )}
               {request.cancellation?.status === "rejected" && !cancellation && (
                 <div className="small text-muted mt-1">Cancellation rejected; leave remains approved.</div>
@@ -839,12 +973,50 @@ function Leave({ user, onNavigate }) {
                 </div>
               )}
             </td>
-            <td className="text-end">{renderActionCell(request, approval, cancellation)}</td>
+            <td className="text-end"><div className="d-flex flex-wrap justify-content-end gap-2"><button type="button" className="btn btn-sm btn-outline-info" onClick={() => openApprovalStatus("leave", request.id)} disabled={approvalStatusLoading}>Status</button>{renderActionCell(request, approval, cancellation)}</div></td>
           </tr>
         ))}</tbody>
       </table>
     </div>
+    <div className="d-md-none p-2">
+      {rows.length === 0 ? <div className="text-center text-muted py-4">No leave requests found.</div> : rows.map((request) => (
+        <article className="border rounded-3 p-3 mb-2" key={`mobile-${request.id}`}>
+          <div className="d-flex justify-content-between align-items-start gap-2">
+            <div className="min-w-0"><strong className="text-break">{approval ? (request.employee_name || "Employee") : (request.employee_name || "You")}</strong><div className="small text-muted">Employee ID: {request.employee_id || "—"}</div></div>
+            <span className={badgeClass(request.status)}>{requestStatusLabel(request)}</span>
+          </div>
+          <div className="row g-2 small mt-2">
+            <div className="col-6"><span className="text-muted">Leave type</span><div className="fw-semibold">{request.leave_type_code || "—"} · {request.leave_type_name || ""}</div></div>
+            <div className="col-6"><span className="text-muted">Days</span><div className="fw-semibold">{Number(request.days || 0).toFixed(1)}</div></div>
+            <div className="col-12"><span className="text-muted">Leave dates</span><div className="fw-semibold">{formatDate(request.from_date)} – {formatDate(request.to_date)} · {request.day_part_label || "Full day"}</div></div>
+            <div className="col-12"><span className="text-muted">Applied on ({getOrganizationTimezoneLabel()})</span><div className="fw-semibold">{formatDateTime(request.created_at) || "—"}</div></div>
+            <div className="col-12"><span className="text-muted">Reason</span><div className="text-break">{request.reason || "—"}</div>
+              {request.attachment_name && <div className="d-flex flex-wrap gap-2 mt-2"><button type="button" className="btn btn-sm btn-outline-primary" onClick={() => viewAttachment(request)}>View document</button><button type="button" className="btn btn-sm btn-outline-secondary" onClick={() => downloadAttachment(request)}>Download</button></div>}
+            </div>
+          </div>
+          {request.supporting_document_required && <div className="small mt-2 border-top pt-2">Document: <strong>{String(request.supporting_document_status || "pending_upload").replaceAll("_", " ")}</strong>{request.supporting_document_deadline && <div className="text-muted">Due: {formatDateTime(request.supporting_document_deadline)}</div>}{request.supporting_document_review_remarks && <div className="text-danger">Review remarks: {request.supporting_document_review_remarks}</div>}{!approval && request.status === "partially_approved" && request.supporting_document_status !== "expired" && <label className="btn btn-sm btn-outline-primary mt-2">{request.supporting_document_status === "rejected" ? "Upload Replacement" : "Upload Document"}<input type="file" accept=".pdf,.png,.jpg,.jpeg,application/pdf,image/png,image/jpeg" hidden disabled={processingId === request.id || (request.supporting_document_deadline && Date.now() > new Date(request.supporting_document_deadline).getTime())} onChange={(event) => { const file = event.target.files?.[0]; if (file) handleUploadSupportingDocument(request, file); event.target.value = ""; }} /></label>}</div>}
+          {!approval && request.assigned_approver_name && ["pending", "pending_hr_admin"].includes(request.status) && <div className="small text-muted mt-2">Approver: {request.assigned_approver_name}</div>}
+          {request.status === "rejected" && request.remarks && <div className="small text-danger mt-2">Rejection reason: {request.remarks}</div>}
+          {request.cancellation?.status === "pending" && <div className="small text-warning-emphasis mt-2">Cancellation requested{request.cancellation.reason ? `: ${request.cancellation.reason}` : ""}</div>}
+          {request.cancellation?.status === "rejected" && <div className="small text-muted mt-2">Cancellation rejected; leave remains approved.</div>}
+          {!approval && request.cancel_deadline && ["pending", "approved"].includes(request.status) && <div className="small text-muted mt-2">{request.can_cancel ? `Cancel until ${formatDateTime(request.cancel_deadline)}` : `Cancellation closed on ${formatDateTime(request.cancel_deadline)}`}</div>}
+          <div className="d-flex flex-wrap gap-2 justify-content-end mt-3"><button type="button" className="btn btn-sm btn-outline-info" onClick={() => openApprovalStatus("leave", request.id)} disabled={approvalStatusLoading}>Status</button>{renderActionCell(request, approval, cancellation)}</div>
+        </article>
+      ))}
+    </div>
+    </>
   );
+
+  const filteredApprovalHistory = useMemo(() => {
+    const keyword = approvalHistorySearch.trim().toLowerCase();
+    return approvalHistory.filter((item) => {
+      const matchesType = approvalHistoryType === "all" || item.request_type === approvalHistoryType;
+      const matchesStatus = approvalHistoryStatus === "all" || String(item.status || "").toLowerCase() === approvalHistoryStatus;
+      const matchesSearch = !keyword || [item.employee_name, item.employee_id, item.department, item.request_type, item.reason, item.request_number]
+        .filter(Boolean).some((value) => String(value).toLowerCase().includes(keyword));
+      return matchesType && matchesStatus && matchesSearch;
+    });
+  }, [approvalHistory, approvalHistorySearch, approvalHistoryType, approvalHistoryStatus]);
 
   const visibleLeaveNotifications = notifications.filter((item) => {
     const parsed = item.created_at ? parseInstant(item.created_at) : null;
@@ -852,31 +1024,20 @@ function Leave({ user, onNavigate }) {
       new Intl.DateTimeFormat("en-CA", { timeZone: getOrganizationTimezone() }).format(parsed) === leaveNotificationDate);
     const matchesStar = leaveNotificationStarFilter === "all" ||
       (leaveNotificationStarFilter === "starred" ? Boolean(item.is_starred) : !item.is_starred);
-    return matchesDate && matchesStar;
+    const matchesRead = leaveNotificationReadFilter === "all" ||
+      (leaveNotificationReadFilter === "read" ? Boolean(item.is_read) : !item.is_read);
+    return matchesDate && matchesStar && matchesRead;
   });
 
   return (
     <div className="container-fluid py-3">
       <div className="d-flex flex-wrap justify-content-between align-items-center gap-2 mb-4">
-        <div><h2 className="mb-1">Leave Management</h2></div>
+        <div><h2 className="mb-1">{({ dashboard: "Leave Management", "my-leave": "My Leave", permissions: "Permission", "weekly-off": "Weekly Off", approvals: "Approval Queue", history: "Approval History", reports: "Reports", setup: "Leave Setup", notifications: "Leave Notifications" })[activeTab] || "Leave Management"}</h2></div>
         <button className="btn btn-outline-secondary" onClick={() => onNavigate?.("profile")}>My Profile</button>
       </div>
-      {error && <div className="alert alert-danger">{error}</div>}
-      {success && <div className="alert alert-success">{success}</div>}
+      {error ? <div className="alert alert-danger" role="alert">{error}</div> : success ? <div className="alert alert-success" role="status">{success}</div> : null}
 
-      <div className="d-flex flex-wrap gap-2 mb-4">
-        <button className={`btn ${activeTab === "dashboard" ? "btn-primary" : "btn-outline-primary"}`} onClick={() => setActiveTab("dashboard")}>Dashboard</button>
-        <button className={`btn ${activeTab === "my-leave" ? "btn-primary" : "btn-outline-primary"}`} onClick={() => setActiveTab("my-leave")}>My Leave</button>
-        <button className={`btn ${activeTab === "permissions" ? "btn-primary" : "btn-outline-primary"}`} onClick={() => setActiveTab("permissions")}>Permission {pendingPermissions.length + permissionCancellations.length > 0 && <span className="badge bg-danger ms-2">{pendingPermissions.length + permissionCancellations.length}</span>}</button>
-        <button className={`btn ${activeTab === "weekly-off" ? "btn-primary" : "btn-outline-primary"}`} onClick={() => setActiveTab("weekly-off")}>Weekly Off</button>
-        {isApprover && <>
-          <button className={`btn ${activeTab === "approvals" ? "btn-primary" : "btn-outline-primary"}`} onClick={() => setActiveTab("approvals")}>Approval Queue {pendingRequests.length + leaveCancellations.length > 0 && <span className="badge bg-danger ms-2">{pendingRequests.length + leaveCancellations.length}</span>}</button>
-          {isAdminApprover && <button className={`btn ${activeTab === "reports" ? "btn-primary" : "btn-outline-primary"}`} onClick={loadReport}>Reports</button>}
-          {isAdminApprover && <button className={`btn ${activeTab === "setup" ? "btn-primary" : "btn-outline-primary"}`} onClick={() => setActiveTab("setup")}>Leave Setup</button>}
-        </>}
-        <button className={`btn ${activeTab === "notifications" ? "btn-primary" : "btn-outline-primary"}`} onClick={() => setActiveTab("notifications")}>Notifications {unreadLeaveNotificationCount > 0 && <span className="badge bg-danger ms-2">{unreadLeaveNotificationCount}</span>}</button>
-      </div>
-
+      
       {loading ? <div className="card border-0 shadow-sm"><div className="card-body text-center py-5">Loading Leave module...</div></div> : activeTab === "dashboard" ? (
         <>
           <div className="row g-3 mb-4">
@@ -908,29 +1069,60 @@ function Leave({ user, onNavigate }) {
             {approvalPreview && <div className="col-12"><div className={`alert ${approvalPreview.problem ? "alert-danger" : "alert-info"} mb-0`} role="status">
               {approvalPreview.problem
                 ? <><i className="bi bi-exclamation-triangle me-2" />{approvalPreview.problem}</>
-                : <><i className="bi bi-person-check me-2" /><strong>{Number(approvalPreview.days).toFixed(1)} leave day(s)</strong> · approved by your {approvalPreview.approval_level}{approvalPreview.approver_name ? ` (${approvalPreview.approver_name})` : ""}</>}
+                : <><i className="bi bi-person-check me-2" /><strong>{Number(approvalPreview.days).toFixed(1)} leave day(s)</strong><div className="mt-2"><strong>Approval sequence:</strong>{(approvalPreview.approval_chain || []).map((step, index) => <div className="small" key={`${step.stage}-${step.approver_id}`}>{index + 1}. {step.approver_name || step.stage}{step.approver_employee_id ? ` · Employee ID: ${step.approver_employee_id}` : ""} ({String(step.stage).replaceAll("_", " ")})</div>)}</div></>}
             </div></div>}
             {APPROVAL_GUIDANCE[approvalCategory] && <div className="col-12"><div className="alert alert-light border small mb-0 text-break"><i className="bi bi-info-circle me-2" />{APPROVAL_GUIDANCE[approvalCategory]}</div></div>}
           </div><div className="mt-3"><button className="btn btn-primary" disabled={submitting || Boolean(approvalPreview?.problem)}>{submitting ? "Submitting..." : "Submit Leave Request"}</button></div></form></div></div>
-          <div className="card border-0 shadow-sm"><div className="card-header bg-white"><h5 className="mb-0">My Leave Requests</h5></div><div className="card-body p-0">{renderRequestsTable(requests, false)}</div></div>
+          <div className="card border-0 shadow-sm"><div className="card-header bg-white"><h5 className="mb-0">My Leave Requests</h5></div><div className="card-body p-0" style={{ maxHeight: "420px", overflowY: "auto" }}>{renderRequestsTable(requests, false)}</div></div>
         </>
       ) : activeTab === "permissions" ? (
         <>
           <div className="card border-0 shadow-sm mb-4"><div className="card-header bg-white"><h5 className="mb-0">Apply Permission</h5><small className="text-muted">Choose the date and exact time interval. Your reporting manager will be notified.</small></div><div className="card-body"><form onSubmit={submitPermission}><div className="row g-3">
             <div className="col-md-3"><label className="form-label">Permission Date</label><input type="date" className="form-control" min={todayIso} max={permissionMaxDate} value={permissionDate} onChange={(e) => setPermissionDate(e.target.value)} required /><small className="text-muted">Today up to {formatDate(permissionMaxDate)}.</small></div>
-            <div className="col-md-3"><label className="form-label">Start Time</label><input type="time" className="form-control" min={permissionDate === todayIso ? new Intl.DateTimeFormat("en-GB", { timeZone: getOrganizationTimezone(), hour: "2-digit", minute: "2-digit", hourCycle: "h23" }).format(new Date()) : undefined} value={permissionStart} onChange={(e) => setPermissionStart(e.target.value)} required /></div>
+            <div className="col-md-3"><label className="form-label">Start Time</label><input type="time" className="form-control" value={permissionStart} onChange={(e) => setPermissionStart(e.target.value)} required /></div>
             <div className="col-md-3"><label className="form-label">End Time</label><input type="time" className="form-control" value={permissionEnd} onChange={(e) => setPermissionEnd(e.target.value)} required /></div>
             <div className="col-md-12"><label className="form-label">Reason</label><textarea className="form-control" rows="2" maxLength="1000" value={permissionReason} onChange={(e) => setPermissionReason(e.target.value)} required /></div>
-          </div><button className="btn btn-primary mt-3" disabled={submitting}>{submitting ? "Submitting..." : "Submit Permission"}</button></form></div></div>
-          <div className="card border-0 shadow-sm mb-4"><div className="card-header bg-white"><h5 className="mb-0">My Permission Requests</h5></div><div className="card-body p-0"><div className="table-responsive"><table className="table table-hover align-middle mb-0"><thead className="table-light"><tr><th>Date</th><th>Time</th><th>Reason</th><th>Status</th><th className="text-end">Action</th></tr></thead><tbody>{permissionRequests.length ? permissionRequests.map((request) => <tr key={request.id}><td>{formatDate(request.permission_date)}</td><td>{request.start_time} – {request.end_time}</td><td className="text-break">{request.reason}</td><td><span className={badgeClass(request.status)}>{request.status}</span>{request.status === "pending" && request.approver_name && <div className="small text-muted">Approver: {request.approver_name}</div>}{request.decision_remarks && <div className="small text-muted">{request.decision_remarks}</div>}{request.cancellation?.status === "pending" && <div className="small text-warning-emphasis">Cancellation requested — waiting for {request.cancellation.approver_name || "the original approver"}</div>}{request.cancellation?.status === "rejected" && <div className="small text-muted">Cancellation rejected; permission remains approved.</div>}</td><td className="text-end">{request.can_request_cancellation && <button className="btn btn-sm btn-outline-danger" disabled={processingId === request.id} onClick={() => requestPermissionCancellation(request)}>Request Cancellation</button>}</td></tr>) : <tr><td colSpan="5" className="text-center text-muted py-4">No permission requests yet.</td></tr>}</tbody></table></div></div></div>
+            {permissionApprovalPreview && <div className="col-12"><div className={`alert ${permissionApprovalPreview.problem ? "alert-danger" : "alert-info"} mb-0`}><strong>Approval flow preview</strong>{permissionApprovalPreview.problem ? <div>{permissionApprovalPreview.problem}</div> : (permissionApprovalPreview.approval_chain || []).map((step, index) => <div className="small" key={`${step.stage}-${step.approver_id}`}>{index + 1}. {step.approver_name || step.stage}{step.approver_employee_id ? ` · Employee ID: ${step.approver_employee_id}` : ""} ({String(step.stage).replaceAll("_", " ")})</div>)}</div></div>}
+          </div><button className="btn btn-primary mt-3" disabled={submitting || Boolean(permissionApprovalPreview?.problem)}>{submitting ? "Submitting..." : "Submit Permission"}</button></form></div></div>
+          <div className="card border-0 shadow-sm mb-4">
+            <div className="card-header bg-white"><h5 className="mb-0">My Permission Requests</h5></div>
+            <div className="card-body p-0" style={{ maxHeight: "420px", overflowY: "auto" }}>
+              <div className="table-responsive d-none d-md-block">
+                <table className="table table-hover align-middle mb-0">
+                  <thead className="table-light"><tr><th>Employee ID</th><th>Applied On <span className="fw-normal text-muted">({getOrganizationTimezoneLabel()})</span></th><th>Permission Date</th><th>Time</th><th>Reason</th><th>Status</th><th className="text-end">Action</th></tr></thead>
+                  <tbody>{permissionRequests.length ? permissionRequests.map((request) => <tr key={request.id}>
+                    <td>{request.employee_id || "—"}</td><td className="text-nowrap">{formatDateTime(request.created_at) || "—"}</td>
+                    <td>{formatDate(request.permission_date)}</td><td>{request.start_time} – {request.end_time}</td><td className="text-break">{request.reason}</td>
+                    <td className="leave-status-cell"><span className={badgeClass(request.status)}>{String(request.status || "pending").replaceAll("_", " ")}</span>
+                      {request.status === "pending" && request.approver_name && <div className="small text-muted">Approver: {request.approver_name}</div>}
+                      {request.decision_remarks && <div className="small text-muted">{request.decision_remarks}</div>}
+                      {request.cancellation?.status === "pending" && <div className="small text-warning-emphasis">Cancellation requested — waiting for {request.cancellation.approver_name || "the original approver"}</div>}
+                      {request.cancellation?.status === "rejected" && <div className="small text-muted">Cancellation rejected; permission remains approved.</div>}
+                    </td>
+                    <td className="text-end"><div className="d-flex flex-wrap justify-content-end gap-2"><button type="button" className="btn btn-sm btn-outline-info" onClick={() => openApprovalStatus("permission", request.id)}>Status</button>{request.can_request_cancellation && <button className="btn btn-sm btn-outline-danger" disabled={processingId === request.id} onClick={() => requestPermissionCancellation(request)}>Request Cancellation</button>}</div></td>
+                  </tr>) : <tr><td colSpan="7" className="text-center text-muted py-4">No permission requests yet.</td></tr>}</tbody>
+                </table>
+              </div>
+              <div className="d-md-none p-2">{permissionRequests.length ? permissionRequests.map((request) => <article className="border rounded-3 p-3 mb-2" key={`mobile-permission-${request.id}`}>
+                <div className="d-flex flex-wrap justify-content-between align-items-start gap-2"><div><strong>Employee ID: {request.employee_id || "—"}</strong><div className="small text-muted">Applied on ({getOrganizationTimezoneLabel()}): {formatDateTime(request.created_at) || "—"}</div></div><span className={badgeClass(request.status)}>{String(request.status || "pending").replaceAll("_", " ")}</span></div>
+                <div className="small mt-2"><div><span className="text-muted">Permission date:</span> <strong>{formatDate(request.permission_date)}</strong></div><div><span className="text-muted">Time:</span> <strong>{request.start_time} – {request.end_time}</strong></div><div className="mt-1"><span className="text-muted">Reason:</span> <span className="text-break">{request.reason || "—"}</span></div>
+                  {request.approver_name && request.status === "pending" && <div className="text-muted mt-1">Approver: {request.approver_name}</div>}
+                  {request.decision_remarks && <div className="text-muted mt-1">{request.decision_remarks}</div>}
+                  {request.cancellation?.status === "pending" && <div className="text-warning-emphasis mt-1">Cancellation requested — waiting for {request.cancellation.approver_name || "the original approver"}</div>}
+                  {request.cancellation?.status === "rejected" && <div className="text-muted mt-1">Cancellation rejected; permission remains approved.</div>}
+                </div>
+                <div className="d-flex flex-wrap justify-content-end gap-2 mt-3"><button type="button" className="btn btn-sm btn-outline-info" onClick={() => openApprovalStatus("permission", request.id)}>Status</button>{request.can_request_cancellation && <button className="btn btn-sm btn-outline-danger" disabled={processingId === request.id} onClick={() => requestPermissionCancellation(request)}>Request Cancellation</button>}</div>
+              </article>) : <div className="text-center text-muted py-4">No permission requests yet.</div>}</div>
+            </div>
+          </div>
           {permissionCancellations.length > 0 && <div className="card border-0 shadow-sm mb-4"><div className="card-header bg-white"><h5 className="mb-0">Permission Cancellation Requests</h5><small className="text-muted">Approved permissions you approved that the employee asked to cancel.</small></div><div className="card-body p-0"><div className="table-responsive"><table className="table table-hover align-middle mb-0"><thead className="table-light"><tr><th>Employee</th><th>Date</th><th>Time</th><th>Cancellation reason</th><th className="text-end">Action</th></tr></thead><tbody>{permissionCancellations.map((request) => <tr key={request.id}><td>{request.employee_name}<div className="small text-muted">{request.employee_id || ""}</div></td><td>{formatDate(request.permission_date)}</td><td>{request.start_time} – {request.end_time}</td><td className="text-break">{request.cancellation?.reason || "—"}</td><td className="text-end"><div className="d-flex flex-wrap justify-content-end gap-2"><button className="btn btn-sm btn-success" disabled={processingId === request.id} onClick={() => handleCancellationDecision("permission", request.id, "approve")}>Approve Cancellation</button><button className="btn btn-sm btn-outline-danger" disabled={processingId === request.id} onClick={() => handleCancellationDecision("permission", request.id, "reject")}>Reject</button></div></td></tr>)}</tbody></table></div></div></div>}
-          {pendingPermissions.length > 0 && <div className="card border-0 shadow-sm"><div className="card-header bg-white"><h5 className="mb-0">Permission Approval Queue</h5></div><div className="card-body p-0"><div className="table-responsive"><table className="table table-hover align-middle mb-0"><thead className="table-light"><tr><th>Employee</th><th>Date</th><th>Time</th><th>Reason</th><th>Action</th></tr></thead><tbody>{pendingPermissions.map((request) => <tr key={request.id}><td>{request.employee_name}<div className="small text-muted">{request.employee_id || ""}</div></td><td>{formatDate(request.permission_date)}{request.request_type === "wfh_late_check_in" && <div><span className="badge bg-warning text-dark">WFH late check-in</span></div>}</td><td>{request.start_time} – {request.end_time}</td><td>{request.reason}</td><td className="text-nowrap"><button className="btn btn-sm btn-success me-2" disabled={processingId === request.id} onClick={() => decidePermission(request.id, "approve")}>Approve</button><button className="btn btn-sm btn-outline-danger" disabled={processingId === request.id} onClick={() => decidePermission(request.id, "reject")}>Reject</button></td></tr>)}</tbody></table></div></div></div>}
+          {pendingPermissions.length > 0 && <div className="card border-0 shadow-sm"><div className="card-header bg-white"><h5 className="mb-0">Permission Approval Queue</h5></div><div className="card-body p-0"><div className="table-responsive"><table className="table table-hover align-middle mb-0"><thead className="table-light"><tr><th>Employee</th><th>Date</th><th>Time</th><th>Reason</th><th>Action</th></tr></thead><tbody>{pendingPermissions.map((request) => <tr key={request.id}><td>{request.employee_name}<div className="small text-muted">{request.employee_id || ""}</div></td><td>{formatDate(request.permission_date)}{request.request_type === "wfh_late_check_in" && <div><span className="badge bg-warning text-dark">WFH late check-in</span></div>}</td><td>{request.start_time} – {request.end_time}</td><td>{request.reason}</td><td className="text-nowrap"><div className="d-flex flex-wrap gap-2"><button type="button" className="btn btn-sm btn-outline-info" onClick={() => openApprovalStatus("permission", request.id)}>Status</button><button className="btn btn-sm btn-success" disabled={processingId === request.id} onClick={() => decidePermission(request.id, "approve")}>Approve</button><button className="btn btn-sm btn-outline-danger" disabled={processingId === request.id} onClick={() => decidePermission(request.id, "reject")}>Reject</button></div></td></tr>)}</tbody></table></div></div></div>}
         </>
       ) : activeTab === "weekly-off" ? (
         <WeeklyOffSelection user={user} />
       ) : activeTab === "approvals" && isApprover ? (
         <>
-        <div className="card border-0 shadow-sm"><div className="card-header bg-white d-flex justify-content-between"><div><h5 className="mb-0">Pending Leave Approvals</h5><small className="text-muted">Review, approve or reject employee leave.</small></div><span className="badge bg-primary">{pendingRequests.length} pending</span></div><div className="card-body p-0" style={{ maxHeight: "420px", overflowY: "auto" }}>{renderRequestsTable(pendingRequests, true)}</div></div>
+        <div className="card border-0 shadow-sm"><div className="card-header bg-white d-flex justify-content-between"><div><h5 className="mb-0">Pending Leave Approvals</h5><small className="text-muted">Review, approve or reject employee leave.</small></div><span className="badge bg-primary">{pendingRequests.length} pending</span></div><div className="card-body p-0 leave-approval-queue-scroll" style={{ maxHeight: "420px", overflowY: "auto", overscrollBehavior: "contain" }}>{renderRequestsTable(pendingRequests, true)}</div></div>
         {renderReadOnlyQueue(partiallyApprovedRequests, "Partially Approved Leave Requests")}
         {renderReadOnlyQueue(approvedRequests, "Approved Leave Requests")}
         {documentReviewRequests.length > 0 && <div className="card border-0 shadow-sm mt-4"><div className="card-header bg-white"><h5 className="mb-0">Medical Leave Supporting Document Review</h5><small className="text-muted">Review the employee's uploaded medical certificate before final approval.</small></div><div className="card-body p-0"><div className="table-responsive"><table className="table table-hover align-middle mb-0"><thead className="table-light"><tr><th>Employee</th><th>Leave Dates</th><th>Document</th><th>Uploaded</th><th className="text-end">Decision</th></tr></thead><tbody>{documentReviewRequests.map((request) => <tr key={request.id}><td><strong>{request.employee_name}</strong><div className="small text-muted">{request.employee_id || ""}</div></td><td>{formatDate(request.from_date)} – {formatDate(request.to_date)}</td><td><div className="d-flex flex-wrap gap-2"><button type="button" className="btn btn-sm btn-outline-primary" onClick={() => viewAttachment(request)}><i className="bi bi-eye me-1" />View</button><button type="button" className="btn btn-sm btn-outline-secondary" onClick={() => downloadAttachment(request)}><i className="bi bi-download me-1" />Download</button></div><div className="small text-muted text-break mt-1">{request.attachment_name || "Medical certificate"} · Version {request.supporting_document_version || 1}</div></td><td>{formatDateTime(request.updated_at)}</td><td className="text-end"><div className="d-flex flex-wrap justify-content-end gap-2"><button className="btn btn-sm btn-success" disabled={processingId === request.id} onClick={() => handleSupportingDocumentDecision(request, "approve")}>Approve Document</button><button className="btn btn-sm btn-outline-danger" disabled={processingId === request.id} onClick={() => handleSupportingDocumentDecision(request, "reject")}>Reject Document</button></div></td></tr>)}</tbody></table></div></div></div>}
@@ -938,7 +1130,7 @@ function Leave({ user, onNavigate }) {
         {leaveCancellations.length > 0 && <div className="card border-0 shadow-sm mt-4"><div className="card-header bg-white d-flex justify-content-between"><div><h5 className="mb-0">Leave Cancellation Requests</h5><small className="text-muted">Approved leave you approved that the employee asked to cancel. The leave stays approved until you decide.</small></div><span className="badge bg-warning text-dark align-self-start">{leaveCancellations.length} pending</span></div><div className="card-body p-0">{renderRequestsTable(leaveCancellations, true, true)}</div></div>}
         </>
       ) : activeTab === "reports" && isAdminApprover ? (
-        <div className="card border-0 shadow-sm"><div className="card-header bg-white"><div className="row g-2 align-items-end"><div className="col-md-3"><label className="form-label">Year</label><input type="number" className="form-control" value={reportYear} onChange={(e) => setReportYear(e.target.value)} /></div><div className="col-md-3"><label className="form-label">Month</label><select className="form-select" value={reportMonth} onChange={(e) => setReportMonth(e.target.value)}><option value="">All Months</option>{Array.from({ length: 12 }, (_, i) => <option key={i + 1} value={i + 1}>{new Date(2000, i, 1).toLocaleString("en-IN", { month: "long" })}</option>)}</select></div><div className="col-md-auto"><button className="btn btn-primary" onClick={loadReport}>Load Report</button></div><div className="col-md-auto"><button className="btn btn-outline-success" onClick={downloadReport}>Export CSV</button></div></div></div><div className="card-body"><div className="row g-3 mb-4"><StatCard title="Requests" value={report?.totals?.requests ?? 0} subtitle="Report rows" icon="bi-files" /><StatCard title="Total Days" value={report?.totals?.days ?? 0} subtitle="Requested days" icon="bi-calendar3" /><StatCard title="Approved Days" value={report?.totals?.approved_days ?? 0} subtitle="Approved days" icon="bi-check-circle" /></div>{report ? <div className="table-responsive"><table className="table table-hover"><thead className="table-light"><tr><th>Employee</th><th>Leave</th><th>Dates</th><th>Days</th><th>Status</th></tr></thead><tbody>{report.rows.map((row) => <tr key={row.id}><td>{row.employee_name}<div className="small text-muted">{row.employee_id}</div></td><td>{row.leave_type_code}</td><td>{formatDate(row.from_date)} - {formatDate(row.to_date)}</td><td>{row.days}</td><td><span className={badgeClass(row.status)}>{row.status}</span></td></tr>)}</tbody></table></div> : <div className="text-muted">Select a period and load the report.</div>}</div></div>
+        <div className="card border-0 shadow-sm"><div className="card-header bg-white"><div className="row g-2 align-items-end"><div className="col-md-3"><label className="form-label">Year</label><input type="number" className="form-control" value={reportYear} onChange={(e) => setReportYear(e.target.value)} /></div><div className="col-md-3"><label className="form-label">Month</label><select className="form-select" value={reportMonth} onChange={(e) => setReportMonth(e.target.value)}><option value="">All Months</option>{Array.from({ length: 12 }, (_, i) => <option key={i + 1} value={i + 1}>{new Date(2000, i, 1).toLocaleString("en-IN", { month: "long" })}</option>)}</select></div><div className="col-md-auto"><button className="btn btn-primary" onClick={loadReport}>Load Report</button></div><div className="col-md-auto"><button className="btn btn-outline-success" onClick={downloadReport}>Export CSV</button></div></div></div><div className="card-body"><div className="row g-3 mb-4"><StatCard title="Requests" value={report?.totals?.requests ?? 0} subtitle="Report rows" icon="bi-files" /><StatCard title="Total Days" value={report?.totals?.days ?? 0} subtitle="Requested days" icon="bi-calendar3" /><StatCard title="Approved Days" value={report?.totals?.approved_days ?? 0} subtitle="Approved days" icon="bi-check-circle" /></div>{report ? <div className="table-responsive leave-report-table-scroll"><table className="table table-hover align-middle mb-0"><thead className="table-light"><tr><th>Employee</th><th>Leave</th><th>Dates</th><th>Days</th><th>Status</th></tr></thead><tbody>{report.rows.map((row) => <tr key={row.id}><td>{row.employee_name}<div className="small text-muted">{row.employee_id}</div></td><td>{row.leave_type_code}</td><td>{formatDate(row.from_date)} - {formatDate(row.to_date)}</td><td>{row.days}</td><td><span className={badgeClass(row.status)}>{row.status}</span></td></tr>)}</tbody></table></div> : <div className="text-muted">Select a period and load the report.</div>}</div></div>
       ) : activeTab === "setup" && isAdminApprover ? (
         <div className="row g-4">
           <div className="col-lg-6"><div className="card border-0 shadow-sm"><div className="card-header bg-white"><h5 className="mb-0">Leave Type Configuration</h5></div><div className="card-body"><form onSubmit={handleSaveType}><div className="mb-3"><label className="form-label">Leave Type</label><select className="form-select" value={setupType.id} onChange={(e) => handleTypeSelect(e.target.value)}><option value="">Select leave type</option>{leaveTypes.map((type) => <option key={type.id} value={type.id}>{type.code} - {type.name}</option>)}</select></div><div className="mb-3"><label className="form-label">Name</label><input className="form-control" value={setupType.name} onChange={(e) => setSetupType({ ...setupType, name: e.target.value })} /></div><div className="mb-3"><label className="form-label">Description</label><textarea className="form-control" rows="2" value={setupType.description} onChange={(e) => setSetupType({ ...setupType, description: e.target.value })} /></div><div className="form-check mb-2"><input className="form-check-input" type="checkbox" checked={setupType.is_paid} onChange={(e) => setSetupType({ ...setupType, is_paid: e.target.checked })} id="paid" /><label className="form-check-label" htmlFor="paid">Paid Leave</label></div><div className="form-check mb-2"><input className="form-check-input" type="checkbox" checked={setupType.allow_half_day} onChange={(e) => setSetupType({ ...setupType, allow_half_day: e.target.checked })} id="half" /><label className="form-check-label" htmlFor="half">Allow Half Day</label></div><div className="form-check mb-2"><input className="form-check-input" type="checkbox" checked={setupType.requires_attachment} onChange={(e) => setSetupType({ ...setupType, requires_attachment: e.target.checked })} id="attach" /><label className="form-check-label" htmlFor="attach">Attachment Required</label></div><div className="form-check mb-3"><input className="form-check-input" type="checkbox" checked={setupType.is_active} onChange={(e) => setSetupType({ ...setupType, is_active: e.target.checked })} id="active" /><label className="form-check-label" htmlFor="active">Active</label></div><button className="btn btn-primary" disabled={savingSetup || !selectedSetupType}>{savingSetup ? "Saving..." : "Save Leave Type"}</button></form></div></div></div>
@@ -948,16 +1140,63 @@ function Leave({ user, onNavigate }) {
             <div className="col-md-9"><span className="form-label d-block">Weekly Off Days</span><div className="d-flex flex-wrap gap-3">{["monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday"].map((day) => <div className="form-check" key={day}><input className="form-check-input" type="checkbox" id={`weekly-off-${day}`} checked={(companyPolicy.weekly_off_weekdays || []).includes(day)} onChange={(e) => setCompanyPolicy({ ...companyPolicy, weekly_off_weekdays: e.target.checked ? [...(companyPolicy.weekly_off_weekdays || []), day] : (companyPolicy.weekly_off_weekdays || []).filter((item) => item !== day) })} disabled={!isHrAdmin || savingSetup || (!(companyPolicy.weekly_off_weekdays || []).includes(day) && (companyPolicy.weekly_off_weekdays || []).length >= 6)} /><label className="form-check-label" htmlFor={`weekly-off-${day}`}>{day[0].toUpperCase() + day.slice(1)}</label></div>)}</div>{!(companyPolicy.weekly_off_weekdays || []).length && <small className="text-warning-emphasis">No weekly off is configured. Select the company's weekly off day(s); they are used for leave day counts and the attendance calendar.</small>}</div>
             <div className="col-md-3"><label className="form-label">Probation (Months)</label><input type="number" min="0" max="24" className="form-control" value={companyPolicy.probation_period_months} onChange={(e) => setCompanyPolicy({ ...companyPolicy, probation_period_months: e.target.value })} disabled={!isHrAdmin || savingSetup} /></div>
             <div className="col-md-3"><label className="form-label">Medical Leave</label><div className="form-control bg-light">Medical Leave allocation and eligibility follow the configured leave policy above.</div></div>
-            <div className="col-md-6"><label className="form-label">Employee Leave Approval</label><div className="form-control bg-light h-auto">1 day: Reporting Manager · 2 days: HOD · more than 2 days: HR Admin</div></div>
-            <div className="col-md-6"><label className="form-label">Reporting Manager / HR Admin Leave</label><div className="form-control bg-light h-auto">Reporting Manager: 1 day HOD, 2+ days HR Admin · HR Admin: assigned HR Admin</div></div>
+            <div className="col-md-6"><label className="form-label">Employee Leave Approval</label><div className="form-control bg-light h-auto">1 day: Reporting Manager → Line Manager · 2 days: Reporting Manager → Line Manager → HOD · more than 2 days: Reporting Manager → Line Manager → HOD → HR Admin</div></div>
+            <div className="col-md-6"><label className="form-label">Reporting Manager / HR Admin Leave</label><div className="form-control bg-light h-auto">All roles follow the same approval chain; the Line Manager is the Reporting Manager of the Reporting Manager</div></div>
             
             <div className="col-md-6"><div className="form-check"><input id="medical-certificate" type="checkbox" className="form-check-input" checked={companyPolicy.medical_certificate_required} onChange={(e) => setCompanyPolicy({ ...companyPolicy, medical_certificate_required: e.target.checked })} disabled={!isHrAdmin || savingSetup} /><label className="form-check-label" htmlFor="medical-certificate">Required supporting document for Medical Leave</label></div></div>
             <div className="col-md-6"><div className="form-check"><input id="religion-holidays" type="checkbox" className="form-check-input" checked={companyPolicy.religion_holidays_enabled} onChange={(e) => setCompanyPolicy({ ...companyPolicy, religion_holidays_enabled: e.target.checked })} disabled={!isHrAdmin || savingSetup} /><label className="form-check-label" htmlFor="religion-holidays">Enable religion-specific calendar holidays</label></div></div>
             {isHrAdmin && <div className="col-12"><button className="btn btn-primary" disabled={savingSetup}>{savingSetup ? "Saving..." : "Save Company Rules"}</button></div>}
           </div></form></div></div></div>
         </div>
+      ) : activeTab === "history" ? (
+        <div className="card border-0 shadow-sm"><div className="card-header bg-white d-flex justify-content-between align-items-center"><h5 className="mb-0">Approval History</h5><button type="button" className="btn btn-sm btn-outline-secondary" onClick={loadApprovalHistory} disabled={approvalHistoryLoading}>{approvalHistoryLoading ? "Refreshing..." : "Refresh"}</button></div><div className="card-body"><div className="row g-2 mb-3"><div className="col-12 col-md-5"><label className="form-label" htmlFor="leave-approval-history-search">Search</label><input id="leave-approval-history-search" className="form-control" value={approvalHistorySearch} onChange={(event) => setApprovalHistorySearch(event.target.value)} placeholder="Search employee, ID, department or reason" /></div><div className="col-6 col-md-3"><label className="form-label" htmlFor="leave-approval-history-type">Request Type</label><select id="leave-approval-history-type" className="form-select" value={approvalHistoryType} onChange={(event) => setApprovalHistoryType(event.target.value)}><option value="all">All types</option><option value="leave">Leave</option><option value="permission">Permission</option><option value="weekly_off">Weekly Off</option></select></div><div className="col-6 col-md-3"><label className="form-label" htmlFor="leave-approval-history-status">Status</label><select id="leave-approval-history-status" className="form-select" value={approvalHistoryStatus} onChange={(event) => setApprovalHistoryStatus(event.target.value)}><option value="all">All statuses</option><option value="pending">Pending</option><option value="approved">Approved</option><option value="rejected">Rejected</option><option value="partially_approved">Partially Approved</option></select></div></div><div className="table-responsive leave-approval-history-table-scroll"><table className="table table-hover align-middle mb-0"><thead className="table-light"><tr><th>Employee</th><th>Department</th><th>Request Type</th><th>Request Details</th><th>Current / Final Status</th><th>Last Updated</th><th>Action</th></tr></thead><tbody>{approvalHistoryLoading ? <tr><td colSpan="7" className="text-center py-4">Loading approval history...</td></tr> : filteredApprovalHistory.length === 0 ? <tr><td colSpan="7" className="text-center text-muted py-4">No approval history matches the selected filters.</td></tr> : filteredApprovalHistory.map((item) => <tr key={`${item.request_type}-${item.id}`}><td><strong>{item.employee_name}</strong><div className="small text-muted">{item.employee_id || "—"}</div></td><td>{item.department || "—"}</td><td className="text-capitalize">{String(item.request_type || "").replaceAll("_", " ")}</td><td>{item.request_type === "permission" ? `${item.permission_date || "—"} · ${item.start_time || ""}–${item.end_time || ""}` : item.request_type === "weekly_off" ? (item.attendance_dates || []).join(", ") : `${item.from_date || "—"} – ${item.to_date || "—"}`}</td><td><span className={badgeClass(item.status)}>{item.status || "—"}</span><div className="small text-muted">Awaiting: {item.approval_stage || (item.status === "approved" ? "Completed" : "—")}</div></td><td>{item.updated_at || item.request_date ? formatDateTime(item.updated_at || item.request_date) : "—"}</td><td><button type="button" className="btn btn-sm btn-outline-info" onClick={() => openApprovalStatus(item.request_type, item.id)}>Status</button></td></tr>)}</tbody></table></div></div></div>
       ) : (
-        <div className="card border-0 shadow-sm"><div className="card-header bg-white"><h5 className="mb-0">Leave Notifications</h5></div><div className="card-body"><div className="row g-2 mb-3"><div className="col-sm-6 col-md-4"><label className="form-label" htmlFor="leave-notification-date">Date</label><input id="leave-notification-date" type="date" className="form-control" value={leaveNotificationDate} onChange={(event) => setLeaveNotificationDate(event.target.value)} /></div><div className="col-sm-6 col-md-4"><label className="form-label" htmlFor="leave-notification-star">Starred status</label><select id="leave-notification-star" className="form-select" value={leaveNotificationStarFilter} onChange={(event) => setLeaveNotificationStarFilter(event.target.value)}><option value="all">All</option><option value="starred">Starred</option><option value="unstarred">Unstarred</option></select></div></div>{visibleLeaveNotifications.length === 0 ? <div className="text-muted">No leave notifications match the selected filters.</div> : visibleLeaveNotifications.map((item) => <div className={`border rounded p-3 mb-3 ${item.is_read ? "bg-light" : ""}`} key={item.id}><div className="d-flex flex-wrap justify-content-between gap-3"><div className="flex-grow-1"><div className="d-flex align-items-center gap-2"><strong>{item.title}</strong><span className="small text-muted">{item.leave_notification_id}</span>{!item.is_read && <span className="badge bg-primary">New</span>}</div><div className="mt-1">{item.message}</div>        <small className="text-muted">{item.created_at ? `${formatDateTime(item.created_at)} ${getOrganizationTimezoneLabel(parseInstant(item.created_at) || new Date())}` : ""}</small></div><div className="d-flex align-items-start gap-2">{item.permission_request_id && <button type="button" className="btn btn-sm btn-outline-primary" onClick={() => setActiveTab("permissions")}>Review request</button>}{item.attendance_request_id && <button type="button" className="btn btn-sm btn-outline-primary" onClick={() => { if (["hr admin", "administrator"].includes(role)) sessionStorage.setItem("hrms_open_attendance_request", item.attendance_request_id); onNavigate?.("attendance"); }}>{["hr admin", "administrator"].includes(role) ? "Review & Respond" : "View request"}</button>}{item.weekly_off_request_id && ["hr admin", "administrator"].includes(role) && <button type="button" className="btn btn-sm btn-outline-primary" onClick={() => setActiveTab("weekly-off")}>Review Weekly Off</button>}<button type="button" className="btn btn-sm btn-outline-warning" title={item.is_starred ? "Unstar" : "Star"} aria-label={item.is_starred ? "Unstar leave notification" : "Star leave notification"} disabled={processingId === item.leave_notification_id} onClick={() => handleLeaveNotificationAction(item, item.is_starred ? "unstar" : "star")}><i className={`bi ${item.is_starred ? "bi-star-fill" : "bi-star"}`} /></button>{!item.is_read && <button type="button" className="btn btn-sm btn-outline-success" title="Mark as read" aria-label="Mark leave notification as read" disabled={processingId === item.leave_notification_id} onClick={() => handleLeaveNotificationAction(item, "read")}><i className="bi bi-check-lg" /></button>}<button type="button" className="btn btn-sm btn-outline-danger" title="Delete" aria-label="Delete leave notification" disabled={processingId === item.leave_notification_id} onClick={() => handleLeaveNotificationAction(item, "delete")}><i className="bi bi-trash" /></button></div></div></div>)}</div></div>
+        <div className="card border-0 shadow-sm"><div className="card-header bg-white"><h5 className="mb-0">Leave Notifications</h5></div><div className="card-body"><div className="row g-2 mb-3"><div className="col-sm-6 col-md-4"><label className="form-label" htmlFor="leave-notification-date">Date</label><input id="leave-notification-date" type="date" className="form-control" value={leaveNotificationDate} onChange={(event) => setLeaveNotificationDate(event.target.value)} /></div><div className="col-sm-6 col-md-4"><label className="form-label" htmlFor="leave-notification-star">Starred status</label><select id="leave-notification-star" className="form-select" value={leaveNotificationStarFilter} onChange={(event) => setLeaveNotificationStarFilter(event.target.value)}><option value="all">All</option><option value="starred">Starred</option><option value="unstarred">Unstarred</option></select></div><div className="col-sm-6 col-md-4"><label className="form-label" htmlFor="leave-notification-read">Read status</label><select id="leave-notification-read" className="form-select" value={leaveNotificationReadFilter} onChange={(event) => setLeaveNotificationReadFilter(event.target.value)}><option value="all">All notifications</option><option value="unread">Unread</option><option value="read">Read</option></select></div></div><div className="leave-notification-scroll" style={{ maxHeight: "min(65vh, 680px)", overflowY: "auto", overscrollBehavior: "contain" }}>{visibleLeaveNotifications.length === 0 ? <div className="text-muted">No leave notifications match the selected filters.</div> : visibleLeaveNotifications.map((item) => <div className={`border rounded p-3 mb-3 ${item.is_read ? "bg-light" : ""}`} key={item.id}><div className="d-flex flex-wrap justify-content-between gap-3"><div className="flex-grow-1"><div className="d-flex align-items-center gap-2"><strong>{item.title}</strong><span className="small text-muted">{item.leave_notification_id}</span>{!item.is_read && <span className="badge bg-primary">New</span>}</div><div className="mt-1">{item.message}</div>        <small className="text-muted">{item.created_at ? `${formatDateTime(item.created_at)} ${getOrganizationTimezoneLabel(parseInstant(item.created_at) || new Date())}` : ""}</small></div><div className="d-flex align-items-start gap-2">{item.permission_request_id && <button type="button" className="btn btn-sm btn-outline-primary" onClick={() => setActiveTab("permissions")}>Review request</button>}{item.attendance_request_id && <button type="button" className="btn btn-sm btn-outline-primary" onClick={() => { sessionStorage.setItem("hrms_open_attendance_request", item.attendance_request_id); onNavigate?.("attendance"); }}>{["hr admin", "administrator"].includes(role) ? "Review & Respond" : "Open Request"}</button>}{item.weekly_off_request_id && ["hr admin", "administrator"].includes(role) && <button type="button" className="btn btn-sm btn-outline-primary" onClick={() => setActiveTab("weekly-off")}>Review Weekly Off</button>}<button type="button" className="btn btn-sm btn-outline-warning" title={item.is_starred ? "Unstar" : "Star"} aria-label={item.is_starred ? "Unstar leave notification" : "Star leave notification"} disabled={processingId === item.leave_notification_id} onClick={() => handleLeaveNotificationAction(item, item.is_starred ? "unstar" : "star")}><i className={`bi ${item.is_starred ? "bi-star-fill" : "bi-star"}`} /></button>{!item.is_read && <button type="button" className="btn btn-sm btn-outline-success" title="Mark as read" aria-label="Mark leave notification as read" disabled={processingId === item.leave_notification_id} onClick={() => handleLeaveNotificationAction(item, "read")}><i className="bi bi-check-lg" /></button>}<button type="button" className="btn btn-sm btn-outline-danger" title="Delete" aria-label="Delete leave notification" disabled={processingId === item.leave_notification_id} onClick={() => handleLeaveNotificationAction(item, "delete")}><i className="bi bi-trash" /></button></div></div></div>)}</div></div></div>
+      )}
+      {approvalStatus && (
+        <div className="position-fixed top-0 start-0 w-100 h-100 d-flex align-items-center justify-content-center p-2 p-md-4" style={{ zIndex: 1090, background: "rgba(15, 23, 42, 0.65)" }} role="dialog" aria-modal="true" aria-label="Approval status">
+          <div className="leave-approval-status-dialog bg-white rounded-3 shadow-lg w-100 d-flex flex-column" style={{ maxWidth: "820px", maxHeight: "92dvh", minHeight: 0, overflow: "hidden" }}>
+            <div className="d-flex justify-content-between align-items-center border-bottom p-3 p-md-4">
+              <div><h5 className="mb-1">Approval Status</h5><small className="text-muted">Request details and approval progress</small></div>
+              <button type="button" className="btn btn-sm btn-outline-secondary" onClick={() => setApprovalStatus(null)} aria-label="Close">Close</button>
+            </div>
+            <div className="leave-approval-status-body p-3 p-md-4 overflow-auto">
+              {approvalStatus.loading || approvalStatusLoading ? <div className="text-center py-5"><div className="spinner-border spinner-border-sm text-primary me-2" role="status" />Loading approval status...</div> : approvalStatus.error ? <div className="alert alert-danger mb-0">{approvalStatus.error}</div> : <>
+                <div className="rounded-3 border bg-light p-3 mb-3">
+                  <div className="d-flex flex-wrap justify-content-between align-items-start gap-2 mb-2"><strong>Request overview</strong><span className={badgeClass(approvalStatus.status)}>{String(approvalStatus.status || "unknown").replaceAll("_", " ")}</span></div>
+                  <div className="row g-3 small">
+                    <div className="col-6 col-md-4"><div className="text-muted">Employee</div><strong>{approvalStatus.employee_name || "—"}</strong></div>
+                    <div className="col-6 col-md-4"><div className="text-muted">Employee ID</div><strong>{approvalStatus.employee_id || "—"}</strong></div>
+                    <div className="col-6 col-md-4"><div className="text-muted">Applied on ({getOrganizationTimezoneLabel()})</div><strong>{formatDateTime(approvalStatus.created_at || approvalStatus.submitted_at || approvalStatus.request_date) || "—"}</strong></div>
+                    {approvalStatus.request_type === "permission" ? <>
+                      <div className="col-6 col-md-4"><div className="text-muted">Permission date</div><strong>{approvalStatus.permission_date ? formatDate(approvalStatus.permission_date) : "—"}</strong></div>
+                      <div className="col-6 col-md-4"><div className="text-muted">Start time</div><strong>{approvalStatus.start_time || "—"}</strong></div>
+                      <div className="col-6 col-md-4"><div className="text-muted">End time</div><strong>{approvalStatus.end_time || "—"}</strong></div>
+                      {approvalStatus.permission_time_is_past && <div className="col-12"><span className="badge text-bg-warning">Requested permission time has already passed</span></div>}
+                      <div className="col-12"><div className="text-muted">Permission reason</div><strong className="text-break">{approvalStatus.reason || "—"}</strong></div>
+                    </> : approvalStatus.request_type === "weekly_off" ? <>
+                      <div className="col-6 col-md-4"><div className="text-muted">Weekly Off date</div><strong>{approvalStatus.attendance_date ? formatDate(approvalStatus.attendance_date) : "—"}</strong></div>
+                      <div className="col-6 col-md-4"><div className="text-muted">Attendance before request</div><strong>{approvalStatus.original_status || "—"}</strong></div>
+                      <div className="col-6 col-md-4"><div className="text-muted">Previous Weekly Off</div><strong>{approvalStatus.previous_weekly_off_date ? formatDate(approvalStatus.previous_weekly_off_date) : "—"}</strong></div>
+                      <div className="col-6 col-md-4"><div className="text-muted">Approved on</div><strong>{approvalStatus.approved_at ? `${formatDateTime(approvalStatus.approved_at)} ${getOrganizationTimezoneLabel()}` : "—"}</strong></div>
+                      <div className="col-12"><div className="text-muted">Request details</div><strong className="text-break">{approvalStatus.approval_reason || approvalStatus.reason || "—"}</strong></div>
+                    </> : <>
+                      <div className="col-6 col-md-4"><div className="text-muted">Leave type</div><strong>{approvalStatus.leave_type_name || "Leave"}</strong></div>
+                      <div className="col-6 col-md-4"><div className="text-muted">Duration</div><strong>{approvalStatus.days != null ? `${approvalStatus.days} day(s)${approvalStatus.day_part && approvalStatus.day_part !== "full_day" ? ` · ${{first_half: "First Half", second_half: "Second Half", both_halves: "Both Halves"}[approvalStatus.day_part] || String(approvalStatus.day_part).replaceAll("_", " ")}` : ""}` : approvalStatus.day_part && approvalStatus.day_part !== "full_day" ? (approvalStatus.day_part === "first_half" ? "First Half" : approvalStatus.day_part === "second_half" ? "Second Half" : "Both Halves") : "—"}</strong></div>
+                      <div className="col-6 col-md-4"><div className="text-muted">From date</div><strong>{approvalStatus.from_date ? formatDate(approvalStatus.from_date) : "—"}</strong></div>
+                      <div className="col-6 col-md-4"><div className="text-muted">To date</div><strong>{approvalStatus.to_date ? formatDate(approvalStatus.to_date) : "—"}</strong></div>
+                      <div className="col-6 col-md-4"><div className="text-muted">Reason</div><strong className="text-break">{approvalStatus.reason || "—"}</strong></div>
+                    </>}
+                  </div>
+                </div>
+                <div className="mb-3"><strong>{approvalStatus.request_type === "permission" ? "Permission approval workflow" : approvalStatus.request_type === "weekly_off" ? "Weekly Off approval workflow" : "Leave approval workflow"}</strong><div className="small text-muted mt-1">Current stage: {approvalStatus.approval_stage === "completed" ? "Completed" : String(approvalStatus.approval_stage || "Not specified").replaceAll("_", " ")}</div></div>
+                <div className="list-group mb-4">{(approvalStatus.approval_chain || []).map((step, index) => { const history = (approvalStatus.approval_history || []).filter((entry) => String(entry.approver_id || "") === String(step.approver_id || "") && entry.stage === step.stage); const current = String(approvalStatus.current_approver_id || "") === String(step.approver_id || "") && !["approved", "rejected", "cancelled"].includes(String(approvalStatus.status || "").toLowerCase()); const action = history[history.length - 1]; return <div className="list-group-item p-3" key={`${step.stage}-${step.approver_id}-${index}`}><div className="d-flex justify-content-between align-items-start gap-2"><div className="d-flex gap-2"><span className="badge rounded-pill bg-secondary">{index + 1}</span><div><strong>{step.approver_name || step.stage}</strong><div className="small text-muted">{step.approver_employee_id ? `Employee ID: ${step.approver_employee_id} · ` : ""}{String(step.stage || "").replaceAll("_", " ")}</div></div></div><span className={`badge ${action?.action === "approved" || action?.action === "forwarded" ? "bg-success" : action?.action?.includes("reject") ? "bg-danger" : current ? "bg-primary" : "bg-secondary"}`}>{action?.action ? String(action.action).replaceAll("_", " ") : current ? "Awaiting approval" : "Pending"}</span></div>{action?.remarks && <div className="small mt-2">Response: {action.remarks}</div>}{action?.at && <div className="small text-muted mt-1">Action date: {formatDateTime(action.at)}</div>}</div>; })}</div>
+                {approvalStatus.cancellation && <div className="border rounded-3 p-3 mb-3"><div className="d-flex flex-wrap justify-content-between gap-2"><strong>Cancellation approval</strong><span className={badgeClass(approvalStatus.cancellation.status)}>{String(approvalStatus.cancellation.status || "—").replaceAll("_", " ")}</span></div><div className="small text-muted mt-1">{approvalStatus.cancellation.status === "pending" ? `Currently awaiting ${approvalStatus.cancellation.approver_name || String(approvalStatus.cancellation.approval_stage || "approver").replaceAll("_", " ")}` : "Cancellation workflow status"}</div>{approvalStatus.cancellation.reason && <div className="small mt-2"><strong>Cancellation reason:</strong> {approvalStatus.cancellation.reason}</div>}{(approvalStatus.cancellation.approval_chain || []).length > 0 && <div className="list-group mt-3">{approvalStatus.cancellation.approval_chain.map((step, index) => { const action = (approvalStatus.cancellation.approval_history || []).filter((entry) => String(entry.approver_id || "") === String(step.approver_id || "") && entry.stage === step.stage).slice(-1)[0]; const current = String(approvalStatus.cancellation.approver_id || "") === String(step.approver_id || "") && approvalStatus.cancellation.status === "pending"; return <div className="list-group-item py-2" key={`cancel-${step.stage}-${step.approver_id}-${index}`}><div className="d-flex justify-content-between flex-wrap gap-2"><span><strong>{step.approver_name || step.stage}</strong><span className="small text-muted ms-2">{String(step.stage || "").replaceAll("_", " ")}</span></span><span className={`badge ${action?.action === "approved" || action?.action === "forwarded" ? "bg-success" : action?.action === "rejected" ? "bg-danger" : current ? "bg-primary" : "bg-secondary"}`}>{action?.action ? String(action.action).replaceAll("_", " ") : current ? "Awaiting approval" : "Pending"}</span></div>{action?.remarks && <div className="small mt-1">{action.remarks}</div>}{action?.at && <div className="small text-muted mt-1">{formatDateTime(action.at)}</div>}</div>; })}</div>}{(approvalStatus.cancellation.approval_history || []).length > 0 && <div className="small mt-3"><strong>Cancellation activity</strong>{approvalStatus.cancellation.approval_history.map((entry, index) => <div className="border-bottom py-2" key={`cancel-history-${index}`}><strong>{entry.approver_name || entry.stage || "Approver"}</strong> · {String(entry.action || "updated").replaceAll("_", " ")}{entry.remarks ? ` — ${entry.remarks}` : ""}<div className="text-muted">{entry.at ? formatDateTime(entry.at) : ""}</div></div>)}</div>}</div>}
+                {(approvalStatus.approval_history || []).length > 0 && <div><strong>Approval activity</strong><div className="mt-2">{approvalStatus.approval_history.map((entry, index) => <div className="small border-bottom py-2" key={`${entry.stage}-${entry.at}-${index}`}><strong>{entry.approver_name || entry.stage || "Approver"}</strong> · {String(entry.action || "updated").replaceAll("_", " ")}{entry.remarks ? ` — ${entry.remarks}` : ""}<div className="text-muted">{entry.at ? formatDateTime(entry.at) : ""}</div></div>)}</div></div>}
+              </>}
+            </div>
+          </div>
+        </div>
       )}
       {documentPreview && (
         <div className="position-fixed top-0 start-0 w-100 h-100 d-flex align-items-center justify-content-center p-2 p-md-4" style={{ zIndex: 1080, background: "rgba(15, 23, 42, 0.72)" }} role="dialog" aria-modal="true" aria-label="Medical supporting document preview">

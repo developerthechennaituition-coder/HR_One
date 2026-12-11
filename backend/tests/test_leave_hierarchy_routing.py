@@ -154,14 +154,20 @@ class LeaveHierarchyRoutingTests(unittest.TestCase):
             last = leave.apply_leave(leave.LeaveApplicationCreate(leave_type_id=self.leave_type, from_date=date(2027, 4, 2), to_date=date(2027, 4, 2), reason="x"), self.employee["auth"])
             self.assertEqual(last["to_date"], "2027-04-02")  # day 89 after today is allowed
             self.assertIn("past date", leave.leave_approval_preview(today - timedelta(days=1), today, "full_day", self.employee["auth"])["problem"])
-            # Permission: today .. today + 14, approved only by the Reporting Manager.
-            def permission(day):
-                return leave.PermissionApplicationCreate(permission_date=day, start_time="10:00", end_time="11:00", reason="Bank")
+            # Permission: today .. today + 14, with future-only start times for today.
+            def permission(day, start_time="10:00"):
+                return leave.PermissionApplicationCreate(permission_date=day, start_time=start_time, end_time="11:00", reason="Bank")
             self.assert_http(422, leave.apply_permission, permission(today - timedelta(days=1)), self.employee["auth"])
             self.assert_http(422, leave.apply_permission, permission(today + timedelta(days=15)), self.employee["auth"])
+            self.assertIn("current time", self.assert_http(422, leave.apply_permission, permission(today, "09:59"), self.employee["auth"]))
+            today_created = leave.apply_permission(permission(today), self.employee["auth"])
             created = leave.apply_permission(permission(today + timedelta(days=14)), self.employee["auth"])
+        self.assertEqual(today_created["employee_id"], self.employee["employee_id"])
+        self.assertTrue(today_created.get("created_at"))
+        self.assertEqual(created["employee_id"], self.employee["employee_id"])
+        self.assertTrue(created.get("created_at"))
         self.assertEqual(created["reporting_manager_id"], str(self.manager["_id"]))
-        self.assertEqual([r["id"] for r in leave.pending_permission_requests(self.manager["auth"])["requests"]], [created["id"]])
+        self.assertEqual({r["id"] for r in leave.pending_permission_requests(self.manager["auth"])["requests"]}, {created["id"], today_created["id"]})
         for other in (self.hr_a, self.hod, self.employee):
             self.assertEqual(leave.pending_permission_requests(other["auth"])["requests"], [])
             self.assert_http(403, leave.approve_permission, created["id"], leave.LeaveDecisionPayload(), other["auth"])

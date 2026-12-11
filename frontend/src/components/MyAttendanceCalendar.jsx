@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import { dateState, monthOptions, clampMonth, isMonthInRange, shiftMonth as shiftCalendarMonth, yearOptions } from "../services/attendanceCalendarRange";
 import { formatAttendanceClock } from "../services/attendanceHistoryFormat";
-import { attendanceCalendarHalfSymbol, attendanceCalendarLabel, attendanceCalendarStatusKey } from "../services/attendanceCalendarStatus";
+import { attendanceCalendarHalfSymbol, attendanceCalendarLabel, attendanceCalendarStatusKey, attendanceCalendarSplitBackground } from "../services/attendanceCalendarStatus";
 import AttendanceStatusSummary from "./AttendanceStatusSummary";
 
 const WEEKDAYS = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
@@ -179,6 +179,7 @@ function MyAttendanceCalendar({ year, month, range, calendar, loading, selectedD
                   if (state.hidden) return <div key={day.attendance_date} aria-hidden="true" />;
                   const statusKey = attendanceCalendarStatusKey(day);
                   const colors = LEGEND_BY_KEY[statusKey] || LEGEND_BY_KEY.other;
+                  const splitBackground = attendanceCalendarSplitBackground(day, colors.background);
                   const leaveLabel = colors.key === "leave" && day.leave_type_code ? `Leave · ${day.leave_type_code}` : null;
                   const hasSplitHalfStatus = Boolean(day.first_half_status && day.second_half_status && day.first_half_status !== day.second_half_status);
                   const isHalfDayPresent = statusKey === "halfday";
@@ -212,7 +213,7 @@ function MyAttendanceCalendar({ year, month, range, calendar, loading, selectedD
                       style={{
                         minHeight: 64, minWidth: 0, textAlign: "left", padding: "6px 8px", borderRadius: 8,
                         border: selected ? "2px solid #0d6efd" : readOnly ? "1px dashed rgba(0,0,0,0.25)" : "1px solid rgba(0,0,0,0.12)",
-                        backgroundColor: colors.background, color: colors.text,
+                        background: splitBackground || colors.background, color: colors.text,
                         opacity: readOnly && !viewable ? 0.8 : 1, cursor: clickable ? "pointer" : "not-allowed",
                       }}
                     >

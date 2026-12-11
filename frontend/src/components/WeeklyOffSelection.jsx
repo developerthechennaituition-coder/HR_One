@@ -1,7 +1,8 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { HRONE_API_BASE } from "../config/api.js";
 
 const API_URL = `${HRONE_API_BASE}/api/attendance-requests/weekly-offs`;
+const LEAVE_API_URL = `${HRONE_API_BASE}/api/leave`;
 
 function getToken() {
   try {
@@ -55,9 +56,11 @@ function statusClass(status) {
 function displayStatus(request) {
   if (request?.cancellation?.status === "pending") return "Cancellation Pending";
   if (request?.status === "pending") {
-    return request?.approval_stage === "hr_admin"
-      ? "Pending HR Admin Approval"
-      : "Pending Reporting Manager Approval";
+    return request?.approval_stage === "line_manager"
+      ? "Pending Line Manager Approval"
+      : request?.approval_stage === "hr_admin"
+        ? "Pending HR Admin Approval"
+        : "Pending Reporting Manager Approval";
   }
   return String(request?.status || "Unknown").replace(/_/g, " ");
 }
@@ -72,6 +75,33 @@ function WeeklyOffSelection({ user }) {
   const [processingId, setProcessingId] = useState("");
   const [error, setError] = useState("");
   const [success, setSuccess] = useState("");
+  const messageTimerRef = useRef(null);
+  useEffect(() => {
+    if (messageTimerRef.current) window.clearTimeout(messageTimerRef.current);
+    if (!error && !success) return undefined;
+    messageTimerRef.current = window.setTimeout(() => { setError(""); setSuccess(""); messageTimerRef.current = null; }, 10000);
+    return () => { if (messageTimerRef.current) window.clearTimeout(messageTimerRef.current); messageTimerRef.current = null; };
+  }, [error, success]);
+  const [approvalStatus, setApprovalStatus] = useState(null);
+  const [statusLoading, setStatusLoading] = useState(false);
+
+  const openApprovalStatus = async (requestId) => {
+    setStatusLoading(true);
+    setApprovalStatus({ loading: true });
+    try {
+      const token = getToken();
+      const response = await fetch(`${LEAVE_API_URL}/approval-status/weekly_off/${encodeURIComponent(requestId)}`, {
+        headers: { Authorization: `Bearer ${token}`, Accept: "application/json" },
+      });
+      const result = await response.json().catch(() => null);
+      if (!response.ok) throw new Error(result?.detail || "Unable to load approval status.");
+      setApprovalStatus(result);
+    } catch (requestError) {
+      setApprovalStatus({ error: requestError.message || "Unable to load approval status." });
+    } finally {
+      setStatusLoading(false);
+    }
+  };
 
   const loadData = useCallback(async () => {
     try {
@@ -133,13 +163,12 @@ function WeeklyOffSelection({ user }) {
       });
       setSelectedDates([]);
       const requests = Array.isArray(saved?.requests) ? saved.requests : [];
-      const hasHrAdminRequest = requests.some((request) => request.approval_stage === "hr_admin");
-      const hasManagerRequest = requests.some((request) => request.approval_stage === "reporting_manager");
-      const approvalMessage = hasHrAdminRequest && !hasManagerRequest
-        ? "Your Weekly Off dates have been submitted successfully and are pending HR Admin approval because the selected date is immediately before or after an approved holiday or requires HR review."
-        : hasHrAdminRequest
-          ? "Your Weekly Off dates have been submitted successfully. Requests are pending approval from the assigned Reporting Manager or HR Admin."
-          : "Your Weekly Off dates have been submitted successfully and are pending Reporting Manager approval.";
+      const firstRequest = requests[0];
+      const chain = Array.isArray(firstRequest?.approval_chain) ? firstRequest.approval_chain : [];
+      const sequence = chain.map((step) => `${step.approver_name || ({ reporting_manager: "Reporting Manager", line_manager: "Line Manager" }[step.stage] || step.stage)}${step.approver_employee_id ? ` (Employee ID: ${step.approver_employee_id})` : ""}`).filter(Boolean);
+      const approvalMessage = sequence.length
+        ? `Your Weekly Off request has been submitted successfully. Approval sequence: ${sequence.join(" → ")}. It is currently awaiting ${sequence[0]}'s approval; ${sequence[sequence.length - 1]} is the final authority.`
+        : "Your Weekly Off request has been submitted successfully and requires Reporting Manager and Line Manager approval.";
       setSuccess(
         saved?.notification_sent === false
           ? `${approvalMessage} The notification could not be delivered; the request remains in the approver's queue.`
@@ -209,8 +238,7 @@ function WeeklyOffSelection({ user }) {
         <h3 id="weekly-off-heading" className="h4 mb-1">Weekly Off Selection</h3>
         <p className="text-muted mb-0">Choose from today through {dateLabel(data?.last_date)}. You can select dates within your remaining monthly entitlement.</p>
       </div>
-      {error && <div className="alert alert-danger" role="alert">{error}</div>}
-      {success && <div className="alert alert-success" role="status">{success}</div>}
+      {error ? <div className="alert alert-danger" role="alert">{error}</div> : success ? <div className="alert alert-success" role="status">{success}</div> : null}
       {loading ? (
         <div className="card border-0 shadow-sm"><div className="card-body text-center py-5"><span className="spinner-border spinner-border-sm me-2" role="status" />Loading Weekly Off details...</div></div>
       ) : (
@@ -230,6 +258,11 @@ function WeeklyOffSelection({ user }) {
             ))}
           </div>
 
+          {selectedDates.length > 0 && <div className="alert alert-info mb-3" role="status">
+            <strong>Approval flow preview</strong>
+            <div className="small mt-1">{selectedDates.length} Weekly Off date(s) selected. General requests require Reporting Manager followed by Line Manager approval. Dates flagged for HR Admin review follow the HR Admin rule.</div>
+            {(data?.eligible_dates || []).filter((item) => selectedDates.includes(item.attendance_date)).map((item) => <div className="small mt-2" key={`preview-${item.attendance_date}`}><strong>{dateLabel(item.attendance_date)}:</strong>{(item.approval_chain || []).length ? (item.approval_chain || []).map((step, index) => <div className="ms-2" key={`${step.stage}-${step.approver_id}`}>{index + 1}. {step.approver_name || step.stage}{step.approver_employee_id ? ` · Employee ID: ${step.approver_employee_id}` : ""} ({String(step.stage).replaceAll("_", " ")})</div>) : <span className="text-danger">{item.approval_reason || "Approver assignment is unavailable. Contact HR Admin."}</span>}</div>)}
+          </div>}
           <div className="card border-0 shadow-sm mb-4">
             <div className="card-header bg-white"><h4 className="h5 mb-0">Select dates</h4></div>
             <div className="card-body">
@@ -255,7 +288,7 @@ function WeeklyOffSelection({ user }) {
                           <span className="flex-grow-1">
                             <span className="fw-semibold d-block">{dateLabel(item.attendance_date)}</span>
                             <span className="small d-block">Attendance: {item.current_status}</span>
-                            {item.can_select && <span className="small text-warning-emphasis d-block">{item.approval_reason ? "Requires HR Admin approval" : "Requires Reporting Manager approval"}</span>}
+                            {item.can_select && <span className="small text-warning-emphasis d-block">{item.approval_reason ? "Requires HR Admin approval" : "Requires Reporting Manager and Line Manager approval"}</span>}
                             {leaveDate && <span className="small text-danger d-block">Leave – Not Selectable</span>}
                             {!item.can_select && !leaveDate && <span className="small text-danger d-block">{item.is_holiday ? `Company Holiday – Not Selectable${item.holiday_name ? `: ${item.holiday_name}` : ""}` : item.reason}</span>}
                           </span>
@@ -268,7 +301,7 @@ function WeeklyOffSelection({ user }) {
                   <button type="submit" className="btn btn-primary" disabled={submitting || selectedDates.length === 0}>
                     {submitting ? <><span className="spinner-border spinner-border-sm me-2" role="status" />Saving...</> : "Save Weekly Off dates"}
                   </button>
-                  <span className="small text-muted">Normal Weekly Off requests go to the Reporting Manager. HR Admin approval is required for dates immediately before or after an approved holiday, an already recorded Weekly Off or Leave date, or another Weekly Off selected within 3 calendar days. Cancellation requests must be approved by the person who originally approved the Weekly Off.</span>
+                  <span className="small text-muted">Normal Weekly Off requests require Reporting Manager and Line Manager approval. HR Admin approval is required for dates immediately before or after an approved holiday, an already recorded Weekly Off or Leave date, or another Weekly Off selected within 3 calendar days. Cancellation requests must be approved by the person who originally approved the Weekly Off.</span>
                 </div>
               </form>
             </div>
@@ -288,11 +321,18 @@ function WeeklyOffSelection({ user }) {
                         {request.previous_weekly_off_date && <div className="small text-muted mt-1">Previous Weekly Off: {dateLabel(request.previous_weekly_off_date)}</div>}
                         <div className="mt-2"><span className={statusClass(request.status)}>{displayStatus(request)}</span>{cancellationPending && <span className="small text-warning-emphasis ms-2">Cancellation pending original approver approval</span>}</div>
                         {request.cancellation?.status && !cancellationPending && <div className="small text-muted mt-1">Cancellation {request.cancellation.status}{request.cancellation.reviewed_by_name ? ` by ${request.cancellation.reviewed_by_name}` : ""}</div>}
-                        <div className="small text-muted mt-2">{request.approval_reason || request.review_comments || request.cancellation?.remarks || (request.approval_stage === "hr_admin" ? "Pending HR Admin approval" : "Pending Reporting Manager approval")}</div>
+                        <div className="small text-muted mt-2">
+                          {request.status === "rejected"
+                            ? `Rejection reason: ${request.review_comments || "No reason provided"}`
+                            : request.status === "pending"
+                              ? `Pending ${request.approval_stage === "line_manager" ? "Line Manager" : request.approval_stage === "hr_admin" ? "HR Admin" : "Reporting Manager"} approval${request.approver_name ? ` · ${request.approver_name}` : ""}`
+                              : request.approval_reason || request.cancellation?.remarks || "Weekly Off request processed."}
+                        </div>
                       </div>
-                      {canCancel && <div className="weekly-off-request-card__actions">
-                        <button className="btn btn-sm btn-outline-danger" disabled={processingId === request.id} onClick={() => cancelSelection(request)}>{processingId === request.id ? "Processing..." : request.status === "approved" ? "Request cancellation" : "Cancel selection"}</button>
-                      </div>}
+                      <div className="weekly-off-request-card__actions d-flex flex-wrap gap-2">
+                        <button type="button" className="btn btn-sm btn-outline-info" onClick={() => openApprovalStatus(request.id)} disabled={statusLoading}>Status</button>
+                        {canCancel && <button className="btn btn-sm btn-outline-danger" disabled={processingId === request.id} onClick={() => cancelSelection(request)}>{processingId === request.id ? "Processing..." : request.status === "approved" ? "Request cancellation" : "Cancel selection"}</button>}
+                      </div>
                     </article>;
                   })}
               </div> : <div className="text-center text-muted py-4">No Weekly Off selections or requests yet.</div>}
@@ -313,9 +353,10 @@ function WeeklyOffSelection({ user }) {
                         <div className="fw-semibold">{request.employee_name || "Employee"} <span className="text-muted fw-normal">({request.employee_id})</span></div>
                         <div className="small mt-1">{dateLabel(request.attendance_date)} · Current attendance: {request.original_status}</div>
                         {request.previous_weekly_off_date && <div className="small text-muted mt-1">Previous Weekly Off: {dateLabel(request.previous_weekly_off_date)}</div>}
-                        <div className="small text-muted mt-2">{cancellation ? "Cancellation request from original approver" : request.approval_reason || `Pending ${request.approval_stage === "hr_admin" ? "HR Admin" : "Reporting Manager"} approval`} · {request.request_number}</div>
+                        <div className="small text-muted mt-2">{cancellation ? "Cancellation request from original approver" : request.approval_reason || `Pending ${request.approval_stage === "line_manager" ? "Line Manager" : request.approval_stage === "hr_admin" ? "HR Admin" : "Reporting Manager"} approval`} · {request.request_number}</div>
                       </div>
                       <div className="weekly-off-request-card__actions"><div className="d-flex flex-wrap gap-2">
+                        <button type="button" className="btn btn-sm btn-outline-info" onClick={() => openApprovalStatus(request.id)} disabled={statusLoading}>Status</button>
                         <button className="btn btn-sm btn-success" disabled={processingId === request.id} onClick={() => decide(request, "approve", cancellation)}>{cancellation ? "Approve cancellation" : "Approve"}</button>
                         <button className="btn btn-sm btn-outline-danger" disabled={processingId === request.id} onClick={() => decide(request, "reject", cancellation)}>{cancellation ? "Reject cancellation" : "Reject"}</button>
                       </div></div>
@@ -326,6 +367,7 @@ function WeeklyOffSelection({ user }) {
           </div>}
         </>
       )}
+      {approvalStatus && <div className="position-fixed top-0 start-0 w-100 h-100 d-flex align-items-center justify-content-center p-2 p-md-4" style={{ zIndex: 1090, background: "rgba(15, 23, 42, 0.65)" }} role="dialog" aria-modal="true" aria-label="Weekly Off approval status"><div className="bg-white rounded shadow-lg w-100" style={{ maxWidth: "700px", maxHeight: "90vh", overflowY: "auto" }}><div className="d-flex justify-content-between align-items-center border-bottom p-3"><h5 className="mb-0">Weekly Off Approval Status</h5><button type="button" className="btn btn-sm btn-outline-secondary" onClick={() => setApprovalStatus(null)}>Close</button></div><div className="p-3">{approvalStatus.loading || statusLoading ? <div className="text-center py-3">Loading...</div> : approvalStatus.error ? <div className="alert alert-danger mb-0">{approvalStatus.error}</div> : <><div className="rounded-3 border bg-light p-3 mb-3"><div className="d-flex flex-wrap justify-content-between gap-2 mb-2"><strong>Request details</strong><span className={statusClass(approvalStatus.status)}>{String(approvalStatus.status || "Unknown").replaceAll("_", " ")}</span></div><div className="row g-3 small"><div className="col-6 col-md-4"><div className="text-muted">Employee</div><strong>{approvalStatus.employee_name || "—"}</strong></div><div className="col-6 col-md-4"><div className="text-muted">Employee ID</div><strong>{approvalStatus.employee_id || "—"}</strong></div><div className="col-6 col-md-4"><div className="text-muted">Request number</div><strong>{approvalStatus.request_number || "—"}</strong></div><div className="col-6 col-md-4"><div className="text-muted">Weekly Off date</div><strong>{dateLabel(approvalStatus.attendance_date)}</strong></div><div className="col-6 col-md-4"><div className="text-muted">Previous attendance status</div><strong>{approvalStatus.original_status || "—"}</strong></div><div className="col-6 col-md-4"><div className="text-muted">Previous Weekly Off</div><strong>{dateLabel(approvalStatus.previous_weekly_off_date)}</strong></div><div className="col-6 col-md-4"><div className="text-muted">Approved on</div><strong>{approvalStatus.approved_at ? new Date(approvalStatus.approved_at).toLocaleString("en-IN", { dateStyle: "medium", timeStyle: "short", timeZone: "Asia/Kolkata" }) + " IST" : "—"}</strong></div><div className="col-12"><div className="text-muted">Request reason</div><strong className="text-break">{approvalStatus.approval_reason || approvalStatus.reason || "—"}</strong></div></div></div><div className="mb-3"><strong>Approval progress</strong><div className="small text-muted">Currently awaiting: {approvalStatus.status === "approved" || approvalStatus.status === "rejected" ? "Completed" : String(approvalStatus.approval_stage || "Approval pending").replaceAll("_", " ")}</div></div><div className="list-group">{(approvalStatus.approval_chain || []).map((step, index) => { const action = (approvalStatus.approval_history || []).filter((entry) => entry.stage === step.stage && String(entry.approver_id || "") === String(step.approver_id || "")).slice(-1)[0]; const current = String(approvalStatus.current_approver_id || "") === String(step.approver_id || "") && approvalStatus.status === "pending"; return <div className="list-group-item" key={`${step.stage}-${step.approver_id}-${index}`}><div className="d-flex justify-content-between flex-wrap gap-2"><div><strong>{step.approver_name || step.stage}</strong><div className="small text-muted">{step.approver_employee_id ? `Employee ID: ${step.approver_employee_id} · ` : ""}{String(step.stage || "").replaceAll("_", " ")}</div></div><span className={`badge ${action?.action === "approved" || action?.action === "forwarded" ? "bg-success" : action?.action?.includes("reject") ? "bg-danger" : current ? "bg-primary" : "bg-secondary"}`}>{action?.action || (current ? "Currently Awaiting Approval" : "Pending")}</span></div>{action?.remarks && <div className="small mt-2">Response: {action.remarks}</div>}{action?.at && <div className="small text-muted">{new Date(action.at).toLocaleString("en-IN")}</div>}</div>; })}</div>{(approvalStatus.approval_history || []).map((entry, index) => <div className="small border-bottom py-2" key={`history-${index}`}><strong>{entry.approver_name || entry.stage}</strong> · {entry.action}{entry.remarks ? ` — ${entry.remarks}` : ""}</div>)}</>}</div></div></div>}
     </section>
   );
 }

@@ -98,14 +98,33 @@ export const attendanceCalendarPortions = (day) => {
     return null;
   };
   const add = (key, value) => { if (key && key !== "ignore") portions[key] += value; };
-  const first = classify(day?.first_half_status);
-  const second = classify(day?.second_half_status);
-  const isHalfDay = attendanceCalendarStatusKey(day) === "halfday";
+  let first = classify(day?.first_half_status);
+  let second = classify(day?.second_half_status);
+  const leavePart = normalize(day?.leave_day_part || day?.day_part || day?.leave?.day_part);
+  const dayStatus = normalize(day?.status || day?.attendance_status);
+  const hasLeaveDetails = Boolean(day?.is_approved_leave || day?.leave || day?.leave_type_code || day?.leave_day_part);
+  const halfLeave = (dayStatus.includes("leave") || hasLeaveDetails)
+    && ["first half", "second half", "first_half", "second_half", "half day"].includes(leavePart);
+  if (Array.isArray(day?.leave_day_parts) && day.leave_day_parts.length) {
+    if (day.leave_day_parts.includes("first_half")) first = "leave";
+    if (day.leave_day_parts.includes("second_half")) second = "leave";
+  }
+  if (leavePart === "both_halves") { first = "leave"; second = "leave"; }
+  if (halfLeave) {
+    if (leavePart === "first_half" || leavePart === "first half") {
+      first = "leave";
+      if (!second) second = classify(day?.second_half_status) || (String(day?.half_day_present || "").endsWith("Second Half") ? "present" : "present");
+    } else if (leavePart === "second_half" || leavePart === "second half") {
+      second = "leave";
+      if (!first) first = classify(day?.first_half_status) || (String(day?.half_day_present || "").endsWith("First Half") ? "present" : "present");
+    }
+  }
+  const isHalfDay = halfLeave || attendanceCalendarStatusKey(day) === "halfday";
 
   if (isHalfDay || (first && second && first !== second)) {
     add(first, 0.5);
     add(second, 0.5);
-    if (isHalfDay && (!first || !second)) {
+    if (isHalfDay && !halfLeave && (!first || !second)) {
       // The unrecorded half of a Half-Day Present is counted as Absent.
       const side = String(day?.half_day_present_side || "");
       const flaggedPresentSide = side === "first" || side === "second"
@@ -182,3 +201,18 @@ export const attendanceSourceLabel = (source) => SOURCE_LABELS[source] || source
 export const formatAttendanceCount = (value) => (
   Number.isInteger(value) ? String(value) : value.toFixed(1)
 );
+
+// Return a split background for a half-day leave: leave color on the selected
+// session and the remaining attendance status on the other session.
+export const attendanceCalendarSplitBackground = (day, leaveColor = "#f3e8ff") => {
+  const part = normalize(day?.leave_day_part || day?.day_part || day?.leave?.day_part);
+  const hasLeave = Boolean(day?.is_approved_leave || day?.leave || day?.leave_type_code) || normalize(day?.status).includes("leave");
+  if (!hasLeave || !["first half", "second half"].includes(part)) return null;
+  const leaveFirst = part === "first half";
+  const otherStatus = leaveFirst ? normalize(day?.second_half_status) : normalize(day?.first_half_status);
+  const otherColor = otherStatus === "present" ? "#dcfce7" : otherStatus === "absent" ? "#fee2e2" : "#dbeafe";
+  const actualLeaveColor = leaveColor === "#dbeafe" ? "#f3e8ff" : leaveColor;
+  return leaveFirst
+    ? `linear-gradient(90deg, ${actualLeaveColor} 0 50%, ${otherColor} 50% 100%)`
+    : `linear-gradient(90deg, ${otherColor} 0 50%, ${actualLeaveColor} 50% 100%)`;
+};

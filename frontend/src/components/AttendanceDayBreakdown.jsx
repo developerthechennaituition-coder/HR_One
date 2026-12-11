@@ -31,6 +31,7 @@ function AttendanceDayBreakdown({ userId = "me", title = "Daily attendance", dat
   const [data, setData] = useState(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
+  const [adjustmentDetailsOpen, setAdjustmentDetailsOpen] = useState(false);
 
   const load = useCallback(async () => {
     const token = getToken();
@@ -100,6 +101,7 @@ function AttendanceDayBreakdown({ userId = "me", title = "Daily attendance", dat
                 <div><span className="text-muted">Attendance category</span><div className="fw-semibold fs-6">{data.attendance_type === "WFH" || data.attendance_source === "WFH_FACE_GPS" ? "Work From Home" : data.attendance_type === "OFFICE" || ["ESSL", "MANUAL"].includes(data.attendance_source) ? "Office" : (calendarDay?.attendance_date === selectedDate && calendarDay.attendance_category) || "—"}</div></div>
                 <div><span className="text-muted">Source</span><div className="fw-semibold fs-6">{data.attendance_source === "ATTENDANCE_REQUEST" && !(data.first_check_in || data.check_in_time || data.last_check_out || data.check_out_time) ? "Attendance Request (no punch recorded)" : attendanceSourceLabel(data.attendance_source)}</div></div>
                 <div><span className="text-muted">Scheduled time</span><div className="fw-semibold fs-6">{data.scheduled_work_start_time || "—"} – {data.scheduled_work_end_time || "—"}</div></div>
+                {data.time_adjustment?.status === "approved" && <div className="col-12"><button type="button" className="btn btn-sm btn-outline-success" onClick={() => setAdjustmentDetailsOpen((value) => !value)}>Schedule Adjusted – Approved by Reporting Manager {adjustmentDetailsOpen ? "▲" : "▼"}</button>{adjustmentDetailsOpen && <div className="border rounded p-3 mt-2 small"><div><strong>Original schedule:</strong> {data.time_adjustment.original_check_in || "—"} – {data.time_adjustment.original_check_out || "—"}</div><div><strong>Approved schedule:</strong> {data.time_adjustment.approved_check_in} – {data.time_adjustment.approved_check_out}</div><div><strong>Approved by:</strong> {data.time_adjustment.approved_by || "Reporting Manager"}</div><div><strong>Compensatory Time deducted:</strong> {duration(data.time_adjustment.compensatory_time_deducted_minutes || 0)}</div><div><strong>Compensatory Time earned:</strong> {duration(data.time_adjustment.compensatory_time_earned_minutes || 0)}</div>{data.time_adjustment.overtime_request_status && <div><strong>OT request:</strong> {data.time_adjustment.overtime_request_status}</div>}</div>}</div>}
                 <div><span className="text-muted">Working type</span><div className="fw-semibold fs-6">{data.working_type || "—"}</div></div>
                 <div><span className="text-muted">Early Going By</span><div className="fw-semibold fs-6">{data.early_going_by || "—"}</div></div>
                 <div><span className="text-muted">Late Going By</span><div className="fw-semibold fs-6">{data.late_going_by || "—"}</div></div>

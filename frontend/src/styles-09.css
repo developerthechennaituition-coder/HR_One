@@ -1479,7 +1479,7 @@ button[style*="min-height: 64px"] .badge {
 .nts-control.is-open { border-color: #86b7fe; box-shadow: 0 0 0 .2rem rgba(13, 110, 253, .15); }
 .nts-control-text { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .nts-placeholder { color: #6c757d; }
-.nts-panel { position: absolute; z-index: 1050; left: 0; right: 0; margin-top: 4px; background: #fff; border: 1px solid #d6e0ec; border-radius: 8px; box-shadow: 0 10px 28px rgba(16, 24, 40, .16); overflow: hidden; }
+.nts-panel { position: absolute; z-index: 1050; left: 0; right: 0; margin-top: 4px; max-height: min(60vh, 360px); background: #fff; border: 1px solid #d6e0ec; border-radius: 8px; box-shadow: 0 10px 28px rgba(16, 24, 40, .16); overflow: hidden; display: flex; flex-direction: column; }
 .nts-search { display: flex; align-items: center; gap: 8px; padding: 8px 12px; border-bottom: 1px solid #eef2f7; color: #8090a4; }
 .nts-search input { flex: 1; min-width: 0; border: 0; outline: 0; font-size: 14px; background: transparent; }
 .nts-all { display: block; width: 100%; padding: 7px 12px; text-align: left; border: 0; border-bottom: 1px solid #eef2f7; background: #f8fafc; color: #0d6efd; font-size: 13px; font-weight: 600; }
@@ -1875,4 +1875,288 @@ section[aria-label="Monthly attendance calendar"]
   .top-header h5 { max-width: 31vw; font-size: .9rem; }
   .header-right { gap: 2px; }
   .organization-clock-trigger { width: 36px; height: 40px; }
+}
+
+/* Time-adjustment dialogs keep their close controls visible while content scrolls. */
+.hrms-ta-modal-backdrop {
+  position: fixed;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 16px;
+  overflow: hidden;
+}
+.hrms-ta-modal {
+  display: flex;
+  flex-direction: column;
+  width: min(760px, 100%);
+  max-height: min(92vh, 900px);
+  max-height: min(92dvh, 900px);
+  min-height: 0;
+  overflow: hidden;
+}
+.hrms-ta-modal-header { flex: 0 0 auto; background: var(--hr-surface); }
+.hrms-ta-modal-header > div { min-width: 0; overflow-wrap: anywhere; }
+.hrms-ta-modal-body {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow: auto;
+  overscroll-behavior: contain;
+  -webkit-overflow-scrolling: touch;
+  overflow-wrap: anywhere;
+}
+.hrms-project-tour {
+  position: fixed;
+  width: min(360px, calc(100vw - 24px));
+  max-height: min(55dvh, 360px);
+  overflow: auto;
+  padding: 14px;
+  border: 1px solid var(--hr-line);
+  border-radius: var(--hr-radius);
+  background: var(--hr-surface);
+  color: var(--hr-text);
+  box-shadow: var(--hr-shadow-lg);
+  overscroll-behavior: contain;
+  -webkit-overflow-scrolling: touch;
+}
+.hrms-project-tour h6 { overflow-wrap: anywhere; }
+.hrms-project-tour p { margin-bottom: 0; overflow-wrap: anywhere; }
+.hrms-guide-print { display: none; }
+@media (max-width: 767.98px) {
+  .hrms-ta-modal-backdrop {
+    --hrms-ta-modal-top-space: max(8px, env(safe-area-inset-top, 0px));
+    --hrms-ta-modal-bottom-space: max(8px, env(safe-area-inset-bottom, 0px));
+    align-items: center;
+    justify-content: center;
+    padding: var(--hrms-ta-modal-top-space) 8px var(--hrms-ta-modal-bottom-space);
+    overflow: hidden;
+  }
+  .hrms-ta-modal {
+    height: calc(100dvh - var(--hrms-ta-modal-top-space) - var(--hrms-ta-modal-bottom-space));
+    max-height: calc(100dvh - var(--hrms-ta-modal-top-space) - var(--hrms-ta-modal-bottom-space));
+    min-height: 0;
+    overflow: hidden;
+  }
+  .hrms-ta-modal-header { position: relative; }
+  .hrms-ta-modal-body {
+    flex: 1 1 auto;
+    min-height: 0;
+    overflow-x: hidden;
+    overflow-y: auto;
+  }
+  .hrms-ta-modal-body .table-responsive { max-width: 100%; }
+  [role="dialog"][aria-label="Time adjustment approval status"] {
+    align-items: flex-start !important;
+    justify-content: center !important;
+    overflow-x: hidden !important;
+    overflow-y: auto !important;
+    overscroll-behavior: contain;
+    -webkit-overflow-scrolling: touch;
+  }
+  [role="dialog"][aria-label="Time adjustment approval status"] > .bg-white {
+    flex: 0 0 auto;
+    max-height: none !important;
+    min-height: calc(100dvh - 16px - env(safe-area-inset-top) - env(safe-area-inset-bottom)) !important;
+    overflow: visible !important;
+  }
+  [role="dialog"][aria-label="Time adjustment approval status"] > .bg-white > .d-flex {
+    position: sticky;
+    top: 0;
+    z-index: 1;
+    background: var(--hr-surface);
+  }
+  [role="dialog"][aria-label="Time adjustment approval status"] .p-3.overflow-auto {
+    flex: 1 0 auto;
+    min-height: auto !important;
+    overflow: visible !important;
+    overflow-wrap: anywhere;
+  }
+  .hrms-project-tour { max-height: min(55dvh, 360px); }
+}
+@media (max-width: 575.98px) {
+  [role="dialog"][aria-label="Time adjustment request status"] .hrms-ta-modal-body > .row.g-3 > [class*="col-"] {
+    flex: 0 0 100%;
+    max-width: 100%;
+  }
+}
+
+@page {
+  size: auto;
+  size: A4 portrait;
+  margin: 18mm 16mm 20mm;
+  @bottom-right {
+    content: "Page " counter(page);
+    color: #64748b;
+    font: 10px Arial, sans-serif;
+  }
+}
+@media print {
+  html,
+  body {
+    width: auto !important;
+    height: auto !important;
+    min-width: 0 !important;
+    max-width: none !important;
+    overflow: visible !important;
+    background: #fff !important;
+  }
+  body > :not(.hrms-guide-print) { display: none !important; }
+  .hrms-guide-print {
+    display: block !important;
+    position: static !important;
+    inset: auto !important;
+    width: auto !important;
+    max-width: none !important;
+    margin: 0 !important;
+    padding: 0 !important;
+    background: #fff !important;
+    color: #1f2937 !important;
+    font: 11pt/1.6 Arial, Helvetica, sans-serif !important;
+  }
+  .hrms-guide-cover {
+    min-height: calc(100vh - 38mm);
+    display: flex;
+    flex-direction: column;
+    justify-content: center;
+    border-bottom: 3px solid #2563eb;
+    break-after: page;
+    page-break-after: always;
+  }
+  .hrms-guide-eyebrow { color: #2563eb; font-size: 10pt; font-weight: 700; letter-spacing: .12em; }
+  .hrms-guide-cover h1 { margin: 12px 0; color: #17365d; font-size: 28pt; }
+  .hrms-guide-cover > p { max-width: 620px; font-size: 14pt; }
+  .hrms-guide-role { margin-top: 24px; color: #64748b; font-size: 10pt; }
+  .hrms-guide-toc { break-after: page; page-break-after: always; }
+  .hrms-guide-toc h2,
+  .hrms-guide-section h2 { color: #1e40af; font-size: 16pt; }
+  .hrms-guide-toc li { margin: 5px 0; }
+  .hrms-guide-section { margin: 0 0 22px; break-inside: avoid; }
+  .hrms-guide-section p { margin: 0; }
+  .hrms-guide-print-footer { margin-top: 24px; border-top: 1px solid #cbd5e1; padding-top: 10px; color: #64748b; font-size: 9pt; }
+}
+
+
+/* Final design-system override: long dropdown lists scroll after ~5 options. */
+.dropdown-menu {
+  max-height: min(12rem, 45vh);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+
+
+/* New approval indicator in the main sidebar */
+.sidebar-new-approval-dot {
+  display: inline-block;
+  flex: 0 0 8px;
+  width: 8px;
+  height: 8px;
+  margin-left: auto;
+  border-radius: 50%;
+  background: #dc3545;
+  box-shadow: 0 0 0 2px rgba(220, 53, 69, 0.12);
+}
+
+/* Leave reports: keep column headings visible while the report rows scroll. */
+.leave-report-table-scroll {
+  max-height: min(62vh, 640px);
+  overflow: auto;
+  overscroll-behavior: contain;
+  border: 1px solid #e5e7eb;
+  border-radius: 0.5rem;
+}
+
+.leave-report-table-scroll table {
+  min-width: 680px;
+}
+
+.leave-report-table-scroll thead th {
+  position: sticky;
+  top: 0;
+  z-index: 2;
+  background: #f8f9fa;
+  box-shadow: 0 1px 0 rgba(15, 23, 42, 0.08);
+}
+
+@media (max-width: 575.98px) {
+  .leave-report-table-scroll {
+    max-height: 58vh;
+  }
+}
+
+/* Leave module Approval reports: keep column headings visible while the report rows scroll. */
+.leave-approval-history-table-scroll {
+  max-height: min(62vh, 640px);
+  overflow: auto;
+  overscroll-behavior: contain;
+  border: 1px solid #e5e7eb;
+  border-radius: 0.5rem;
+}
+
+.leave-approval-history-table-scroll table {
+  min-width: 680px;
+}
+
+.leave-approval-history-table-scroll thead th {
+  position: sticky;
+  top: 0;
+  z-index: 2;
+  background: #f8f9fa;
+  box-shadow: 0 1px 0 rgba(15, 23, 42, 0.08);
+}
+
+@media (max-width: 575.98px) {
+  .leave-approval-history-table-scroll {
+    max-height: 58vh;
+  }
+}
+
+
+/* Approval status modal: keep the full content scrollable on narrow mobile screens. */
+.leave-approval-status-dialog {
+  height: min(92dvh, 900px);
+  min-height: 0;
+}
+.leave-approval-status-body {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  -webkit-overflow-scrolling: touch;
+}
+@media (max-width: 575.98px) {
+  .leave-approval-status-dialog {
+    height: calc(100dvh - 1rem);
+    max-height: calc(100dvh - 1rem) !important;
+    border-radius: 0.75rem;
+  }
+  .leave-approval-status-dialog .border-bottom {
+    flex: 0 0 auto;
+  }
+  .leave-approval-status-body .row > [class*="col-"] {
+    min-width: 0;
+    overflow-wrap: anywhere;
+  }
+}
+
+
+/* Keep Approval Status content measurable and scrollable on mobile browsers. */
+.leave-approval-status-dialog {
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+  min-height: 0;
+}
+.leave-approval-status-body {
+  display: block;
+  flex: 1 1 0%;
+  width: 100%;
+  min-height: 1px;
+  height: auto;
+  overflow-y: auto;
+  overflow-x: hidden;
+  -webkit-overflow-scrolling: touch;
+}
+.leave-approval-status-body > * {
+  min-width: 0;
 }

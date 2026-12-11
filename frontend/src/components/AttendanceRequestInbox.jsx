@@ -93,6 +93,7 @@ function AttendanceRequestInbox() {
   const [reviewLoading, setReviewLoading] = useState(false);
   const [decisions, setDecisions] = useState({});
   const [comments, setComments] = useState("");
+  const [stageDecision, setStageDecision] = useState("approve");
   const [reviewError, setReviewError] = useState("");
   const [submitting, setSubmitting] = useState(false);
   const [confirming, setConfirming] = useState(false);
@@ -111,7 +112,7 @@ function AttendanceRequestInbox() {
   const departmentNames = useMemo(() => {
     const names = new Map();
     departmentOptions.forEach((item) => {
-      const name = String(item.department_name || item.name || "").trim();
+      const name = String(typeof item === "string" ? item : item?.department_name || item?.name || "").trim();
       if (name && !names.has(name.toLowerCase())) names.set(name.toLowerCase(), name);
     });
     return [...names.values()].sort((a, b) => a.localeCompare(b));
@@ -151,6 +152,7 @@ function AttendanceRequestInbox() {
     setReviewError("");
     setSuccess("");
     setComments("");
+    setStageDecision("approve");
     setConfirming(false);
     try {
       showReview(await getAttendanceRequest(requestId));
@@ -167,6 +169,7 @@ function AttendanceRequestInbox() {
     setReview(null);
     setDecisions({});
     setComments("");
+    setStageDecision("approve");
     setReviewError("");
     setConfirming(false);
   };
@@ -180,7 +183,14 @@ function AttendanceRequestInbox() {
   const hasReject = review ? review.dates.some((item) => decisions[item.attendance_date]?.action === "reject") : false;
 
   const submitResponse = async () => {
-    if (problems.length) {
+    const isFinalStage = !review?.approval_chain?.length || review?.current_approver_stage === "hr_admin";
+    if (!isFinalStage) {
+      if (!comments.trim()) {
+        setReviewError("Please enter your professional response before submitting.");
+        return;
+      }
+      if (!confirming) { setConfirming(true); setReviewError(""); return; }
+    } else if (problems.length) {
       setReviewError(problems.map(([item, problem]) => `${formatRequestDate(item.attendance_date)}: ${problem}`).join(" "));
       return;
     }
@@ -198,7 +208,9 @@ function AttendanceRequestInbox() {
     try {
       const result = await respondToAttendanceRequest(
         review.id,
-        review.dates.map((item) => {
+        !isFinalStage
+          ? review.dates.map((item) => ({ attendance_date: item.attendance_date, action: stageDecision === "reject" ? "reject" : "approve" }))
+          : review.dates.map((item) => {
           const decision = decisions[item.attendance_date];
           const isPresent = decision.action === "approve" && decision.final_status === "Present";
           const isHalfDay = decision.action === "approve" && decision.final_status === "Half-Day Present";
@@ -223,13 +235,19 @@ function AttendanceRequestInbox() {
         }),
         comments.trim(),
       );
-      const { applied, rejected = 0, not_applied: notApplied, notification_sent: notified, outdated_payroll_periods: outdated = [] } = result.summary;
-      setSuccess(
-        `${result.request_number} saved as ${REQUEST_STATUS_LABELS[result.status]}: ${applied} date(s) approved and applied, ${rejected} rejected` +
-        (notApplied ? `, ${notApplied} not applied (see details)` : "") +
-        (notified ? ". The employee has been notified." : ". The employee notification could not be created.") +
-        (outdated.length ? ` Calculated payroll for ${outdated.join(", ")} is now marked outdated — disapprove and recalculate it in Payroll.` : ""),
-      );
+      if (!isFinalStage) {
+        setSuccess(stageDecision === "reject"
+          ? `${result.request_number} was marked as not supported at this stage and forwarded to HR Admin for the final decision. The employee has been notified.`
+          : `${result.request_number} was approved and forwarded to the next approver. The employee has been notified.`);
+      } else {
+        const { applied, rejected = 0, not_applied: notApplied, notification_sent: notified, outdated_payroll_periods: outdated = [] } = result.summary || {};
+        setSuccess(
+          `${result.request_number} saved as ${REQUEST_STATUS_LABELS[result.status]}: ${applied || 0} date(s) approved and applied, ${rejected} rejected` +
+          (notApplied ? `, ${notApplied} not applied (see details)` : "") +
+          (notified ? ". The employee has been notified." : ". The employee notification could not be created.") +
+          (outdated.length ? ` Calculated payroll for ${outdated.join(", ")} is now marked outdated — disapprove and recalculate it in Payroll.` : ""),
+        );
+      }
       setReview(null);
       window.dispatchEvent(new Event("hrms-notifications-updated"));
       await loadRequests();
@@ -303,9 +321,9 @@ function AttendanceRequestInbox() {
         {error && <div className="alert alert-danger py-2" role="alert">{error}</div>}
         {success && <div className="alert alert-success py-2" role="status">{success}</div>}
 
-        <div className="table-responsive">
+        <div className="table-responsive" style={{ maxHeight: "55vh", overflowY: "auto", overscrollBehavior: "contain" }}>
           <table className="table table-hover align-middle mb-0">
-            <thead className="table-light">
+            <thead className="table-light position-sticky top-0">
               <tr><th>Request ID</th><th>Employee</th><th>Department</th><th>Submitted</th><th>Requested dates</th><th>Status</th><th>Action</th></tr>
             </thead>
             <tbody>
@@ -349,8 +367,32 @@ function AttendanceRequestInbox() {
                   <div className="col-6 col-md-3"><span className="text-muted">Submitted</span><div>{formatRequestDateTime(review.submitted_at)}</div></div>
                   <div className="col-12 col-md-6"><span className="text-muted">Employee remarks</span><div>{review.employee_remarks || "—"}</div></div>
                 </div>
+                {(review.approval_history || []).length > 0 && (
+                  <div className="border rounded p-3 mt-3">
+                    <div className="fw-semibold mb-2">Previous Approval Responses</div>
+                    <ol className="mb-0 ps-3">
+                      {review.approval_history.map((step, index) => (
+                        <li className="mb-2" key={`${review.id}-approval-${index}`}>
+                          <strong>{step.label || step.stage}</strong> — {step.approver_name || "Approver"} · {String(step.decision || "").replace("_", " ")}
+                          {step.comments && <div className="small text-muted">{step.comments}</div>}
+                          <div className="small text-muted">{formatRequestDateTime(step.at)}</div>
+                        </li>
+                      ))}
+                    </ol>
+                  </div>
+                )}
 
-                {review.can_respond ? (
+                {review.can_respond && review.current_approver_stage !== "hr_admin" ? (
+                  <div className="alert alert-light border">
+                    <div className="fw-semibold mb-2">Approval stage: {review.current_approver_stage === "line_manager" ? "Line Manager" : review.current_approver_stage === "reporting_manager" ? "Reporting Manager" : review.current_approver_stage === "hod" ? "HOD" : review.current_approver_stage}</div>
+                    <DateDecisionList dates={review.dates} />
+                    <label className="form-label mt-3">Your decision</label>
+                    <div className="d-flex flex-wrap gap-2">
+                      <button type="button" className={`btn ${stageDecision === "approve" ? "btn-success" : "btn-outline-success"}`} onClick={() => { setStageDecision("approve"); setConfirming(false); }}>Approve & Forward</button>
+                      <button type="button" className={`btn ${stageDecision === "reject" ? "btn-danger" : "btn-outline-danger"}`} onClick={() => { setStageDecision("reject"); setConfirming(false); }}>Reject Request</button>
+                    </div>
+                  </div>
+                ) : review.can_respond ? (
                   <div className="table-responsive border rounded">
                     <table className="table table-sm align-middle mb-0">
                       <thead className="table-light">
@@ -439,11 +481,12 @@ function AttendanceRequestInbox() {
                                             <fieldset className="border rounded p-2" key={side}>
                                               <legend className="float-none w-auto px-1 small fw-semibold mb-1">{label}</legend>
                                               <label className="small w-100">Status
-                                                <select className="form-select form-select-sm" value={decision[statusKey] || ""} disabled={submitting}
+                                                <select className="form-select form-select-sm" value={decision[statusKey] || ""} disabled={submitting || item.approved_half_leave_part === `${side}_half`}
                                                   onChange={(e) => updateDecision(iso, { [statusKey]: e.target.value })}>
                                                   <option value="">Select status...</option>
                                                   {["Present", "Absent", "Leave", "Medical Leave", "Holiday", "Weekly Off"].map((value) => <option key={value}>{value}</option>)}
                                                 </select>
+                                                {item.approved_half_leave_part === `${side}_half` && <span className="text-muted d-block mt-1">Approved leave portion — locked and preserved.</span>}
                                               </label>
                                               {decision[statusKey] === "Present" && (
                                                 <div className="d-flex flex-wrap gap-2 mt-2">
@@ -500,17 +543,17 @@ function AttendanceRequestInbox() {
                     <div className="small mt-2">
                       {problems.length ? <span className="text-warning-emphasis">{problems.length} date(s) still need a complete decision.</span> : <span className="text-success">Every date has a decision.</span>}
                     </div>
-                    <label htmlFor="ar-comments" className="form-label mt-3">Response remarks {hasReject ? <span className="text-danger">(required when rejecting)</span> : "(optional)"}</label>
+                    <label htmlFor="ar-comments" className="form-label mt-3">Professional response {review.current_approver_stage !== "hr_admin" || hasReject ? <span className="text-danger">(required)</span> : "(optional)"}</label>
                     <textarea id="ar-comments" className="form-control" rows={2} maxLength={1000} value={comments} onChange={(e) => { setConfirming(false); setComments(e.target.value); }} disabled={submitting} />
                   </>
                 )}
                 {confirming && !reviewError && (
                   <div className="alert alert-warning py-2 mt-3 mb-0" role="alert">
-                    <div className="fw-semibold mb-1">Confirm the final values for {review.request_number}:</div>
+                    <div className="fw-semibold mb-1">{review.current_approver_stage !== "hr_admin" ? `Confirm ${stageDecision === "reject" ? "rejection" : "approval and forwarding"} for ${review.request_number}:` : `Confirm the final values for ${review.request_number}:`}</div>
                     <ul className="mb-1 ps-3">
                       {review.dates.map((item) => <li key={item.attendance_date}>{formatRequestDate(item.attendance_date)} — {finalSummary(item)}</li>)}
                     </ul>
-                    Approved dates update the employee&apos;s attendance and the employee will be notified. Click <strong>Confirm Submit</strong> to continue, or Cancel to discard.
+                    {review.current_approver_stage === "hr_admin" ? "Approved dates update the employee's attendance." : stageDecision === "reject" ? "Your rejection response will be recorded and the request will be forwarded to HR Admin for the final decision. Attendance will not change at this stage." : "The request will be forwarded to the next approver; attendance will not change yet."} The employee will be notified. Click <strong>Confirm Submit</strong> to continue, or Cancel to discard.
                   </div>
                 )}
                 {reviewError && <div className="alert alert-danger py-2 mt-3 mb-0" role="alert">{reviewError}</div>}

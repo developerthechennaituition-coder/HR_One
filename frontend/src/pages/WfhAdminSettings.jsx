@@ -11,6 +11,25 @@ const todayIso = () => {
   const local = new Date(now.getTime() - now.getTimezoneOffset() * 60000);
   return local.toISOString().slice(0, 10);
 };
+const allocationPeriods = {
+  day: ["week", "month", "year"],
+  week: ["month", "year"],
+  month: ["year"],
+  year: [],
+};
+const permittedYears = (from, to) => {
+  const start = Number(String(from || "").slice(0, 4));
+  const end = Number(String(to || "").slice(0, 4));
+  if (!Number.isInteger(start) || !Number.isInteger(end) || end < start || end - start > 50) return [];
+  return Array.from({ length: end - start + 1 }, (_, index) => start + index);
+};
+const permittedDurationYears = (from, to) => {
+  if (!from || !to) return 0;
+  const start = new Date(`${from}T00:00:00`);
+  const end = new Date(`${to}T00:00:00`);
+  if (Number.isNaN(start.getTime()) || Number.isNaN(end.getTime()) || end < start) return 0;
+  return Math.max(1, Math.ceil((end - start) / (365 * 24 * 60 * 60 * 1000)));
+};
 
 function WfhAdminSettings({ session }) {
   const token = session?.token;
@@ -41,7 +60,9 @@ function WfhAdminSettings({ session }) {
   // Manage Permission popup: edits a draft copy so Cancel discards changes.
   const [permissionUserId, setPermissionUserId] = useState("");
   const [permissionDraft, setPermissionDraft] = useState(null);
+  const [permissionOriginal, setPermissionOriginal] = useState(null);
   const [permissionError, setPermissionError] = useState("");
+  const [permissionTimesEditable, setPermissionTimesEditable] = useState(false);
 
   const headers = useCallback(() => {
     if (!token) throw new Error("Login session not found. Please login again.");
@@ -63,6 +84,13 @@ function WfhAdminSettings({ session }) {
   }, [headers]);
 
   useEffect(() => { loadEmployees(); }, [loadEmployees]);
+
+  // Feedback is intentionally transient so a later message can use the same area.
+  useEffect(() => {
+    if (!success && !error) return undefined;
+    const timer = window.setTimeout(() => { setSuccess(""); setError(""); }, 10000);
+    return () => window.clearTimeout(timer);
+  }, [success, error]);
 
   useEffect(() => {
     (async () => {
@@ -157,17 +185,57 @@ function WfhAdminSettings({ session }) {
   const permissionEmployee = employees.find((row) => row.user_id === permissionUserId) || null;
   const openPermission = (employee) => {
     setPermissionUserId(employee.user_id);
-    setPermissionDraft({
+    setPermissionTimesEditable(false);
+    const initialDraft = {
       wfh_permitted_from: employee.wfh_permitted_from || "",
       wfh_permitted_to: employee.wfh_permitted_to || "",
-      wfh_permitted_start_time: employee.wfh_permitted_start_time || "",
-      wfh_permitted_end_time: employee.wfh_permitted_end_time || "",
+      wfh_permitted_start_time: employee.wfh_permitted_start_time || employee.schedule_start_time || "",
+      wfh_permitted_end_time: employee.wfh_permitted_end_time || employee.schedule_end_time || "",
       wfh_permitted_weekdays: [...(employee.wfh_permitted_weekdays || WFH_WEEKDAYS)],
+      wfh_allocation_mode: employee.working_category === "Hybrid" ? (employee.wfh_allocation_mode || "count") : "count",
+      wfh_allocation_count: employee.wfh_allocation_count || 1,
+      wfh_allocation_unit: employee.wfh_allocation_unit || "day",
+      wfh_allocation_period: employee.wfh_allocation_period || "week",
+      wfh_allocation_weeks: [...(employee.wfh_allocation_weeks || [1, 2, 3, 4, 5])],
+      wfh_allocation_months: [...(employee.wfh_allocation_months || Array.from({ length: 12 }, (_, index) => index + 1))],
+      wfh_allocation_years: [...(employee.wfh_allocation_years?.length ? employee.wfh_allocation_years : permittedYears(employee.wfh_permitted_from, employee.wfh_permitted_to))],
+    };
+    setPermissionDraft(initialDraft);
+    setPermissionOriginal(initialDraft);
+    setPermissionError("");
+  };
+  const closePermission = () => { setPermissionUserId(""); setPermissionDraft(null); setPermissionOriginal(null); setPermissionError(""); setPermissionTimesEditable(false); };
+
+  const normalizePermissionDraft = (draft) => draft ? ({
+    ...draft,
+    wfh_allocation_count: Number(draft.wfh_allocation_count || 1),
+    wfh_allocation_weeks: [...(draft.wfh_allocation_weeks || [])].map(Number).sort((a, b) => a - b),
+    wfh_allocation_months: [...(draft.wfh_allocation_months || [])].map(Number).sort((a, b) => a - b),
+    wfh_allocation_years: [...(draft.wfh_allocation_years || [])].map(Number).sort((a, b) => a - b),
+    wfh_permitted_weekdays: [...(draft.wfh_permitted_weekdays || [])].sort(),
+  }) : null;
+  const permissionHasChanges = Boolean(permissionDraft && permissionOriginal &&
+    JSON.stringify(normalizePermissionDraft(permissionDraft)) !== JSON.stringify(normalizePermissionDraft(permissionOriginal)));
+  const updateDraft = (field, value) => { setPermissionDraft((draft) => ({ ...draft, [field]: value })); setPermissionError(""); };
+  const updateAllocationUnit = (value) => {
+    const periods = allocationPeriods[value] || [];
+    setPermissionDraft((draft) => ({
+      ...draft,
+      wfh_allocation_unit: value,
+      wfh_allocation_period: periods[0] || null,
+    }));
+    setPermissionError("");
+  };
+  const updatePermitRange = (field, value) => {
+    setPermissionDraft((draft) => {
+      const next = { ...draft, [field]: value };
+      const years = permittedYears(next.wfh_permitted_from, next.wfh_permitted_to);
+      next.wfh_allocation_years = (next.wfh_allocation_years || []).filter((year) => years.includes(Number(year)));
+      if (!next.wfh_allocation_years.length) next.wfh_allocation_years = years;
+      return next;
     });
     setPermissionError("");
   };
-  const closePermission = () => { setPermissionUserId(""); setPermissionDraft(null); setPermissionError(""); };
-  const updateDraft = (field, value) => { setPermissionDraft((draft) => ({ ...draft, [field]: value })); setPermissionError(""); };
 
   const updateEmployee = (userId, field, value) => {
     setEmployees((rows) => rows.map((row) => row.user_id === userId ? { ...row, [field]: value } : row));
@@ -190,6 +258,28 @@ function WfhAdminSettings({ session }) {
       if (employee.wfh_permitted_from && employee.wfh_permitted_to && employee.wfh_permitted_to < employee.wfh_permitted_from) throw new Error("WFH end date must be on or after the start date.");
       if (employee.wfh_permitted_start_time && employee.wfh_permitted_end_time && employee.wfh_permitted_end_time <= employee.wfh_permitted_start_time) throw new Error("WFH end time must be later than start time.");
       if (employee.is_wfh_enabled && !(employee.wfh_permitted_weekdays || WFH_WEEKDAYS).length) throw new Error("Select at least one permitted WFH weekday.");
+      if (employee.working_category === "Work From Office") throw new Error("WFH permission cannot be allocated to a Work From Office employee.");
+      const unit = employee.wfh_allocation_unit || "day";
+      if (employee.working_category === "Hybrid" && (employee.wfh_allocation_mode || "count") === "count") {
+        const periods = allocationPeriods[unit] || [];
+        if (unit !== "year" && !periods.includes(employee.wfh_allocation_period)) throw new Error("Choose a valid allocation period for the selected unit.");
+        if (unit === "year") {
+          const durationYears = permittedDurationYears(employee.wfh_permitted_from, employee.wfh_permitted_to);
+          if (Number(employee.wfh_allocation_count || 1) > durationYears) throw new Error(`Year count cannot exceed the permitted duration (${durationYears} year(s)).`);
+          if ((employee.wfh_allocation_years || []).length > Number(employee.wfh_allocation_count || 1)) throw new Error("The number of selected permitted years cannot exceed the Year count.");
+        }
+        if (unit === "day" && employee.wfh_allocation_period === "week" && Number(employee.wfh_allocation_count || 1) > (employee.wfh_permitted_weekdays || WFH_WEEKDAYS).length) {
+          throw new Error("Daily WFH count cannot exceed the number of permitted weekdays.");
+        }
+        if (unit === "day" && employee.wfh_allocation_period === "month" && Number(employee.wfh_allocation_count || 1) > 31) throw new Error("Daily WFH count per month cannot exceed 31 days.");
+        if (unit === "day" && employee.wfh_allocation_period === "year" && Number(employee.wfh_allocation_count || 1) > 366) throw new Error("Daily WFH count per year cannot exceed 366 days.");
+        if (unit === "week" && employee.wfh_allocation_period === "month" && Number(employee.wfh_allocation_count || 1) > (employee.wfh_allocation_weeks || []).length) throw new Error("Week count per month cannot exceed the selected permitted week numbers.");
+        if (unit === "week" && employee.wfh_allocation_period === "year" && Number(employee.wfh_allocation_count || 1) > 53) throw new Error("Week count per year cannot exceed 53 weeks.");
+        if (unit === "month" && employee.wfh_allocation_period === "year" && Number(employee.wfh_allocation_count || 1) > (employee.wfh_allocation_months || []).length) throw new Error("Month count per year cannot exceed the selected permitted months.");
+        if ((employee.wfh_allocation_period === "week" || unit === "week") && !(employee.wfh_allocation_weeks || []).length) throw new Error("Select at least one week number.");
+        if ((employee.wfh_allocation_period === "month" || unit === "month") && !(employee.wfh_allocation_months || []).length) throw new Error("Select at least one month.");
+        if ((employee.wfh_allocation_period === "year" || unit === "year") && !(employee.wfh_allocation_years || []).length) throw new Error("Select at least one permitted year.");
+      }
 
       const payload = {
         is_wfh_enabled: Boolean(employee.is_wfh_enabled),
@@ -199,6 +289,13 @@ function WfhAdminSettings({ session }) {
         wfh_permitted_start_time: employee.wfh_permitted_start_time || null,
         wfh_permitted_end_time: employee.wfh_permitted_end_time || null,
         wfh_permitted_weekdays: employee.wfh_permitted_weekdays || WFH_WEEKDAYS,
+        wfh_allocation_mode: employee.wfh_allocation_mode || "count",
+        wfh_allocation_count: Number(employee.wfh_allocation_count || 1),
+        wfh_allocation_unit: employee.wfh_allocation_unit || "day",
+        wfh_allocation_period: employee.wfh_allocation_unit === "year" ? null : employee.wfh_allocation_period,
+        wfh_allocation_weeks: employee.wfh_allocation_weeks || [1, 2, 3, 4, 5],
+        wfh_allocation_months: employee.wfh_allocation_months || Array.from({ length: 12 }, (_, index) => index + 1),
+        wfh_allocation_years: employee.wfh_allocation_years || permittedYears(employee.wfh_permitted_from, employee.wfh_permitted_to),
       };
       const response = await fetch(`${API_BASE_URL}/api/attendance/wfh/admin/employees/${employee.user_id}`, {
         method: "PUT", headers: headers(), body: JSON.stringify(payload),
@@ -310,7 +407,7 @@ function WfhAdminSettings({ session }) {
         <div className="d-flex flex-wrap justify-content-between align-items-start gap-2 mb-3">
           <div>
             <h3 className="h5 mb-1">WFH Settings & Permission Duration</h3>
-            <p className="text-muted small mb-0">Manage WFH access, permitted dates, and mandatory daily start/end times. The same daily schedule applies throughout the selected date range.</p>
+            <p className="text-muted small mb-0">Manage WFH access, permitted dates, allocation limits, and mandatory daily start/end times. Daily times default to the employee schedule and apply throughout the selected date range.</p>
           </div>
           <button className="btn btn-outline-secondary btn-sm" type="button" onClick={() => { setLoading(true); loadEmployees(); }} disabled={loading}>Refresh</button>
         </div>
@@ -368,13 +465,14 @@ function WfhAdminSettings({ session }) {
         {loading ? <div className="text-muted py-3">Loading WFH settings...</div> : employees.length === 0 ? <div className="text-muted py-3">No eligible accounts found.</div> : filteredEmployees.length === 0 ? <div className="text-muted py-3">No employees match the selected filters.</div> : (
           <div className="table-responsive">
             <table className="table table-sm align-middle mb-0">
-              <thead><tr><th>Employee / Role</th><th>WFH Enabled</th><th>Manage Permission</th><th>Face</th><th>Location</th><th>Actions</th></tr></thead>
+              <thead><tr><th>Employee / Role</th><th>Working Category</th><th>WFH Enabled</th><th>Manage Permission</th><th>Face</th><th>Location</th><th>Actions</th></tr></thead>
               <tbody>{pageEmployees.map((employee) => {
                 const locationRegistered = employee.home_latitude != null && employee.home_longitude != null;
                 const busy = busyAction.startsWith(`${employee.user_id}:`);
                 const hasPermission = Boolean(employee.wfh_permitted_from && employee.wfh_permitted_to);
                 return <tr key={employee.user_id}>
                   <td><div className="fw-semibold">{employee.name || "Unnamed account"}</div><small className="text-muted d-block">{employee.employee_id || "No employee ID"} · {roleLabel(employee.role) || "Employee"}{!employee.is_active && " · Inactive"}</small></td>
+                  <td><span className={`badge ${employee.working_category === "Hybrid" ? "text-bg-info" : "text-bg-light"}`}>{employee.working_category || "Work From Home"}</span></td>
                   <td><div className="form-check form-switch"><input className="form-check-input" type="checkbox" role="switch" id={`wfh-enabled-${employee.user_id}`} checked={Boolean(employee.is_wfh_enabled)} onChange={(event) => updateEmployee(employee.user_id, "is_wfh_enabled", event.target.checked)} aria-label={`Enable WFH for ${employee.name}`} /></div></td>
                   <td>
                     <button type="button" className="btn btn-outline-primary btn-sm" disabled={!employee.is_wfh_enabled} onClick={() => openPermission(employee)}
@@ -418,20 +516,72 @@ function WfhAdminSettings({ session }) {
                 <div className="row g-3">
                   <div className="col-12 col-sm-6">
                     <label className="form-label" htmlFor="wfh-permit-from">Permit From</label>
-                    <input id="wfh-permit-from" className="form-control" type="date" min={todayIso()} value={permissionDraft.wfh_permitted_from} onChange={(event) => updateDraft("wfh_permitted_from", event.target.value)} />
+                    <input id="wfh-permit-from" className="form-control" type="date" min={todayIso()} value={permissionDraft.wfh_permitted_from} onChange={(event) => updatePermitRange("wfh_permitted_from", event.target.value)} />
                   </div>
                   <div className="col-12 col-sm-6">
                     <label className="form-label" htmlFor="wfh-permit-until">Permit Until</label>
-                    <input id="wfh-permit-until" className="form-control" type="date" min={permissionDraft.wfh_permitted_from || todayIso()} value={permissionDraft.wfh_permitted_to} onChange={(event) => updateDraft("wfh_permitted_to", event.target.value)} />
+                    <input id="wfh-permit-until" className="form-control" type="date" min={permissionDraft.wfh_permitted_from || todayIso()} value={permissionDraft.wfh_permitted_to} onChange={(event) => updatePermitRange("wfh_permitted_to", event.target.value)} />
+                  </div>
+                  <div className="col-12 d-flex justify-content-end">
+                    <button type="button" className="btn btn-sm btn-outline-primary" onClick={() => setPermissionTimesEditable((value) => !value)}>
+                      <i className={`bi ${permissionTimesEditable ? "bi-lock" : "bi-pencil-square"} me-1`} aria-hidden="true" />
+                      {permissionTimesEditable ? "Lock Schedule Times" : "Edit Schedule Times"}
+                    </button>
                   </div>
                   <div className="col-12 col-sm-6">
                     <label className="form-label" htmlFor="wfh-start-time">Required Start Time</label>
-                    <input id="wfh-start-time" className="form-control" type="time" required value={permissionDraft.wfh_permitted_start_time} onChange={(event) => updateDraft("wfh_permitted_start_time", event.target.value)} />
+                    <input id="wfh-start-time" className="form-control" type="time" required readOnly={!permissionTimesEditable} value={permissionDraft.wfh_permitted_start_time || permissionEmployee?.schedule_start_time || ""} onChange={(event) => updateDraft("wfh_permitted_start_time", event.target.value)} />
+                    {!permissionTimesEditable && <div className="form-text">Automatically populated from the employee's scheduled working time. Select Edit Schedule Times to change it.</div>}
                   </div>
                   <div className="col-12 col-sm-6">
                     <label className="form-label" htmlFor="wfh-end-time">Required End Time</label>
-                    <input id="wfh-end-time" className="form-control" type="time" required value={permissionDraft.wfh_permitted_end_time} onChange={(event) => updateDraft("wfh_permitted_end_time", event.target.value)} />
+                    <input id="wfh-end-time" className="form-control" type="time" required readOnly={!permissionTimesEditable} value={permissionDraft.wfh_permitted_end_time || permissionEmployee?.schedule_end_time || ""} onChange={(event) => updateDraft("wfh_permitted_end_time", event.target.value)} />
                   </div>
+                  {permissionEmployee.working_category === "Hybrid" ? (
+                    <>
+                  <div className="col-12">
+                    <label className="form-label" htmlFor="wfh-allocation-mode">Which basis is WFH allocated for this employee?</label>
+                    <select id="wfh-allocation-mode" className="form-select" value={permissionDraft.wfh_allocation_mode || "count"} onChange={(event) => updateDraft("wfh_allocation_mode", event.target.value)}>
+                      <option value="count">Count</option>
+                      {permissionEmployee.working_category === "Hybrid" && <option value="employee_preference">Employee choose preference date</option>}
+                    </select>
+                  </div>
+                  {permissionDraft.wfh_allocation_mode !== "employee_preference" && <>
+                    <div className="col-12 col-sm-4">
+                      <label className="form-label" htmlFor="wfh-allocation-count">Count</label>
+                      <input id="wfh-allocation-count" className="form-control" type="number" min="1" max="366" value={permissionDraft.wfh_allocation_count || 1} onChange={(event) => updateDraft("wfh_allocation_count", event.target.value)} />
+                    </div>
+                    <div className="col-12 col-sm-4">
+                      <label className="form-label" htmlFor="wfh-allocation-unit">Allocation unit</label>
+                      <select id="wfh-allocation-unit" className="form-select" value={permissionDraft.wfh_allocation_unit || "day"} onChange={(event) => updateAllocationUnit(event.target.value)}>
+                        <option value="day">Days</option><option value="week">Weeks</option><option value="month">Months</option><option value="year">Year</option>
+                      </select>
+                    </div>
+                    {allocationPeriods[permissionDraft.wfh_allocation_unit || "day"].length > 0 && <div className="col-12 col-sm-4">
+                      <label className="form-label" htmlFor="wfh-allocation-period">Per period</label>
+                      <select id="wfh-allocation-period" className="form-select" value={permissionDraft.wfh_allocation_period || allocationPeriods[permissionDraft.wfh_allocation_unit || "day"][0]} onChange={(event) => updateDraft("wfh_allocation_period", event.target.value)}>
+                        {allocationPeriods[permissionDraft.wfh_allocation_unit || "day"].map((period) => <option key={period} value={period}>{period[0].toUpperCase() + period.slice(1)}</option>)}
+                      </select>
+                    </div>}
+                    {(permissionDraft.wfh_allocation_period === "week" || permissionDraft.wfh_allocation_unit === "week") && <div className="col-12">
+                      <div className="form-label">Permitted week numbers</div>
+                      <div className="d-flex flex-wrap gap-3">{[1, 2, 3, 4, 5].map((week) => <label key={week} className="form-check mb-0"><input className="form-check-input" type="checkbox" checked={(permissionDraft.wfh_allocation_weeks || []).includes(week)} onChange={(event) => updateDraft("wfh_allocation_weeks", event.target.checked ? [...(permissionDraft.wfh_allocation_weeks || []), week] : (permissionDraft.wfh_allocation_weeks || []).filter((item) => item !== week))} /><span className="form-check-label">Week {week}</span></label>)}</div>
+                    </div>}
+                    {(permissionDraft.wfh_allocation_period === "month" || permissionDraft.wfh_allocation_unit === "month") && <div className="col-12">
+                      <div className="form-label">Permitted months</div>
+                      <div className="d-flex flex-wrap gap-3">{Array.from({ length: 12 }, (_, index) => index + 1).map((month) => <label key={month} className="form-check mb-0"><input className="form-check-input" type="checkbox" checked={(permissionDraft.wfh_allocation_months || []).includes(month)} onChange={(event) => updateDraft("wfh_allocation_months", event.target.checked ? [...(permissionDraft.wfh_allocation_months || []), month] : (permissionDraft.wfh_allocation_months || []).filter((item) => item !== month))} /><span className="form-check-label">{new Date(2020, month - 1, 1).toLocaleString("en", { month: "short" })}</span></label>)}</div>
+                    </div>}
+                    {(permissionDraft.wfh_allocation_period === "year" || permissionDraft.wfh_allocation_unit === "year") && <div className="col-12">
+                      <div className="form-label">Permitted years</div>
+                      <div className="d-flex flex-wrap gap-3">{permittedYears(permissionDraft.wfh_permitted_from, permissionDraft.wfh_permitted_to).map((year) => <label key={year} className="form-check mb-0"><input className="form-check-input" type="checkbox" checked={(permissionDraft.wfh_allocation_years || []).includes(year)} onChange={(event) => updateDraft("wfh_allocation_years", event.target.checked ? [...(permissionDraft.wfh_allocation_years || []), year] : (permissionDraft.wfh_allocation_years || []).filter((item) => item !== year))} /><span className="form-check-label">{year}</span></label>)}</div>
+                    </div>}
+                  </>}
+                    </>
+                  ) : (
+                    <div className="col-12">
+                      <p className="small text-muted mb-0">Count and preference-date allocation apply to Hybrid employees. Work From Home employees can use the selected permitted weekdays throughout the approved period.</p>
+                    </div>
+                  )}
                   <div className="col-12">
                     <div className="form-label">Permitted Days</div>
                     <div className="d-flex flex-wrap gap-3">
@@ -449,7 +599,7 @@ function WfhAdminSettings({ session }) {
               </div>
               <div className="modal-footer">
                 <button type="button" className="btn btn-secondary" onClick={closePermission} disabled={savingId === permissionEmployee.user_id}>Cancel</button>
-                <button type="button" className="btn btn-primary" onClick={savePermission} disabled={savingId === permissionEmployee.user_id}>{savingId === permissionEmployee.user_id ? "Saving..." : "Save Permission"}</button>
+                <button type="button" className="btn btn-primary" onClick={savePermission} disabled={!permissionHasChanges || savingId === permissionEmployee.user_id}>{savingId === permissionEmployee.user_id ? "Saving..." : "Save Permission"}</button>
               </div>
             </div>
           </div>

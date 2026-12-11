@@ -155,8 +155,8 @@ function buildWfhDayFromSettings(settings, date) {
       break_total_text: `${Math.floor(breakMinutes / 60)}h ${breakMinutes % 60}m`,
     },
     window: {
-      applicable_start: permission?.end_time || settings.effective_check_in_from || settings.wfh_permitted_start_time,
-      applicable_end: settings.wfh_permitted_end_time,
+      applicable_start: settings.wfh_day?.wfh_permission?.applicable_start || permission?.end_time || settings.effective_check_in_from || settings.wfh_permitted_start_time,
+      applicable_end: settings.wfh_day?.wfh_permission?.applicable_end || settings.wfh_permitted_end_time,
     },
   };
   return { date, timeline, wfh_permission: null };
@@ -184,6 +184,8 @@ function WfhAttendance({ session, fallbackPurpose = null }) {
   // `error` so a failed request is never rendered as "WFH not enabled".
   const [statusError, setStatusError] = useState(null);
   const [notice, setNotice] = useState("");
+  const [preferenceDate, setPreferenceDate] = useState("");
+  const [preferenceSaving, setPreferenceSaving] = useState(false);
   const [fallbackRequestPurpose, setFallbackRequestPurpose] = useState(null);
   const [showFallbackOptions, setShowFallbackOptions] = useState(false);
   const [fallbackEmailSent, setFallbackEmailSent] = useState(false);
@@ -283,6 +285,25 @@ function WfhAttendance({ session, fallbackPurpose = null }) {
     return request;
   }, [apiRequest]);
 
+  const submitPreferenceDate = async () => {
+    if (!preferenceDate || preferenceSaving) return;
+    setPreferenceSaving(true);
+    setError("");
+    setNotice("");
+    try {
+      await apiRequest("/wfh/preference-date", {
+        method: "POST",
+        body: JSON.stringify({ preference_date: preferenceDate }),
+      });
+      setNotice(`Your WFH preference date ${preferenceDate} has been saved.`);
+      await loadSettings();
+    } catch (requestError) {
+      setError(requestError.message || "Unable to save your WFH preference date.");
+    } finally {
+      setPreferenceSaving(false);
+    }
+  };
+
   useEffect(() => {
     loadSettings();
   }, [loadSettings]);
@@ -358,6 +379,9 @@ function WfhAttendance({ session, fallbackPurpose = null }) {
     latitude: location.latitude,
     longitude: location.longitude,
     accuracy_m: location.accuracy,
+    altitude: Number.isFinite(location.altitude) ? location.altitude : null,
+    speed: Number.isFinite(location.speed) ? location.speed : null,
+    browser_timezone: Intl.DateTimeFormat().resolvedOptions().timeZone || null,
     location_timestamp: location.timestamp,
     ...(Number.isFinite(location.receivedPerf)
       ? { location_age_ms: Math.max(0, Math.round(performance.now() - location.receivedPerf)) }
@@ -458,6 +482,8 @@ function WfhAttendance({ session, fallbackPurpose = null }) {
           latitude: bestPosition.coords.latitude,
           longitude: bestPosition.coords.longitude,
           accuracy: bestPosition.coords.accuracy,
+          altitude: bestPosition.coords.altitude,
+          speed: bestPosition.coords.speed,
           timestamp: bestReceivedAt,
           receivedPerf: bestReceivedPerf,
         });
@@ -503,6 +529,8 @@ function WfhAttendance({ session, fallbackPurpose = null }) {
                   latitude: bestPosition.coords.latitude,
                   longitude: bestPosition.coords.longitude,
                   accuracy: bestPosition.coords.accuracy,
+                  altitude: bestPosition.coords.altitude,
+                  speed: bestPosition.coords.speed,
                   timestamp: bestReceivedAt,
                   receivedPerf: bestReceivedPerf,
                 });
@@ -1226,6 +1254,33 @@ function WfhAttendance({ session, fallbackPurpose = null }) {
               </div>
             )}
 
+            {settings?.working_category === "Hybrid" && settings?.wfh_allocation_mode === "employee_preference" && (
+              <SectionCard number="1A" icon="bi-calendar-heart" title="Choose WFH Preference Date" subtitle="Select a date within your approved WFH period">
+                <div className="row g-2 align-items-end">
+                  <div className="col-12 col-md-6">
+                    <label className="form-label" htmlFor="wfh-preference-date">Preferred WFH date</label>
+                    <input
+                      id="wfh-preference-date"
+                      className="form-control"
+                      type="date"
+                      min={settings.wfh_permitted_from || undefined}
+                      max={settings.wfh_permitted_to || undefined}
+                      value={preferenceDate}
+                      onChange={(event) => setPreferenceDate(event.target.value)}
+                    />
+                  </div>
+                  <div className="col-12 col-md-auto">
+                    <button type="button" className="btn btn-primary" onClick={submitPreferenceDate} disabled={!preferenceDate || preferenceSaving}>
+                      {preferenceSaving ? "Saving..." : "Submit Preference"}
+                    </button>
+                  </div>
+                </div>
+                {(settings.wfh_preference_dates || []).length > 0 && (
+                  <p className="small text-muted mt-2 mb-0">Selected dates: {(settings.wfh_preference_dates || []).join(", ")}</p>
+                )}
+                <p className="small text-muted mt-2 mb-0">Only selected preference dates can be used for WFH check-in. Your regular office attendance process remains available on other days.</p>
+              </SectionCard>
+            )}
             <WfhPermissionSection settings={settings} day={day} companyDate={companyDate} />
 
             <WfhRegistrationSection
@@ -1246,6 +1301,9 @@ function WfhAttendance({ session, fallbackPurpose = null }) {
               subtitle="Check in, check out and review your day"
               aside={<StatusPill tone={attendanceTone}>{attendanceLabel}</StatusPill>}
             >
+              {settings?.wfh_day?.wfh_permission?.time_adjustment?.status === "approved" && (
+                <div className="wfh-alert is-ok" role="status"><i className="bi bi-check-circle-fill" aria-hidden="true" />Schedule Adjusted – Approved by Reporting Manager. Approved hours: <strong>{formatTime(settings.wfh_day.wfh_permission.time_adjustment.approved_check_in)} – {formatTime(settings.wfh_day.wfh_permission.time_adjustment.approved_check_out)}</strong>.</div>
+              )}
               {!registrationComplete && (
                 <div className="wfh-alert is-info" role="status"><i className="bi bi-info-circle" aria-hidden="true" />Complete face and location registration above to enable WFH check-in.</div>
               )}

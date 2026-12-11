@@ -1,9 +1,9 @@
 """Employee attendance correction requests with per-date HR Admin decisions.
 
 Employees request a status (and, for Present, check-in/check-out times) for
-their own past dates. HR Admin approves (optionally changing the final status
-or times) or rejects every date individually; approved decisions are written
-to the canonical ``attendance`` collection (one record per employee and date).
+their own past dates and for today's elapsed attendance after the scheduled shift ends. The Reporting Manager, Line Manager and HOD provide
+sequential responses; any intermediate rejection is escalated to HR Admin.
+Only the final HR Admin decision applies approved changes to ``attendance``.
 Monthly Weekly Off and Medical Leave limits are enforced on every step.
 """
 
@@ -238,6 +238,104 @@ class AttendanceRequestResponsePayload(BaseModel):
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
+
+
+def _manager_id(user: dict[str, Any]) -> str | None:
+    value = user.get("reporting_manager_id")
+    if not value:
+        details = db["employee_details"].find_one({"user_id": str(user.get("_id"))}, {"reporting_manager_id": 1})
+        value = details.get("reporting_manager_id") if details else None
+    return str(value) if value else None
+
+
+def _active_user(user_id: str | None) -> dict[str, Any] | None:
+    if not user_id or not ObjectId.is_valid(str(user_id)):
+        return None
+    return users_collection.find_one({"_id": ObjectId(str(user_id)), "is_active": {"$ne": False}})
+
+
+def _attendance_approval_chain(applicant: dict[str, Any]) -> list[dict[str, str]]:
+    """Reporting Manager -> manager's manager -> assigned HOD -> HR Admin.
+
+    Duplicate people are collapsed; an assigned person who is already HOD/HR
+    Admin does not receive the same request twice.
+    """
+    chain: list[dict[str, str]] = []
+    seen = {str(applicant["_id"])}
+    def add(user: dict[str, Any] | None, stage: str, label: str) -> None:
+        if not user:
+            return
+        uid = str(user.get("_id") or "")
+        if not uid or uid in seen:
+            return
+        seen.add(uid)
+        chain.append({"user_id": uid, "employee_id": str(user.get("employee_id") or ""), "name": str(user.get("name") or label), "stage": stage, "label": label})
+
+    manager = _active_user(_manager_id(applicant))
+    if not manager or str(manager.get("_id")) == str(applicant.get("_id")):
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY,
+            "A valid active Reporting Manager must be assigned before an attendance request can be submitted.")
+    add(manager, "reporting_manager", "Reporting Manager")
+    line_manager = _active_user(_manager_id(manager)) if manager else None
+    add(line_manager, "line_manager", "Line Manager")
+
+    # The existing Reporting Manager setup stores explicit HOD and HR Admin
+    # assignments on the employee's user record.
+    hod_id = applicant.get("hod_id")
+    if not hod_id and manager:
+        hod_id = manager.get("hod_id")
+    if not hod_id and line_manager:
+        hod_id = line_manager.get("hod_id")
+    hod = _active_user(str(hod_id) if hod_id else None)
+    if not hod:
+        if manager and str(manager.get("role", "")).strip().lower() == "hr manager":
+            hod = manager
+        elif line_manager and str(line_manager.get("role", "")).strip().lower() == "hr manager":
+            hod = line_manager
+        else:
+            raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY,
+                "A valid HOD must be assigned in Reporting Manager settings before an attendance request can be submitted.")
+    add(hod, "hod", "HOD")
+
+    hr_id = applicant.get("hr_admin_id")
+    if not hr_id and manager:
+        hr_id = manager.get("hr_admin_id")
+    if not hr_id and line_manager:
+        hr_id = line_manager.get("hr_admin_id")
+    hr_admin = _active_user(str(hr_id) if hr_id else None)
+    if not hr_admin:
+        if manager and str(manager.get("role", "")).strip().lower() in {"hr admin", "administrator"}:
+            hr_admin = manager
+        elif line_manager and str(line_manager.get("role", "")).strip().lower() in {"hr admin", "administrator"}:
+            hr_admin = line_manager
+        else:
+            raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY,
+                "A valid HR Admin must be assigned as the final approver in Reporting Manager settings.")
+
+    # If the same account occupies an earlier management role and HR Admin,
+    # keep one approval only and place it at the final HR Admin stage.
+    hr_admin_id = str(hr_admin["_id"])
+    chain = [entry for entry in chain if entry["user_id"] != hr_admin_id]
+    chain.append({"user_id": hr_admin_id, "name": str(hr_admin.get("name") or "HR Admin"),
+                  "stage": "hr_admin", "label": "HR Admin"})
+    return chain
+
+
+def _notify_current_attendance_approver(request: dict[str, Any], approver: dict[str, str], stage_index: int) -> None:
+    try:
+        _notify(
+            approver["user_id"],
+            f"Attendance Request Awaiting {approver['label']} Approval",
+            f"{request.get('employee_name', 'An employee')} ({request.get('employee_id', '')}) submitted attendance request "
+            f"{request.get('request_number')} for {', '.join(_date_label(value) for value in request.get('attendance_dates', []))}. "
+            f"Please review the request and submit your {approver['label']} decision in Attendance > Attendance Requests. "
+            f"Approval stage {stage_index + 1} of {len(request.get('approval_chain', []))}.",
+            request,
+            f"stage_{stage_index}_assigned",
+        )
+    except Exception:
+        logger.exception("Unable to notify attendance request approver %s", approver.get("user_id"))
+
 
 def _department(user: dict[str, Any]) -> str:
     employee_master = db["employees"].find_one({"employee_id": str(user.get("employee_id") or "")}) or {}
@@ -615,7 +713,32 @@ def _build_calendar(user: dict[str, Any], year: int, month: int) -> dict[str, An
                 "requested_status": requested.get("requested_status"),
             }
 
-        options, option_notes = _status_options(day_status, usage, weekly_limit, user, current)
+        approved_day_leaves = _approved_leaves_for_date(iso, user_id)
+        approved_half_leaves = [
+            item for item in approved_day_leaves
+            if str(item.get("day_part") or "").casefold() in {"first_half", "second_half"}
+        ]
+        approved_half_parts = {str(item.get("day_part") or "").casefold() for item in approved_half_leaves}
+        approved_half_leave = approved_half_leaves[0] if len(approved_half_parts) == 1 else None
+        approved_full_day_leave = (
+            any(str(item.get("day_part") or "full_day").casefold() == "full_day" for item in approved_day_leaves)
+            or {"first_half", "second_half"}.issubset(approved_half_parts)
+        )
+        leave_part = (
+            str(approved_half_leave.get("day_part"))
+            if approved_half_leave else
+            (record or {}).get("leave_day_part") or (upcoming_leave or {}).get("day_part")
+        )
+        leave_type_code = (
+            _get_leave_type_code(approved_half_leave) if approved_half_leave
+            else (record or {}).get("leave_type_code") or (upcoming_leave or {}).get("leave_type_code")
+        )
+        request_base_status = "Half-Day Present" if approved_half_leave and not approved_full_day_leave else day_status
+        options, option_notes = _status_options(request_base_status, usage, weekly_limit, user, current)
+        if request_base_status == "Half-Day Present" and approved_half_leave:
+            # A half-day leave date can only be corrected for the other half.
+            # The approved leave half is preserved by the request validator.
+            options = ["Half-Day Present"]
         schedule = applicable_schedule(user_id, current, details=employee_working_details)
         daily_metrics = _calculate_daily_attendance(user_id, current, user)
         day_check_in = daily_metrics.get("first_check_in") or (record or {}).get("check_in_time")
@@ -632,7 +755,6 @@ def _build_calendar(user: dict[str, Any], year: int, month: int) -> dict[str, An
         permission_additional_minutes = permission_minutes_outside_total_duration(approved_permission_intervals, day_check_in, day_check_out)
         effective_minutes = effective_working_minutes(day_total_minutes, permission_additional_minutes)
         day_completed = bool(current < today or (current == today and day_check_out and daily_metrics.get("attendance_state") != "In Progress"))
-        leave_part = (record or {}).get("leave_day_part") or (upcoming_leave or {}).get("day_part")
         half_day = classify_half_day(
             total_duration_minutes=int(daily_metrics.get("elapsed_minutes") or daily_metrics.get("total_duration_minutes") or 0),
             permission_intervals=approved_permission_intervals,
@@ -645,7 +767,7 @@ def _build_calendar(user: dict[str, Any], year: int, month: int) -> dict[str, An
             day_completed=day_completed,
             base_status=day_status,
             leave_day_part=leave_part,
-            leave_is_full_day=bool(day_status == "Leave" and (not leave_part or leave_part == "full_day")),
+            leave_is_full_day=bool(approved_full_day_leave or (day_status in {"Leave", "Medical Leave"} and (not leave_part or leave_part == "full_day"))),
             working_intervals=daily_metrics.get("working_intervals") or [],
         )
         if record and record.get("first_half_status") and record.get("second_half_status") and (record.get("hr_admin_modified") or str(record.get("attendance_source") or "").upper() in {"MANUAL", "ADMIN", "ATTENDANCE_REQUEST"}):
@@ -688,14 +810,26 @@ def _build_calendar(user: dict[str, Any], year: int, month: int) -> dict[str, An
                 if _status_override:
                     resolved_day_status = _status_override
         reason = None
-        if current >= today:
-            reason = "Requests are for past dates only; today's attendance can still be marked."
+        # Today becomes requestable only after the employee's scheduled shift
+        # has ended. This prevents requests against an attendance day that is
+        # still in progress while allowing corrections for today's elapsed time.
+        today_request_window_open = False
+        if current == today:
+            scheduled_end = str(schedule.get("scheduled_work_end_time") or "").strip()[:5]
+            now_clock = company_now().astimezone(COMPANY_TZ).strftime("%H:%M")
+            today_request_window_open = bool(scheduled_end and now_clock >= scheduled_end)
+        if current > today or (current == today and not today_request_window_open):
+            reason = (
+                "Today's Attendance Request is available only after your scheduled end time "
+                f"({schedule.get('scheduled_work_end_time') or 'not configured'})."
+                if current == today else "Future dates cannot be requested. Attendance Requests are available for past dates only."
+            )
         elif day_status == BEFORE_JOINING or (ctx["joining"] and current < ctx["joining"]):
             # Includes pre-joining weekly offs and holidays.
             reason = "This date is before your joining date."
-        elif day_status == "Leave":
+        elif day_status in {"Leave", "Medical Leave"} and not (approved_half_leave and not approved_full_day_leave):
             reason = "Leave dates are managed in the Leave module."
-        elif day_status not in STATUS_TRANSITIONS:
+        elif request_base_status not in STATUS_TRANSITIONS:
             reason = f"{day_status} dates cannot be corrected through an attendance request."
         elif request_info:
             reason = f"Request {request_info['request_number']} is already {request_info['status']} for this date."
@@ -753,12 +887,15 @@ def _build_calendar(user: dict[str, Any], year: int, month: int) -> dict[str, An
             "is_attendance_issue": is_issue_date,
             "attendance_issue_details": ["Missing check-out time"] if is_issue_date else issue.get("attendance_issue_details", []),
             "is_wfh_auto_absent": auto_absent,
-            "leave_type_code": record.get("leave_type_code") if record else (upcoming_leave or {}).get("leave_type_code"),
+            "leave_type_code": leave_type_code,
+            "leave_day_part": leave_part,
+            "approved_half_leave": bool(approved_half_leave and not approved_full_day_leave),
             "upcoming_leave": upcoming_leave if day_status == "Leave" else None,
             "permissions": permissions,
             "is_holiday": current in ctx["holidays"] and in_window,
             "holiday_name": ctx["holidays"].get(current) if day_status == "Holiday" else None,
             "is_weekly_off": day_status == "Weekly Off",
+            "is_today": current == today,
             "is_future": current > today,
             "is_after_window": not in_window,
             # Upcoming holiday / leave / permission dates open a read-only detail view.
@@ -969,10 +1106,14 @@ def team_member_attendance_calendar(
     manager = _current_user(authorization)
     if not ObjectId.is_valid(user_id):
         raise HTTPException(status.HTTP_400_BAD_REQUEST, "Invalid user ID.")
-    member = users_collection.find_one(
-        {"_id": ObjectId(user_id), "reporting_manager_id": str(manager["_id"]), "is_active": True}
-    )
-    if not member:
+    member = users_collection.find_one({"_id": ObjectId(user_id), "is_active": True})
+    manager_id = str(manager["_id"])
+    direct_report = bool(member and _manager_id(member) == manager_id)
+    line_manager_view = False
+    if member and not direct_report:
+        member_reporting_manager = _active_user(_manager_id(member))
+        line_manager_view = bool(member_reporting_manager and _manager_id(member_reporting_manager) == manager_id)
+    if not member or not (direct_report or line_manager_view):
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Employee is not a member of your team")
     return _build_calendar(member, year, month)
 
@@ -1044,28 +1185,31 @@ def _half_day_request_fields(user: dict[str, Any], selected: date, values: dict[
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, str(exc)) from exc
 
     approved_leaves = _approved_leaves_for_date(selected.isoformat(), user_id)
-    if any(item.get("day_part", "full_day") == "full_day" for item in approved_leaves):
+    if any(str(item.get("day_part") or "full_day").casefold() == "full_day" for item in approved_leaves):
         raise HTTPException(status.HTTP_409_CONFLICT, "An approved full-day leave covers this date.")
     for side in ("first", "second"):
-        half_status = portions[f"{side}_half_status"]
-        if half_status not in {"Leave", "Medical Leave"}:
-            continue
         expected_part = f"{side}_half"
         leave_record = next(
-            (item for item in approved_leaves if item.get("day_part") == expected_part),
+            (item for item in approved_leaves if str(item.get("day_part") or "").casefold() == expected_part),
             None,
         )
-        if not leave_record:
+        half_status = portions[f"{side}_half_status"]
+        if leave_record:
+            leave_code = str(_get_leave_type_code(leave_record) or "").upper()
+            expected_status = "Medical Leave" if leave_code == MEDICAL_LEAVE_CODE else "Leave"
+            if half_status != expected_status:
+                raise HTTPException(
+                    status.HTTP_409_CONFLICT,
+                    f"The approved {side}-half leave must remain marked as {expected_status}. Only the other half can be corrected.",
+                )
+            portions.update({
+                "leave_request_id": str(leave_record.get("_id")),
+                "leave_day_part": expected_part,
+                "leave_type_code": leave_code or None,
+                "medical_leave": leave_code == MEDICAL_LEAVE_CODE,
+            })
+        elif half_status in {"Leave", "Medical Leave"}:
             raise HTTPException(status.HTTP_409_CONFLICT, f"Approved {side}-half leave is required for this request.")
-        leave_code = str(_get_leave_type_code(leave_record) or "").upper()
-        if half_status == "Medical Leave" and leave_code != MEDICAL_LEAVE_CODE:
-            raise HTTPException(status.HTTP_409_CONFLICT, f"Approved Medical Leave is required for the {side} half.")
-        portions.update({
-            "leave_request_id": str(leave_record.get("_id")),
-            "leave_day_part": expected_part,
-            "leave_type_code": leave_code or None,
-            "medical_leave": leave_code == MEDICAL_LEAVE_CODE,
-        })
     return portions
 
 
@@ -1077,6 +1221,7 @@ def create_attendance_request(
     # Identity always comes from the session; the payload has no employee field.
     user = _current_user(authorization)
     user_id = str(user["_id"])
+    approval_chain = _attendance_approval_chain(user)
     requested = sorted(payload.dates, key=lambda item: item.attendance_date)
     isos = [item.attendance_date.isoformat() for item in requested]
     if len(set(isos)) != len(isos):
@@ -1108,6 +1253,18 @@ def create_attendance_request(
             notes = " ".join(day["option_notes"])
             problems.append(f"{iso}: {item.requested_status} cannot be requested for a {day['status']} date. {notes}".strip())
             continue
+        if item.attendance_date == company_today():
+            now_clock = company_now().astimezone(COMPANY_TZ).strftime("%H:%M")
+            requested_clocks = [
+                item.requested_check_in_time, item.requested_check_out_time,
+                item.requested_first_half_check_in_time, item.requested_first_half_check_out_time,
+                item.requested_second_half_check_in_time, item.requested_second_half_check_out_time,
+                item.requested_permission_start_time, item.requested_permission_end_time,
+            ]
+            future_clocks = sorted({clock for clock in requested_clocks if clock and clock > now_clock})
+            if future_clocks:
+                problems.append(f"{iso}: Today's Attendance Request can include past times only. Selected time(s) must not be later than {now_clock} IST.")
+                continue
         time_problem = _time_problem(
             item.requested_status, item.requested_check_in_time, item.requested_check_out_time,
             {"status": day["status"], "check_in_time": day["check_in_time"], "check_out_time": day["check_out_time"]},
@@ -1264,6 +1421,11 @@ def create_attendance_request(
         "periods": sorted({iso[:7] for iso in isos}),
         "employee_remarks": payload.remarks,
         "status": "pending",
+        "approval_chain": approval_chain,
+        "approval_stage_index": 0,
+        "approval_history": [],
+        "current_approver_id": None,
+        "current_approver_stage": None,
         "submitted_at": now,
         "reviewed_by": None,
         "reviewed_by_name": None,
@@ -1281,6 +1443,14 @@ def create_attendance_request(
         logger.exception("Unable to save attendance request for user %s", user_id)
         raise HTTPException(status.HTTP_500_INTERNAL_SERVER_ERROR, "Your attendance request could not be saved. Please try again.") from exc
 
+    first_approver = record["approval_chain"][0]
+    attendance_requests_collection.update_one(
+        {"_id": request_id},
+        {"$set": {"current_approver_id": first_approver["user_id"], "current_approver_stage": first_approver["stage"]}},
+    )
+    record["current_approver_id"] = first_approver["user_id"]
+    record["current_approver_stage"] = first_approver["stage"]
+
     # Concurrent requests for different dates could both pass the limit check;
     # recheck with this request's reservations included and roll back if over.
     for year, month in {(item.attendance_date.year, item.attendance_date.month) for item in requested
@@ -1293,6 +1463,7 @@ def create_attendance_request(
             leave._release_cl_monthly_claims(str(request_id))
             raise HTTPException(status.HTTP_409_CONFLICT, "Another request used the remaining Weekly Off / Medical Leave allowance for this month. Refresh and try again.")
 
+    _notify_current_attendance_approver(record, first_approver, 0)
     _audit(user, "ATTENDANCE_REQUEST_SUBMITTED", record, {"dates": isos})
     summary = ", ".join(
         f"{_date_label(item['attendance_date'])} ({item['original_status']} → {item['requested_status']}"
@@ -1300,19 +1471,7 @@ def create_attendance_request(
         f"{(' ' + item.get('requested_permission_start_time', '') + '–' + item.get('requested_permission_end_time', '')) if item.get('requested_status') == 'Permission' else ''})"
         for item in items
     )
-    try:
-        for admin in users_collection.find({"is_active": True, "role": {"$regex": r"^\s*(hr admin|administrator)\s*$", "$options": "i"}}, {"_id": 1}):
-            _notify(
-                str(admin["_id"]),
-                "Attendance Request Awaiting Review",
-                f"{record['employee_name']} ({record['employee_id']}) submitted attendance request {record['request_number']} for {summary}. Review it in Attendance > Attendance Requests.",
-                record,
-                "submitted",
-            )
-    except Exception:
-        # The HR inbox is the source of truth; a notification failure must not
-        # undo a saved request.
-        logger.exception("Unable to notify HR Admin about attendance request %s", record["request_number"])
+    # The first assigned approver was notified above; later stages are notified sequentially.
     return _serialize(record)
 
 
@@ -1346,6 +1505,14 @@ def cancel_attendance_request(request_id: str, authorization: str | None = Heade
     return _serialize(updated)
 
 
+@router.get("/departments")
+def attendance_request_departments(authorization: str | None = Header(default=None)):
+    """Department choices for authenticated approval inbox filters."""
+    _current_user(authorization)
+    values = {_department(user).strip() for user in users_collection.find({}, {"department": 1, "employee_master": 1, "employee_details": 1})}
+    return sorted((value for value in values if value), key=str.casefold)
+
+
 # ---------------------------------------------------------------------------
 # HR Admin endpoints
 # ---------------------------------------------------------------------------
@@ -1359,8 +1526,11 @@ def list_attendance_requests(
     attendance_date: date | None = Query(default=None),
     authorization: str | None = Header(default=None),
 ):
-    _require_hr_admin(authorization, "Only HR Admin or Administrator can review attendance requests.")
+    viewer = _current_user(authorization)
+    is_admin_viewer = _is_hr_admin(viewer)
     query: dict[str, Any] = {"request_type": {"$ne": "weekly_off_selection"}}
+    if not is_admin_viewer:
+        query["current_approver_id"] = str(viewer["_id"])
     if request_status and request_status != "all":
         if request_status not in REQUEST_STATUSES:
             raise HTTPException(status.HTTP_400_BAD_REQUEST, "Invalid request status filter.")
@@ -1435,6 +1605,50 @@ def _record_matches_original(item: dict[str, Any], record: dict[str, Any] | None
     )
 
 
+@router.get("/history")
+def attendance_approval_history(
+    request_status: str | None = Query(default=None, alias="status"),
+    employee: str | None = Query(default=None, max_length=100),
+    department: str | None = Query(default=None, max_length=100),
+    period: str | None = Query(default=None, pattern=r"^\d{4}-\d{2}$"),
+    attendance_date: date | None = Query(default=None),
+    authorization: str | None = Header(default=None),
+):
+    """Read-only request history for employees who belong to its approval chain.
+
+    Access is based on immutable user IDs in the approval chain/history, not
+    the viewer's current role, so a former approver retains historical access
+    after their role or designation changes.
+    """
+    viewer = _current_user(authorization)
+    viewer_id = str(viewer["_id"])
+    query: dict[str, Any] = {
+        "request_type": {"$ne": "weekly_off_selection"},
+        "$or": [
+            {"current_approver_id": viewer_id},
+            {"approval_history.approver_id": viewer_id},
+        ],
+    }
+    if request_status and request_status != "all":
+        if request_status not in REQUEST_STATUSES:
+            raise HTTPException(status.HTTP_400_BAD_REQUEST, "Invalid attendance request status filter.")
+        query["status"] = request_status
+    if employee and employee.strip():
+        pattern = re.escape(employee.strip())
+        query["$and"] = [{"$or": [
+            {"employee_name": {"$regex": pattern, "$options": "i"}},
+            {"employee_id": {"$regex": pattern, "$options": "i"}},
+        ]}]
+    if department and department.strip():
+        query["department"] = {"$regex": f"^{re.escape(department.strip())}$", "$options": "i"}
+    if period:
+        query["periods"] = period
+    if attendance_date:
+        query["attendance_dates"] = attendance_date.isoformat()
+    records = attendance_requests_collection.find(query).sort("submitted_at", -1).limit(500)
+    return [_serialize(item) for item in records]
+
+
 @router.get("/{request_id}")
 def get_attendance_request(request_id: str, authorization: str | None = Header(default=None)):
     user = _current_user(authorization)
@@ -1442,10 +1656,22 @@ def get_attendance_request(request_id: str, authorization: str | None = Header(d
     if request.get("request_type") == "weekly_off_selection":
         raise HTTPException(status.HTTP_409_CONFLICT, "View this request from the Weekly Off page.")
     is_admin = _is_hr_admin(user)
-    if not is_admin and request.get("user_id") != str(user["_id"]):
+    viewer_id = str(user["_id"])
+    is_assigned_approver = request.get("current_approver_id") == viewer_id
+    is_historical_approver = any(str(step.get("approver_id")) == viewer_id for step in request.get("approval_history", []))
+    is_request_employee = request.get("user_id") == viewer_id
+    if not is_admin and not is_assigned_approver and not is_request_employee and not is_historical_approver:
         raise HTTPException(status.HTTP_403_FORBIDDEN, "You are not authorized to view this attendance request.")
     result = _serialize(request)
-    can_respond = is_admin and request.get("status") in ACTIVE_REQUEST_STATUSES
+    chain = request.get("approval_chain") or []
+    stage_index = int(request.get("approval_stage_index") or 0)
+    current_stage = request.get("current_approver_stage") or (
+        chain[stage_index].get("stage") if 0 <= stage_index < len(chain) else None
+    )
+    # Any HR Admin may make the final decision once the request reaches the
+    # HR Admin stage. Earlier manager stages remain read-only for HR Admin.
+    is_final_hr_stage = is_admin and current_stage == "hr_admin"
+    can_respond = (is_assigned_approver or is_final_hr_stage) and request.get("status") in ACTIVE_REQUEST_STATUSES
     employee = _employee_for_request(request) if can_respond else None
     payroll_cache: dict[str, str | None] = {}
     month_cache: dict[tuple[int, int], tuple[dict[str, Any], dict[str, int]]] = {}
@@ -1495,7 +1721,39 @@ def get_attendance_request(request_id: str, authorization: str | None = Header(d
                 f"Attendance for this date changed after the request was submitted (now {current_status}); "
                 "approving will not overwrite it."
             )
-        options, notes = _status_options(item["original_status"], usage, weekly_limit, employee, date.fromisoformat(item["attendance_date"]))
+        selected_date = date.fromisoformat(item["attendance_date"])
+        options, notes = _status_options(item["original_status"], usage, weekly_limit, employee, selected_date)
+        # A single approved half-day leave is a special correction case: HR Admin
+        # may mark the remaining working half as present without changing the
+        # already-approved leave half. The underlying day status is "Leave", so
+        # the ordinary full-day transition table does not expose this option.
+        approved_day_leaves = _approved_leaves_for_date(item["attendance_date"], request["user_id"])
+        approved_parts = {
+            str(leave_item.get("day_part") or "").casefold()
+            for leave_item in approved_day_leaves
+        }
+        for leave_item in approved_day_leaves:
+            part = str(leave_item.get("day_part") or "").casefold()
+            if part in {"first_half", "second_half"}:
+                side = "first" if part == "first_half" else "second"
+                leave_code = str(_get_leave_type_code(leave_item) or "").upper()
+                item.setdefault(
+                    f"original_{side}_half_status",
+                    "Medical Leave" if leave_code == MEDICAL_LEAVE_CODE else "Leave",
+                )
+        if len(approved_parts) == 1 and approved_parts.issubset({"first_half", "second_half"}):
+            item["approved_half_leave_part"] = next(iter(approved_parts))
+        else:
+            item["approved_half_leave_part"] = None
+        has_single_half_leave = (
+            len(approved_parts) == 1
+            and approved_parts.issubset({"first_half", "second_half"})
+            and not any(str(leave_item.get("day_part") or "full_day").casefold() == "full_day"
+                        for leave_item in approved_day_leaves)
+        )
+        if has_single_half_leave and not lock_reason:
+            options = ["Half-Day Present"]
+            notes = [note for note in notes if "payroll" not in note.casefold()]
         if item["original_status"] != NOT_APPLICABLE:
             options.append(NOT_APPLICABLE)
         item["allowed_final_statuses"] = options
@@ -1815,7 +2073,19 @@ def _validate_decisions(request: dict[str, Any], payload: AttendanceRequestRespo
             problems.append(f"{iso}: select the final attendance status to approve.")
             continue
         hr_only = decision.final_status == NOT_APPLICABLE and original != NOT_APPLICABLE
-        if not hr_only and decision.final_status not in STATUS_TRANSITIONS.get(original, ()):
+        approved_day_leaves = _approved_leaves_for_date(iso, request["user_id"])
+        approved_parts = {
+            str(leave_item.get("day_part") or "").casefold()
+            for leave_item in approved_day_leaves
+        }
+        half_leave_remaining_present = (
+            decision.final_status == "Half-Day Present"
+            and len(approved_parts) == 1
+            and approved_parts.issubset({"first_half", "second_half"})
+            and not any(str(leave_item.get("day_part") or "full_day").casefold() == "full_day"
+                        for leave_item in approved_day_leaves)
+        )
+        if not hr_only and decision.final_status not in STATUS_TRANSITIONS.get(original, ()) and not half_leave_remaining_present:
             problems.append(f"{iso}: {decision.final_status} is not a permitted correction for a {original} date.")
             continue
         if decision.final_status == "Permission":
@@ -1879,10 +2149,88 @@ def respond_to_attendance_request(
     payload: AttendanceRequestResponsePayload,
     authorization: str | None = Header(default=None),
 ):
-    admin = _require_hr_admin(authorization, "Only HR Admin or Administrator can respond to attendance requests.")
+    actor = _current_user(authorization)
     request = _load_request(request_id)
+    current_index = int(request.get("approval_stage_index") or 0)
+    chain = request.get("approval_chain") or []
+    assigned = request.get("current_approver_id") == str(actor["_id"])
+    if chain and assigned and current_index < len(chain) - 1:
+        if request.get("status") not in ACTIVE_REQUEST_STATUSES:
+            raise HTTPException(status.HTTP_409_CONFLICT, "This attendance request has already been processed.")
+        if request.get("user_id") == str(actor["_id"]):
+            raise HTTPException(status.HTTP_403_FORBIDDEN, "You cannot approve your own attendance request.")
+        if not payload.review_comments:
+            raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, "Please enter a professional response before submitting your decision.")
+        reject = any(item.action == "reject" for item in payload.decisions)
+        if reject:
+            # A manager's rejection is recorded but does not terminate the
+            # request. Escalate directly to the final HR Admin for the binding
+            # decision; only HR Admin can finalize attendance or release claims.
+            now = datetime.now(timezone.utc)
+            history = list(request.get("approval_history") or [])
+            current = chain[current_index]
+            history.append({"stage": current.get("stage"), "label": current.get("label"), "approver_id": str(actor["_id"]),
+                "approver_name": actor.get("name"), "decision": "rejected", "comments": payload.review_comments,
+                "forwarded_to_hr_admin": True, "at": now})
+            hr_index = len(chain) - 1
+            hr_admin = chain[hr_index]
+            updated = attendance_requests_collection.find_one_and_update(
+                {"_id": request["_id"], "current_approver_id": str(actor["_id"]), "status": {"$in": list(ACTIVE_REQUEST_STATUSES)}},
+                {"$set": {"status": "pending", "approval_history": history, "approval_stage_index": hr_index,
+                    "current_approver_id": hr_admin["user_id"], "current_approver_stage": "hr_admin",
+                    "intermediate_rejection": {"stage": current.get("stage"), "approver_id": str(actor["_id"]),
+                        "approver_name": actor.get("name"), "comments": payload.review_comments, "at": now},
+                    "updated_at": now}},
+                return_document=ReturnDocument.AFTER,
+            )
+            if not updated:
+                raise HTTPException(status.HTTP_409_CONFLICT, "This request was already updated. Refresh and try again.")
+            _notify_current_attendance_approver(updated, hr_admin, hr_index)
+            _notify(request["user_id"], "Attendance Request Escalated to HR Admin",
+                f"Your attendance request {request.get('request_number')} was not supported by {current.get('label')} "
+                f"{actor.get('name', '')}. Response: {payload.review_comments}. The request has been forwarded to HR Admin "
+                "for the final decision. Your attendance has not been changed.", updated, f"rejected_forwarded_{current_index}")
+            _audit(actor, "ATTENDANCE_REQUEST_RESPONDED", updated,
+                {"stage": current.get("stage"), "decision": "rejected_forwarded_to_hr_admin"})
+            return _serialize(updated)
+        now = datetime.now(timezone.utc)
+        history = list(request.get("approval_history") or [])
+        current = chain[current_index]
+        history.append({"stage": current.get("stage"), "label": current.get("label"), "approver_id": str(actor["_id"]),
+            "approver_name": actor.get("name"), "decision": "approved", "comments": payload.review_comments, "at": now})
+        next_index = current_index + 1
+        next_approver = chain[next_index]
+        updated = attendance_requests_collection.find_one_and_update(
+            {"_id": request["_id"], "current_approver_id": str(actor["_id"]), "status": {"$in": list(ACTIVE_REQUEST_STATUSES)}},
+            {"$set": {"approval_history": history, "approval_stage_index": next_index,
+                "current_approver_id": next_approver["user_id"], "current_approver_stage": next_approver["stage"],
+                "status": "pending", "updated_at": now}},
+            return_document=ReturnDocument.AFTER,
+        )
+        if not updated:
+            raise HTTPException(status.HTTP_409_CONFLICT, "This request was already updated. Refresh and try again.")
+        _notify_current_attendance_approver(updated, next_approver, next_index)
+        _notify(request["user_id"], "Attendance Request Approval Progress",
+            f"Your attendance request {request.get('request_number')} was approved by {current.get('label')} {actor.get('name', '')}. "
+            f"It has now been forwarded to {next_approver.get('label')} {next_approver.get('name', '')} for the next review. "
+            f"Response: {payload.review_comments}.", updated, f"progress_{current_index}")
+        _audit(actor, "ATTENDANCE_REQUEST_RESPONDED", updated, {"stage": current.get("stage"), "decision": "approved"})
+        return _serialize(updated)
+
+    admin = _require_hr_admin(authorization, "Only HR Admin or Administrator can respond to the final attendance request.")
+    chain_for_stage = request.get("approval_chain") or []
+    stage_index_for_stage = int(request.get("approval_stage_index") or 0)
+    current_stage_for_stage = request.get("current_approver_stage") or (
+        chain_for_stage[stage_index_for_stage].get("stage")
+        if 0 <= stage_index_for_stage < len(chain_for_stage) else None
+    )
+    if chain_for_stage and current_stage_for_stage != "hr_admin":
+        raise HTTPException(status.HTTP_403_FORBIDDEN, "The request has not reached the final HR Admin decision stage.")
     if request.get("request_type") == "weekly_off_selection":
         raise HTTPException(status.HTTP_409_CONFLICT, "Use the Weekly Off page to review this request.")
+    # The final HR Admin decision is role-authorized, rather than tied to the
+    # particular HR Admin account selected when the approval chain was built.
+    # Intermediate stages are still restricted to their assigned approver.
     if request.get("user_id") == str(admin["_id"]):
         raise HTTPException(status.HTTP_403_FORBIDDEN, "You cannot respond to your own attendance request. Another HR Admin must review it.")
     if request.get("status") not in ACTIVE_REQUEST_STATUSES:
@@ -1990,6 +2338,14 @@ def respond_to_attendance_request(
 
     overall = "approved" if applied_count == len(results) else ("rejected" if applied_count == 0 else "partially_approved")
     reviewed_at = datetime.now(timezone.utc)
+    approval_history = list(claimed.get("approval_history") or [])
+    if claimed.get("approval_chain"):
+        final_stage = claimed["approval_chain"][int(claimed.get("approval_stage_index") or 0)]
+        approval_history.append({
+            "stage": final_stage.get("stage"), "label": final_stage.get("label", "HR Admin"),
+            "approver_id": str(admin["_id"]), "approver_name": admin.get("name"),
+            "decision": overall, "comments": payload.review_comments, "at": reviewed_at,
+        })
     finished = attendance_requests_collection.find_one_and_update(
         {"_id": claimed["_id"], "status": "processing", "processing_token": token},
         {
@@ -1997,6 +2353,7 @@ def respond_to_attendance_request(
                 "dates": results, "status": overall,
                 "reviewed_by": str(admin["_id"]), "reviewed_by_name": admin.get("name", ""),
                 "reviewed_at": reviewed_at, "review_comments": payload.review_comments, "updated_at": reviewed_at,
+                "approval_history": approval_history, "current_approver_id": None,
             },
             "$unset": {"processing_token": "", "processing_by": "", "processing_started_at": ""},
         },

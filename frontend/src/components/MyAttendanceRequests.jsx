@@ -13,8 +13,9 @@ import {
 } from "../services/attendanceRequestApi";
 
 const MONTH_NAMES = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"];
-const STATUS_FILTERS = ["Not Marked", "Absent", "Attendance Issue", "Half-Day Present", "Present", "Casual Leave", "Medical Leave", "Weekly Off", "Holiday", "Not Applicable", "all"];
+const STATUS_FILTERS = ["Not Marked", "Absent", "Attendance Issue", "Half-Day Present", "Present", "Leave", "Casual Leave", "Medical Leave", "Weekly Off", "Holiday", "Not Applicable", "all"];
 const ACTIVE_STATUSES = new Set(["pending", "processing"]);
+const FINISHED_STATUSES = new Set(["approved", "partially_approved", "rejected", "cancelled"]);
 
 const requestDateKey = (value) => {
   if (!value) return "";
@@ -81,7 +82,7 @@ export function DateDecisionList({ dates }) {
               {(item.outcome === "approved" || item.outcome === "changed") && <> <strong>{item.final_status}</strong>{timeSuffix(item.final_check_in_time, item.final_check_out_time)}{item.final_status === "Permission" && item.requested_permission_start_time ? ` (${item.requested_permission_start_time}–${item.requested_permission_end_time})` : ""}</>}
               {item.outcome === "not_applied" && item.message && <span> — {item.message}</span>}
             </div>
-          ) : <div className="text-muted">Awaiting HR Admin decision</div>}
+          ) : <div className="text-muted">Awaiting assigned approver</div>}
         </li>
       ))}
     </ul>
@@ -144,6 +145,7 @@ function MyAttendanceRequests({ calendar, year, month, maxYear, maxMonth, open, 
   const [statusFilter, setStatusFilter] = useState("Not Marked");
   const [dateFilter, setDateFilter] = useState("");
   const [requestListStatusFilter, setRequestListStatusFilter] = useState("all");
+  const [requestHistoryTab, setRequestHistoryTab] = useState("submitted");
   const [submittedDateFilter, setSubmittedDateFilter] = useState("");
   const [responseDateFilter, setResponseDateFilter] = useState("");
   const [cancellingId, setCancellingId] = useState("");
@@ -171,10 +173,11 @@ function MyAttendanceRequests({ calendar, year, month, maxYear, maxMonth, open, 
 
   const hasActive = requests.some((item) => ACTIVE_STATUSES.has(item.status));
   const filteredRequests = useMemo(() => requests.filter((request) =>
+    (requestHistoryTab === "finished" ? FINISHED_STATUSES.has(request.status) : !FINISHED_STATUSES.has(request.status)) &&
     (requestListStatusFilter === "all" || request.status === requestListStatusFilter) &&
     (!submittedDateFilter || requestDateKey(request.submitted_at) === submittedDateFilter) &&
     (!responseDateFilter || requestDateKey(request.reviewed_at) === responseDateFilter)
-  ), [requests, requestListStatusFilter, submittedDateFilter, responseDateFilter]);
+  ), [requests, requestHistoryTab, requestListStatusFilter, submittedDateFilter, responseDateFilter]);
 
   const resetRequestListFilters = () => {
     setRequestListStatusFilter("all");
@@ -191,6 +194,10 @@ function MyAttendanceRequests({ calendar, year, month, maxYear, maxMonth, open, 
   const visibleDays = useMemo(() => (calendar?.days || []).filter((day) => {
     if (day.is_future) return false;
     if (dateFilter) return day.attendance_date === dateFilter;
+    // Once the employee's scheduled end time has passed, keep today's
+    // eligible date visible even when the status filter is set to another
+    // attendance status, so its Requested Status options can be selected.
+    if (day.is_today && day.eligible_for_request) return true;
     if (statusFilter === "all") return day.eligible_for_request || day.request;
     if (statusFilter === "Casual Leave") return day.status_label === "Casual Leave (CL)";
     if (statusFilter === "Medical Leave") return day.status_label === "Medical Leave (ML)";
@@ -229,8 +236,12 @@ function MyAttendanceRequests({ calendar, year, month, maxYear, maxMonth, open, 
           // Existing times prefill the Present correction fields; nothing is invented.
           check_in: day.check_in_time || "",
           check_out: day.check_out_time || "",
-          first_half_status: day.first_half_status || (day.half_day_present_side === "first" ? "Present" : ""),
-          second_half_status: day.second_half_status || (day.half_day_present_side === "second" ? "Present" : ""),
+          first_half_status: day.approved_half_leave && day.leave_day_part === "first_half"
+            ? (String(day.leave_type_code || "").toUpperCase() === "ML" ? "Medical Leave" : "Leave")
+            : day.first_half_status || (day.half_day_present_side === "first" ? "Present" : ""),
+          second_half_status: day.approved_half_leave && day.leave_day_part === "second_half"
+            ? (String(day.leave_type_code || "").toUpperCase() === "ML" ? "Medical Leave" : "Leave")
+            : day.second_half_status || (day.half_day_present_side === "second" ? "Present" : ""),
           first_half_check_in: day.first_half_check_in_time || (day.half_day_present_side === "first" ? day.check_in_time || "" : ""),
           first_half_check_out: day.first_half_check_out_time || (day.half_day_present_side === "first" ? day.check_out_time || "" : ""),
           second_half_check_in: day.second_half_check_in_time || (day.half_day_present_side === "second" ? day.check_in_time || "" : ""),
@@ -298,7 +309,7 @@ function MyAttendanceRequests({ calendar, year, month, maxYear, maxMonth, open, 
         }),
         remarks.trim(),
       );
-      setSuccess(`Attendance request ${created.request_number} submitted for ${created.dates.length} date(s). Status: Pending HR Admin review. Your attendance will change only after approval.`);
+      setSuccess(`Attendance request ${created.request_number} submitted for ${created.dates.length} date(s). Your request is now awaiting the assigned approval chain. Your attendance will change only after final approval.`);
       closeForm();
       window.dispatchEvent(new Event("hrms-notifications-updated"));
       await Promise.all([loadRequests(), onChanged?.()]);
@@ -339,7 +350,7 @@ function MyAttendanceRequests({ calendar, year, month, maxYear, maxMonth, open, 
           <div className="d-flex flex-wrap justify-content-between align-items-center gap-2 mb-3">
             <div>
               <h4 className="mb-1">My Attendance Requests</h4>
-              <small className="text-muted">Request a correction for a past date. HR Admin approves or rejects each date; attendance changes only after approval.</small>
+              <small className="text-muted">Your request moves through Reporting Manager, Line Manager, HOD and final HR Admin review. Attendance changes only after final HR Admin approval.</small>
             </div>
             <button type="button" className="btn btn-primary" onClick={openForm} disabled={!calendar}>
               <i className="bi bi-calendar-plus me-2" aria-hidden="true" />Attendance Request
@@ -347,6 +358,10 @@ function MyAttendanceRequests({ calendar, year, month, maxYear, maxMonth, open, 
           </div>
           {error && <div className="alert alert-danger py-2" role="alert">{error}</div>}
           {success && <div className="alert alert-success py-2" role="status">{success}</div>}
+          <div className="btn-group mb-3 w-100 w-sm-auto" role="group" aria-label="Attendance request history">
+            <button type="button" className={`btn ${requestHistoryTab === "submitted" ? "btn-primary" : "btn-outline-primary"}`} onClick={() => { setRequestHistoryTab("submitted"); setRequestListStatusFilter("all"); }}>Submitted Request Status</button>
+            <button type="button" className={`btn ${requestHistoryTab === "finished" ? "btn-primary" : "btn-outline-primary"}`} onClick={() => { setRequestHistoryTab("finished"); setRequestListStatusFilter("all"); }}>Finished Request</button>
+          </div>
           <div className="row g-2 align-items-end mb-3" aria-label="Filter attendance requests">
             <div className="col-12 col-sm-6 col-lg-3">
               <label className="form-label small mb-1" htmlFor="my-ar-status-filter">Status</label>
@@ -392,6 +407,12 @@ function MyAttendanceRequests({ calendar, year, month, maxYear, maxMonth, open, 
                     <td className="small">
                       {request.reviewed_at ? <>{formatRequestDateTime(request.reviewed_at)}<div className="text-muted">by {request.reviewed_by_name || "HR Admin"}</div></> : "—"}
                       {request.review_comments && <div className="mt-1">Remarks: {request.review_comments}</div>}
+                      {(request.approval_history || []).map((step, index) => <div className="mt-1 border-start ps-2" key={`${request.id}-history-${index}`}>
+                        <span className="fw-semibold">{step.label || step.stage}</span> · {step.approver_name || "Approver"} · {step.decision}
+                        {step.comments && <div className="text-muted">“{step.comments}”</div>}
+                        <div className="text-muted">{formatRequestDateTime(step.at)}</div>
+                      </div>)}
+                      {request.current_approver_id && (() => { const approver = (request.approval_chain || []).find((step) => String(step.user_id) === String(request.current_approver_id)); return <div className="mt-1 text-primary">Awaiting: {approver?.name || approver?.label || "Assigned approver"}{approver?.label ? ` · ${approver.label}` : ""} · Employee ID: {approver?.employee_id || request.current_approver_id}</div>; })()}
                     </td>
                     <td className="text-end">
                       {request.status === "pending" && (
@@ -465,7 +486,7 @@ function MyAttendanceRequests({ calendar, year, month, maxYear, maxMonth, open, 
                 ))}
 
                 {visibleDays.length === 0 ? (
-                  <div className="alert alert-light border mb-0">No past dates match this filter in {MONTH_NAMES[month - 1]} {year}.</div>
+                  <div className="alert alert-light border mb-0">No eligible dates match this filter in {MONTH_NAMES[month - 1]} {year}.</div>
                 ) : (
                   <div className="table-responsive border rounded">
                     <table className="table table-sm align-middle mb-0">
@@ -477,6 +498,9 @@ function MyAttendanceRequests({ calendar, year, month, maxYear, maxMonth, open, 
                           const iso = day.attendance_date;
                           const entry = selected[iso];
                           const problem = entry ? rowProblem(entry) : "";
+                          const maxRequestedClock = day.is_today
+                            ? new Intl.DateTimeFormat("en-GB", { timeZone: getOrganizationTimezone(), hour: "2-digit", minute: "2-digit", hourCycle: "h23" }).format(new Date())
+                            : undefined;
                           return (
                             <tr key={iso} className={day.eligible_for_request ? (day.status === "Attendance Issue" ? "table-warning" : "") : "text-muted"}>
                               <td>
@@ -513,24 +537,26 @@ function MyAttendanceRequests({ calendar, year, month, maxYear, maxMonth, open, 
                                       const statusKey = `${side}_half_status`;
                                       const inKey = `${side}_half_check_in`;
                                       const outKey = `${side}_half_check_out`;
+                                      const approvedLeaveSide = Boolean(entry.day.approved_half_leave && entry.day.leave_day_part === `${side}_half`);
                                       return (
                                         <fieldset className="border rounded p-2" key={side}>
                                           <legend className="float-none w-auto px-1 small fw-semibold mb-1">{label}</legend>
                                           <label className="small w-100">Status
-                                            <select className="form-select form-select-sm" value={entry[statusKey] || ""} disabled={submitting}
+                                            <select className="form-select form-select-sm" value={entry[statusKey] || ""} disabled={submitting || approvedLeaveSide}
                                               onChange={(e) => updateEntry(iso, { [statusKey]: e.target.value })}>
                                               <option value="">Select status...</option>
                                               {["Present", "Absent", "Leave", "Medical Leave", "Holiday", "Weekly Off"].map((value) => <option key={value}>{value}</option>)}
                                             </select>
                                           </label>
+                                          {approvedLeaveSide && <div className="small text-success">Approved leave – this half is locked. Only the remaining half can be corrected.</div>}
                                           {entry[statusKey] === "Present" && (
                                             <div className="d-flex flex-wrap gap-2 mt-2">
                                               <label className="small mb-0 flex-fill">Check-in
-                                                <input type="time" className="form-control form-control-sm" value={entry[inKey] || ""} disabled={submitting}
+                                                <input type="time" className="form-control form-control-sm" value={entry[inKey] || ""} max={maxRequestedClock} disabled={submitting}
                                                   onChange={(e) => updateEntry(iso, { [inKey]: e.target.value })} />
                                               </label>
                                               <label className="small mb-0 flex-fill">Check-out
-                                                <input type="time" className="form-control form-control-sm" value={entry[outKey] || ""} disabled={submitting}
+                                                <input type="time" className="form-control form-control-sm" value={entry[outKey] || ""} max={maxRequestedClock} disabled={submitting}
                                                   onChange={(e) => updateEntry(iso, { [outKey]: e.target.value })} />
                                               </label>
                                             </div>
@@ -542,18 +568,18 @@ function MyAttendanceRequests({ calendar, year, month, maxYear, maxMonth, open, 
                                   </div>
                                 ) : entry?.requested_status === "Permission" ? (
                                   <div className="d-flex flex-wrap gap-2">
-                                    <label className="small mb-0">Permission start<input type="time" className="form-control form-control-sm" value={entry.permission_start || ""} disabled={submitting} onChange={(e) => updateEntry(iso, { permission_start: e.target.value })} /></label>
-                                    <label className="small mb-0">Permission end<input type="time" className="form-control form-control-sm" value={entry.permission_end || ""} disabled={submitting} onChange={(e) => updateEntry(iso, { permission_end: e.target.value })} /></label>
+                                    <label className="small mb-0">Permission start<input type="time" className="form-control form-control-sm" value={entry.permission_start || ""} max={maxRequestedClock} disabled={submitting} onChange={(e) => updateEntry(iso, { permission_start: e.target.value })} /></label>
+                                    <label className="small mb-0">Permission end<input type="time" className="form-control form-control-sm" value={entry.permission_end || ""} max={maxRequestedClock} disabled={submitting} onChange={(e) => updateEntry(iso, { permission_end: e.target.value })} /></label>
                                     <label className="small mb-0 w-100">Reason<input type="text" className="form-control form-control-sm" value={entry.permission_reason || ""} disabled={submitting} onChange={(e) => updateEntry(iso, { permission_reason: e.target.value })} /></label>
                                   </div>
                                 ) : entry?.requested_status === "Present" ? (
                                   <div className="d-flex flex-wrap gap-2">
                                     <label className="small mb-0">Check-in
-                                      <input type="time" className="form-control form-control-sm" value={entry.check_in} disabled={submitting}
+                                      <input type="time" className="form-control form-control-sm" value={entry.check_in} max={maxRequestedClock} disabled={submitting}
                                         onChange={(e) => updateEntry(iso, { check_in: e.target.value })} />
                                     </label>
                                     <label className="small mb-0">Check-out
-                                      <input type="time" className="form-control form-control-sm" value={entry.check_out} disabled={submitting}
+                                      <input type="time" className="form-control form-control-sm" value={entry.check_out} max={maxRequestedClock} disabled={submitting}
                                         onChange={(e) => updateEntry(iso, { check_out: e.target.value })} />
                                     </label>
                                     <div className="small text-muted w-100">Total Duration: <strong>{durationForClockPair(entry.check_in, entry.check_out)}</strong> (Check-out − Check-in)</div>

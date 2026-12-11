@@ -127,6 +127,81 @@ class AttendanceRequestWorkflowTests(unittest.TestCase):
         self.assertEqual(error.exception.status_code, status_code, error.exception.detail)
         return error.exception.detail
 
+    def test_calendar_allows_attendance_request_for_remaining_half_of_approved_half_day_leave(self):
+        selected = date(2026, 10, 14)
+        iso = selected.isoformat()
+        approved_leave = {"_id": ObjectId(), "day_part": "first_half"}
+        db["attendance"].insert_one({
+            "user_id": str(self.employee["_id"]), "employee_id": "E-201",
+            "attendance_date": iso, "status": "Leave", "leave_day_part": "first_half",
+        })
+        schedule = {
+            "working_type": "Full Time",
+            "scheduled_work_start_time": "09:00",
+            "scheduled_work_end_time": "17:00",
+            "scheduled_work_duration": 480,
+            "half_day_working_duration": 240,
+            "half_day_working_duration_text": "4h 00m",
+        }
+        metrics = {
+            "first_check_in": None, "last_check_out": None, "working_minutes": 0,
+            "elapsed_minutes": 0, "total_duration_minutes": 0, "working_intervals": [],
+            "break_minutes": 0, "break_duration": "0h 00m", "working_duration": "0h 00m",
+            "attendance_state": "Not Started",
+        }
+        with patch.object(ar, "_sync_leave_for_user_range"), \
+             patch.object(ar, "_approved_leaves_for_date", side_effect=lambda day, user_id=None: [approved_leave] if day == iso else []), \
+             patch("app.working_details.applicable_schedule", return_value=schedule), \
+             patch.object(ar, "_calculate_daily_attendance", return_value=metrics), \
+             patch.object(ar, "_get_leave_type_code", return_value="CL"):
+            day = self.calendar_day(self.employee, iso)
+        self.assertTrue(day["eligible_for_request"], day["ineligible_reason"])
+        self.assertEqual(day["request_options"], ["Half-Day Present"])
+        self.assertTrue(day["approved_half_leave"])
+        self.assertEqual(day["leave_day_part"], "first_half")
+        self.assertEqual(day["first_half_status"], "Leave")
+        self.assertEqual(day["second_half_status"], "Absent")
+
+    def test_half_day_attendance_request_can_correct_only_the_half_without_approved_leave(self):
+        approved_leave = {"_id": ObjectId(), "day_part": "first_half"}
+        schedule = {
+            "scheduled_work_start_time": "09:00",
+            "scheduled_work_end_time": "17:00",
+            "half_day_working_duration": 240,
+        }
+        values = {
+            "first_half_status": "Leave",
+            "second_half_status": "Present",
+            "second_half_check_in_time": "13:00",
+            "second_half_check_out_time": "17:00",
+        }
+        with patch("app.working_details.applicable_schedule", return_value=schedule), \
+             patch.object(ar, "_approved_leaves_for_date", return_value=[approved_leave]), \
+             patch.object(ar, "_get_leave_type_code", return_value="CL"):
+            result = ar._half_day_request_fields(self.employee, date(2026, 10, 14), values)
+        self.assertEqual(result["leave_day_part"], "first_half")
+        self.assertEqual(result["leave_type_code"], "CL")
+        self.assertEqual(result["first_half_status"], "Leave")
+        self.assertEqual(result["second_half_status"], "Present")
+
+    def test_half_day_attendance_request_cannot_replace_approved_leave_half(self):
+        approved_leave = {"_id": ObjectId(), "day_part": "first_half"}
+        schedule = {
+            "scheduled_work_start_time": "09:00",
+            "scheduled_work_end_time": "17:00",
+            "half_day_working_duration": 240,
+        }
+        values = {
+            "first_half_status": "Present",
+            "second_half_status": "Absent",
+            "first_half_check_in_time": "09:00",
+            "first_half_check_out_time": "13:00",
+        }
+        with patch("app.working_details.applicable_schedule", return_value=schedule), \
+             patch.object(ar, "_approved_leaves_for_date", return_value=[approved_leave]), \
+             patch.object(ar, "_get_leave_type_code", return_value="CL"):
+            self.assert_http(409, ar._half_day_request_fields, self.employee, date(2026, 10, 14), values)
+
     # -- Calendar ----------------------------------------------------------
 
     def test_calendar_reports_authoritative_statuses_without_creating_records(self):

@@ -84,6 +84,7 @@ def serialize_details(record: dict | None) -> dict:
             "state": "",
             "country": "",
             "working_type": "",
+            "working_category": "Work From Office",
             "scheduled_work_start_time": "",
             "scheduled_work_end_time": "",
             "scheduled_work_duration": 0,
@@ -110,6 +111,7 @@ def serialize_details(record: dict | None) -> dict:
         "state": record.get("state") or "",
         "country": record.get("country") or "",
         "working_type": record.get("working_type") or "",
+        "working_category": record.get("working_category") if record.get("working_category") in {"Work From Office", "Work From Home", "Hybrid"} else "Work From Home",
         "scheduled_work_start_time": record.get("scheduled_work_start_time") or "",
         "scheduled_work_end_time": record.get("scheduled_work_end_time") or "",
         "scheduled_work_duration": int(record.get("scheduled_work_duration") or 0),
@@ -123,10 +125,19 @@ def serialize_details(record: dict | None) -> dict:
 def serialize_record(user: dict) -> dict:
     user_id = str(user["_id"])
     details = employee_details_collection.find_one({"user_id": user_id})
+    details_payload = serialize_details(details)
+    # Preserve WFH eligibility for legacy accounts that already have WFH
+    # configuration but predate the working_category field.
+    if not details or not details.get("working_category"):
+        details_payload["working_category"] = (
+            "Work From Home"
+            if user.get("is_wfh_enabled") is True or user.get("wfh_permitted_from")
+            else "Work From Office"
+        )
 
     return {
         "user": serialize_user(user),
-        "details": serialize_details(details),
+        "details": details_payload,
     }
 
 
@@ -200,6 +211,7 @@ class EmployeeExtraDetailsPayload(BaseModel):
     blood_group: str = ""
     date_of_joining: date | None = None
     working_type: str = ""
+    working_category: str | None = None
     scheduled_work_start_time: str = ""
     scheduled_work_end_time: str = ""
     working_schedule_starting_date: date | None = None
@@ -220,6 +232,10 @@ class EmployeeExtraDetailsPayload(BaseModel):
     @model_validator(mode="after")
     def validate_work_schedule(self):
         self.working_type = (self.working_type or "").strip()
+        if self.working_category is not None:
+            self.working_category = self.working_category.strip()
+            if self.working_category not in {"Work From Office", "Work From Home", "Hybrid"}:
+                raise ValueError("Working Category must be Work From Office, Work From Home, or Hybrid.")
         if self.working_type and self.working_type not in {"Full Time", "Part Time"}:
             raise ValueError("Working Type must be Full Time or Part Time.")
         start = (self.scheduled_work_start_time or "").strip()
@@ -395,6 +411,8 @@ def save_employee_details(
     values.pop("working_schedule_starting_date", None)
     from app.working_details import record_schedule_change
     existing_details = employee_details_collection.find_one({"user_id": str(target_user["_id"])}) or {}
+    if values.get("working_category") is None:
+        values["working_category"] = existing_details.get("working_category") or "Work From Home"
     from app.attendance import company_today
 
     has_working_schedule = bool(

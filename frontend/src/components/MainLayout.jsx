@@ -13,6 +13,7 @@ const EmployeeDetails = lazy(() => import("../pages/EmployeeDetails"));
 const HolidayCalendarSetup = lazy(() => import("../pages/HolidayCalendarSetup"));
 const UserManagement = lazy(() => import("../pages/UserManagement"));
 const Attendance = lazy(() => import("../pages/Attendance"));
+const AttendanceRequestsPage = lazy(() => import("./AttendanceRequestsPage"));
 const EmployeeAttendance = lazy(() => import("../pages/EmployeeAttendance"));
 const WfhAttendance = lazy(() => import("../pages/WfhAttendance"));
 const WfhAdminSettings = lazy(() => import("../pages/WfhAdminSettings"));
@@ -58,42 +59,79 @@ function getUserId(user) {
  * =========================================================
  */
 
+const PAGE_PATHS = {
+  "dashboard": "/dashboard", "company-setup": "/company-setup", "holiday-calendar": "/holiday-calendar",
+  "employees": "/employees", "employee-salary-setup": "/employee-salary-setup", "payroll-dashboard": "/payroll-dashboard",
+  "monthly-payroll": "/monthly-payroll", "payslip-management": "/payslips", "employee-details": "/employees/details",
+  "users": "/users",
+  "my-attendance": "/attendance/my-attendance", "wfh-attendance": "/attendance/wfh-attendance", "wfh-settings": "/attendance/wfh-settings",
+  "user-attendance": "/attendance/employee-attendance", "essl-setup": "/attendance/essl-setup", "attendance": "/attendance/daily-attendance", "attendance-requests": "/attendance/attendance-requests", "leave": "/leave",
+  "notifications": "/notifications", "profile": "/profile", "change-password": "/change-password",
+  "team-members": "/team-members", "team-member-details": "/team-member-details", "403": "/403",
+};
+
+const LEAVE_TABS = new Set(["dashboard", "my-leave", "permissions", "weekly-off", "approvals", "history", "reports", "setup"]);
+const LEAVE_TAB_PATHS = {
+  dashboard: "dashboard", "my-leave": "my-leave", permissions: "permissions",
+  "weekly-off": "weekly-off", approvals: "approvals", history: "history",
+  reports: "reports", setup: "setup",
+};
+const PATH_PAGES = Object.fromEntries(Object.entries(PAGE_PATHS).map(([page, path]) => [path, page]));
+const ATTENDANCE_LEGACY_PATHS = {
+  "/attendance": "attendance", "/attendance-requests": "attendance-requests",
+  "/my-attendance": "my-attendance", "/wfh-attendance": "wfh-attendance",
+  "/wfh-settings": "wfh-settings", "/employee-attendance": "user-attendance",
+  "/essl-setup": "essl-setup",
+};
+const ATTENDANCE_ROUTE_PAGES = new Set([
+  "attendance", "attendance-requests", "my-attendance", "wfh-attendance",
+  "wfh-settings", "user-attendance", "essl-setup",
+]);
+
+function getLeaveTabFromLocation() {
+  const path = window.location.pathname.replace(/\/+$/, "");
+  const match = path.match(/\/leave(?:\/([^/]+))?$/i);
+  const legacyTab = new URLSearchParams(window.location.search).get("tab");
+  const candidate = match?.[1] || legacyTab || "dashboard";
+  return LEAVE_TABS.has(candidate) ? candidate : "dashboard";
+}
+
 function getInitialPage() {
-  const hash = window.location.hash
-    .replace("#", "")
-    .trim();
-
-  const allowedPages = new Set([
-    "dashboard",
-    "company-setup",
-    "holiday-calendar",
-    "employees",
-    "employee-salary-setup",
-    "payroll-dashboard",
-    "monthly-payroll",
-    "payslip-management",
-    "employee-details",
-    "users",
-    "attendance",
-    "my-attendance",
-    "wfh-attendance",
-    "wfh-settings",
-    "user-attendance",
-    "essl-setup",
-    "leave",
-    "notifications",
-    "profile",
-    "change-password",
-    "team-members",
-    "team-member-details",
-    "403",
-  ]);
-
-  if (!hash || !allowedPages.has(hash)) {
-    return "dashboard";
+  const path = window.location.pathname.replace(/\/+$/, "") || "/";
+  if (["/employees/details", "/team-member-details"].includes(path)) {
+    const params = new URLSearchParams(window.location.search);
+    const legacyEmployeeId = params.get("employee_id");
+    if (legacyEmployeeId) {
+      sessionStorage.setItem("hrms_selected_employee_user_id", legacyEmployeeId);
+      params.delete("employee_id");
+      const cleanUrl = `${path}${params.toString() ? `?${params}` : ""}`;
+      window.history.replaceState({ ...(window.history.state || {}), itemId: legacyEmployeeId }, "", cleanUrl);
+    }
   }
-
-  return hash;
+  if (ATTENDANCE_ROUTE_PAGES.has(PATH_PAGES[path])) return PATH_PAGES[path];
+  if (ATTENDANCE_LEGACY_PATHS[path]) {
+    const page = ATTENDANCE_LEGACY_PATHS[path];
+    window.history.replaceState({ ...(window.history.state || {}), page }, "", PAGE_PATHS[page]);
+    return page;
+  }
+  if (/\/leave(?:\/[^/]+)?$/i.test(path)) {
+    const tab = getLeaveTabFromLocation();
+    const canonical = `/leave/${LEAVE_TAB_PATHS[tab]}`;
+    if (window.location.pathname !== canonical || window.location.search) {
+      window.history.replaceState({ ...(window.history.state || {}), page: "leave", tab }, "", canonical);
+    }
+    return "leave";
+  }
+  if (window.location.hash) {
+    const legacy = window.location.hash.slice(1).split("?")[0];
+    if (PAGE_PATHS[legacy]) {
+      window.history.replaceState(window.history.state, "", `${PAGE_PATHS[legacy]}${window.location.search}`);
+      return legacy;
+    }
+  }
+  if (path === "/") return "dashboard";
+  if (path === "/employees/details") return "employee-details";
+  return PATH_PAGES[path] || "dashboard";
 }
 
 /*
@@ -158,6 +196,8 @@ function MainLayout({ session, onLogout }) {
    */
 
   const [isMobileSidebarOpen, setIsMobileSidebarOpen] = useState(false);
+  const [approvalIndicators, setApprovalIndicators] = useState({});
+  const [leaveTab, setLeaveTab] = useState(() => getLeaveTabFromLocation());
 
   const [activePage, setActivePage] = useState(() => {
     const initialPage = getInitialPage();
@@ -179,7 +219,7 @@ function MainLayout({ session, onLogout }) {
   const [
     selectedEmployeeUserId,
     setSelectedEmployeeUserId,
-  ] = useState(null);
+  ] = useState(() => sessionStorage.getItem("hrms_selected_employee_user_id") || null);
 
   /*
    * -------------------------------------------------------
@@ -242,11 +282,17 @@ function MainLayout({ session, onLogout }) {
    * =======================================================
    */
 
-  const updateHash = (page) => {
-    if (
-      window.location.hash !== `#${page}`
-    ) {
-      window.location.hash = page;
+  const updateHash = (page, itemId = null, replace = false) => {
+    const path = PAGE_PATHS[page] || PAGE_PATHS.dashboard;
+    if (itemId) sessionStorage.setItem("hrms_selected_employee_user_id", String(itemId));
+    else if (page !== "employee-details" && page !== "team-member-details") sessionStorage.removeItem("hrms_selected_employee_user_id");
+    const params = new URLSearchParams(window.location.search);
+    params.delete("employee_id");
+    const query = params.toString();
+    const url = `${path}${query ? `?${query}` : ""}`;
+    const method = replace ? "replaceState" : "pushState";
+    if (`${window.location.pathname}${window.location.search}` !== url) {
+      window.history[method]({ page, itemId: itemId || null }, "", url);
     }
   };
 
@@ -361,8 +407,10 @@ function MainLayout({ session, onLogout }) {
    */
 
   useEffect(() => {
-    const handleHashChange = () => {
+    const handleHistoryChange = () => {
       const page = getInitialPage();
+      const urlEmployeeId = window.history.state?.itemId || sessionStorage.getItem("hrms_selected_employee_user_id");
+      if (urlEmployeeId) setSelectedEmployeeUserId(urlEmployeeId);
 
       /*
        * If browser goes directly to:
@@ -374,9 +422,10 @@ function MainLayout({ session, onLogout }) {
        *
        * Go safely to Profile.
        */
+      const effectiveEmployeeId = urlEmployeeId || selectedEmployeeUserId;
       if (
         page === "employee-details" &&
-        !selectedEmployeeUserId
+        !effectiveEmployeeId
       ) {
         setEmployeeDetailsSource("profile");
         setEmployeeDetailsReadOnly(true);
@@ -393,7 +442,7 @@ function MainLayout({ session, onLogout }) {
        */
       if (
         page === "team-member-details" &&
-        !selectedEmployeeUserId
+        !effectiveEmployeeId
       ) {
         updateHash("team-members");
         setActivePage("team-members");
@@ -402,19 +451,11 @@ function MainLayout({ session, onLogout }) {
       }
 
       setActivePage(page);
+      if (page === "leave") setLeaveTab(getLeaveTabFromLocation());
     };
 
-    window.addEventListener(
-      "hashchange",
-      handleHashChange
-    );
-
-    return () => {
-      window.removeEventListener(
-        "hashchange",
-        handleHashChange
-      );
-    };
+    window.addEventListener("popstate", handleHistoryChange);
+    return () => window.removeEventListener("popstate", handleHistoryChange);
   }, [selectedEmployeeUserId]);
 
   /*
@@ -427,6 +468,22 @@ function MainLayout({ session, onLogout }) {
     page,
     itemId = null
   ) => {
+    if (typeof page === "string" && page.startsWith("leave-")) {
+      if (!canAccessLeave) {
+        updateHash("403");
+        setActivePage("403");
+        return;
+      }
+      const nextTab = page.slice("leave-".length);
+      const safeTab = LEAVE_TABS.has(nextTab) ? nextTab : "dashboard";
+      const url = `/leave/${LEAVE_TAB_PATHS[safeTab]}`;
+      setLeaveTab(safeTab);
+      if (`${window.location.pathname}${window.location.search}` !== url) {
+        window.history.pushState({ page: "leave", tab: safeTab }, "", url);
+      }
+      setActivePage("leave");
+      return;
+    }
     /*
      * =====================================================
      * TEAM MEMBERS
@@ -478,7 +535,7 @@ function MainLayout({ session, onLogout }) {
 
       setSelectedEmployeeUserId(itemId);
 
-      updateHash("team-member-details");
+      updateHash("team-member-details", itemId);
       setActivePage("team-member-details");
 
       return;
@@ -527,7 +584,7 @@ function MainLayout({ session, onLogout }) {
       setEmployeeDetailsSource("profile");
       setEmployeeDetailsReadOnly(true);
 
-      updateHash("employee-details");
+      updateHash("employee-details", itemId);
       setActivePage("employee-details");
 
       return;
@@ -589,6 +646,17 @@ function MainLayout({ session, onLogout }) {
      * ATTENDANCE
      * =====================================================
      */
+
+    if (page === "attendance-requests") {
+      if (!(isReportingManager || currentUserRole === "hr manager" || ["hr admin", "administrator", "line manager", "hod", "head of department"].includes(currentUserRole))) {
+        updateHash("403");
+        setActivePage("403");
+        return;
+      }
+      updateHash(page);
+      setActivePage(page);
+      return;
+    }
 
     if (page === "attendance") {
       if (!canAccessAttendance) {
@@ -682,7 +750,8 @@ function MainLayout({ session, onLogout }) {
         return;
       }
 
-      updateHash("leave");
+      setLeaveTab("dashboard");
+      window.history.pushState({ page: "leave", tab: "dashboard" }, "", PAGE_PATHS.leave);
       setActivePage("leave");
 
       return;
@@ -801,7 +870,7 @@ function MainLayout({ session, onLogout }) {
      */
     setEmployeeDetailsReadOnly(false);
 
-    updateHash("employee-details");
+    updateHash("employee-details", userId);
     setActivePage("employee-details");
   };
 
@@ -846,7 +915,7 @@ function MainLayout({ session, onLogout }) {
      */
     setEmployeeDetailsReadOnly(true);
 
-    updateHash("employee-details");
+    updateHash("employee-details", profileUserId);
     setActivePage("employee-details");
   };
 
@@ -986,6 +1055,7 @@ function MainLayout({ session, onLogout }) {
           user={currentUser}
           session={session}
           onNavigate={handleNavigate}
+          initialTab={leaveTab}
         />
       );
     }
@@ -1190,6 +1260,11 @@ function MainLayout({ session, onLogout }) {
      * =====================================================
      */
 
+    if (activePage === "attendance-requests") {
+      if (!(isReportingManager || currentUserRole === "hr manager" || ["hr admin", "administrator", "line manager", "hod", "head of department"].includes(currentUserRole))) return <AccessDenied onNavigate={handleNavigate} />;
+      return <div className="container-fluid py-3"><AttendanceRequestsPage /></div>;
+    }
+
     if (
       activePage ===
       "attendance"
@@ -1212,6 +1287,7 @@ function MainLayout({ session, onLogout }) {
         <EmployeeAttendance
           session={session}
           onNavigate={handleNavigate}
+          isReportingManager={isReportingManager}
         />
       );
     }
@@ -1481,6 +1557,7 @@ function MainLayout({ session, onLogout }) {
       )}
       <Sidebar
         activePage={activePage}
+        activeLeaveTab={leaveTab}
         isMobileOpen={isMobileSidebarOpen}
         onNavigate={(page, itemId) => {
           handleNavigate(page, itemId);
@@ -1494,23 +1571,28 @@ function MainLayout({ session, onLogout }) {
           canManageAttendance
         }
         canAccessAttendance={canAccessAttendance}
+        canAccessAttendanceApprovals={isReportingManager || currentUserRole === "hr manager" || ["line manager", "hod", "head of department"].includes(currentUserRole)}
         canAccessLeave={
           canAccessLeave
         }
+        canAccessLeaveApprovals={isReportingManager || currentUserRole === "hr manager" || ["line manager", "hod", "head of department", "hr admin", "administrator"].includes(currentUserRole)}
         canManageEmployeeMaster={
           canManageEmployeeMaster
         }
+        approvalIndicators={approvalIndicators}
       />
 
       <div className="main-area">
         <Header
           activePage={activePage}
+          activeLeaveTab={leaveTab}
           user={currentUser}
           session={session}
           onLogout={onLogout}
           onNavigate={handleNavigate}
           onToggleSidebar={() => setIsMobileSidebarOpen((open) => !open)}
           isMobileSidebarOpen={isMobileSidebarOpen}
+          onApprovalIndicatorsChange={setApprovalIndicators}
         />
 
         <main className="main-content">

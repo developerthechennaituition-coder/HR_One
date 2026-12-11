@@ -10,6 +10,7 @@ import {
   deleteNotification,
   getNotificationLookups,
   getNotifications,
+  getLeaveNotifications,
   holdNotification,
   markLeaveNotificationRead,
   resumeNotification,
@@ -19,6 +20,13 @@ import {
   unstarNotification,
   updateNotification,
 } from "../services/notificationApi";
+
+
+
+function displayNotificationMessage(value) {
+  if (value == null) return "";
+  return String(value).replace(/\\r\\n/g, "\n").replace(/\\n/g, "\n");
+}
 
 const emptyForm = {
   title: "",
@@ -39,20 +47,33 @@ function NotificationManagement({ user = {}, onNavigate }) {
   const [lookups, setLookups] = useState({ roles: [], departments: [], employees: [], reporting_managers: [] });
   const [form, setForm] = useState(emptyForm);
   const [editingId, setEditingId] = useState("");
+  const [showCreateModal, setShowCreateModal] = useState(false);
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState("");
   const [success, setSuccess] = useState("");
   const [dateFilter, setDateFilter] = useState("");
   const [starFilter, setStarFilter] = useState("all");
+  const [readFilter, setReadFilter] = useState("all");
+  const [notificationCategory, setNotificationCategory] = useState("normal");
+  const [normalUnreadCount, setNormalUnreadCount] = useState(0);
+  const [leaveUnreadCount, setLeaveUnreadCount] = useState(0);
 
   const canManage = ["hr admin", "hr manager", "hod"].includes(
     String(user?.role || "").trim().toLowerCase(),
   );
 
   const refresh = async () => {
-    const data = await getNotifications();
-    setNotifications(Array.isArray(data) ? data : data?.notifications || []);
+    const [data, leaveData] = await Promise.all([getNotifications(), getLeaveNotifications()]);
+    const normal = (Array.isArray(data) ? data : data?.notifications || []).map((item) => ({
+      ...item,
+      notification_kind: item.notification_kind === "leave" ? "leave" : "normal",
+    }));
+    const leaves = leaveData.map(item => ({ ...item, id: item.leave_notification_id, notification_id: item.leave_notification_id, notification_kind: "leave", is_recipient: true, is_read: Boolean(item.is_read), can_edit: false, created_by_name: item.employee_name || item.created_by_name || "Leave Management" }));
+    setNotifications([...normal, ...leaves].sort((a,b) => new Date(b.created_at || 0) - new Date(a.created_at || 0)));
+    const combined = [...normal, ...leaves];
+    setNormalUnreadCount(combined.filter(item => item.notification_kind !== "leave" && !item.is_read && !item.is_acknowledged).length);
+    setLeaveUnreadCount(combined.filter(item => item.notification_kind === "leave" && !item.is_read).length);
   };
 
   useEffect(() => {
@@ -61,9 +82,17 @@ function NotificationManagement({ user = {}, onNavigate }) {
       setLoading(true);
       setError("");
       try {
-        const data = await getNotifications();
+        const [data, leaveData] = await Promise.all([getNotifications(), getLeaveNotifications()]);
         if (cancelled) return;
-        setNotifications(Array.isArray(data) ? data : data?.notifications || []);
+        const normal = (Array.isArray(data) ? data : data?.notifications || []).map((item) => ({
+          ...item,
+          notification_kind: item.notification_kind === "leave" ? "leave" : "normal",
+        }));
+        const leaves = leaveData.map(item => ({ ...item, id: item.leave_notification_id, notification_id: item.leave_notification_id, notification_kind: "leave", is_recipient: true, is_read: Boolean(item.is_read), can_edit: false, created_by_name: item.employee_name || item.created_by_name || "Leave Management" }));
+        setNotifications([...normal, ...leaves].sort((a,b) => new Date(b.created_at || 0) - new Date(a.created_at || 0)));
+        const combined = [...normal, ...leaves];
+        setNormalUnreadCount(combined.filter(item => item.notification_kind !== "leave" && !item.is_read && !item.is_acknowledged).length);
+        setLeaveUnreadCount(combined.filter(item => item.notification_kind === "leave" && !item.is_read).length);
         if (canManage) {
           setLookups(await getNotificationLookups());
         }
@@ -88,7 +117,9 @@ function NotificationManagement({ user = {}, onNavigate }) {
       new Intl.DateTimeFormat("en-CA", { timeZone: getOrganizationTimezone() }).format(created) === dateFilter);
     const starredMatches = starFilter === "all" ||
       (starFilter === "starred" ? Boolean(item.is_starred) : !item.is_starred);
-    return dateMatches && starredMatches;
+    const readMatches = readFilter === "all" || (readFilter === "read" ? Boolean(item.is_read) : !item.is_read);
+    const categoryMatches = notificationCategory === "all" || (notificationCategory === "leave" ? item.notification_kind === "leave" : item.notification_kind !== "leave");
+    return dateMatches && starredMatches && readMatches && categoryMatches;
   });
 
   const updateForm = (event) => {
@@ -115,6 +146,7 @@ function NotificationManagement({ user = {}, onNavigate }) {
   const resetForm = () => {
     setForm(emptyForm);
     setEditingId("");
+    setShowCreateModal(false);
     setError("");
     setSuccess("");
   };
@@ -202,7 +234,7 @@ function NotificationManagement({ user = {}, onNavigate }) {
     });
     setError("");
     setSuccess("");
-    window.scrollTo({ top: 0, behavior: "smooth" });
+    setShowCreateModal(true);
   };
 
   const mutateNotification = async (operation, item) => {
@@ -271,20 +303,28 @@ function NotificationManagement({ user = {}, onNavigate }) {
           <h2 className="mb-1">Notifications</h2>
           <p className="text-muted mb-0">Company updates and leave activity for your account.</p>
         </div>
-        <button type="button" className="btn btn-outline-secondary" onClick={() => onNavigate?.("dashboard")}>
-          <i className="bi bi-arrow-left me-1" /> Back
-        </button>
+        <div className="d-flex flex-wrap gap-2">
+          {canManage && <button type="button" className="btn btn-primary" onClick={() => { resetForm(); setShowCreateModal(true); }}>
+            <i className="bi bi-plus-lg me-1" /> Create Notification
+          </button>}
+          <button type="button" className="btn btn-outline-secondary" onClick={() => onNavigate?.("dashboard")}>
+            <i className="bi bi-arrow-left me-1" /> Back
+          </button>
+        </div>
       </div>
 
       {error && <div className="alert alert-danger" role="alert">{error}</div>}
       {success && <div className="alert alert-success" role="status">{success}</div>}
 
-      {canManage && (
-        <div className="card border-0 shadow-sm mb-4">
-          <div className="card-header bg-white">
-            <h5 className="mb-0">{editingId ? "Edit Notification" : "Create Notification"}</h5>
-          </div>
-          <div className="card-body">
+      {canManage && showCreateModal && (
+        <div className="modal d-block" role="dialog" aria-modal="true" aria-labelledby="notification-editor-title" style={{ backgroundColor: "rgba(0,0,0,.5)" }}>
+          <div className="modal-dialog modal-lg modal-dialog-centered modal-dialog-scrollable modal-fullscreen-sm-down">
+            <div className="modal-content">
+              <div className="modal-header">
+                <h5 className="modal-title" id="notification-editor-title">{editingId ? "Edit Notification" : "Create Notification"}</h5>
+                <button type="button" className="btn-close" aria-label="Close" onClick={resetForm} disabled={saving} />
+              </div>
+              <div className="modal-body">
             <div className="row g-3">
               <div className="col-lg-6">
                 <label className="form-label" htmlFor="notification-title">Title</label>
@@ -350,8 +390,10 @@ function NotificationManagement({ user = {}, onNavigate }) {
                 </button>
                 {editingId && <button type="button" className="btn btn-outline-secondary" onClick={resetForm} disabled={saving}>Cancel</button>}
               </div>
+              </div>
             </div>
           </div>
+        </div>
         </div>
       )}
 
@@ -363,6 +405,10 @@ function NotificationManagement({ user = {}, onNavigate }) {
           </button>
         </div>
         <div className="card-body border-bottom">
+          <div className="d-flex justify-content-end gap-2 mb-3" aria-label="Notification categories">
+            <button type="button" className={`btn btn-sm ${notificationCategory === "normal" ? "btn-primary" : "btn-outline-primary"}`} onClick={() => setNotificationCategory("normal")} title="Company and HR updates"><i className="bi bi-bell me-1" />Company &amp; HR Updates <span className="badge bg-light text-dark ms-1">{normalUnreadCount}</span></button>
+            <button type="button" className={`btn btn-sm ${notificationCategory === "leave" ? "btn-primary" : "btn-outline-primary"}`} onClick={() => setNotificationCategory("leave")} title="Leave and absence updates"><i className="bi bi-calendar-check me-1" />Leave &amp; Absence Updates <span className="badge bg-light text-dark ms-1">{leaveUnreadCount}</span></button>
+          </div>
           <div className="row g-2 align-items-end">
             <div className="col-sm-6 col-lg-3">
               <label className="form-label" htmlFor="notification-date-filter">Notification date</label>
@@ -376,9 +422,17 @@ function NotificationManagement({ user = {}, onNavigate }) {
                 <option value="unstarred">Unstarred</option>
               </select>
             </div>
+            <div className="col-sm-6 col-lg-3">
+              <label className="form-label" htmlFor="notification-read-filter">Read status</label>
+              <select id="notification-read-filter" className="form-select" value={readFilter} onChange={(event) => setReadFilter(event.target.value)}>
+                <option value="all">All notifications</option>
+                <option value="unread">Unread</option>
+                <option value="read">Read</option>
+              </select>
+            </div>
           </div>
         </div>
-        <div className="list-group list-group-flush">
+        <div className="list-group list-group-flush" style={{ maxHeight: "min(65vh, 680px)", overflowY: "auto", overscrollBehavior: "contain" }}>
           {loading ? (
             <div className="text-center py-5"><span className="spinner-border spinner-border-sm me-2" />Loading notifications...</div>
           ) : filteredNotifications.length === 0 ? (
@@ -392,10 +446,14 @@ function NotificationManagement({ user = {}, onNavigate }) {
             return (
               <div className="list-group-item py-3" key={`${item.notification_kind || "common"}-${item.id}`}>
                 <div className="d-flex align-items-start gap-3">
-                  {canActOnInbox && (
-                    <button type="button" className="btn btn-link p-0 text-warning" aria-label={item.is_starred ? "Unstar notification" : "Star notification"} title={item.is_starred ? "Unstar" : "Star"} onClick={() => toggleStar(item)}>
-                      <i className={`bi ${item.is_starred ? "bi-star-fill" : "bi-star"} fs-5`} />
+                  {canActOnInbox ? (
+                    <button type="button" className="btn btn-link p-0 text-warning flex-shrink-0" aria-label={item.is_starred ? "Unpin notification" : "Pin notification"} title={item.is_starred ? "Unpin" : "Pin"} onClick={() => toggleStar(item)}>
+                      <i className={`bi ${item.is_starred ? "bi-pin-angle-fill" : "bi-pin-angle"} fs-5`} />
                     </button>
+                  ) : (
+                    <span className="text-muted flex-shrink-0" title={item.is_starred ? "Pinned notification" : "Notification"} aria-hidden="true">
+                      <i className={`bi ${item.is_starred ? "bi-pin-angle-fill" : "bi-pin-angle"} fs-5`} />
+                    </span>
                   )}
                   <div className="flex-grow-1">
                     <div className="d-flex flex-wrap justify-content-between gap-2">
@@ -407,7 +465,7 @@ function NotificationManagement({ user = {}, onNavigate }) {
                       </div>
                       <small className="text-muted">{formatDate(item.created_at)}</small>
                     </div>
-                    <p className="mb-0 mt-2">{item.message}</p>
+                    <p className="mb-0 mt-2 notification-message-text">{displayNotificationMessage(item.message)}</p>
                     <div className="d-flex flex-wrap justify-content-end gap-2 mt-3">
                       {canActOnInbox && !item.is_read && (
                         <button type="button" className="btn btn-sm btn-outline-success" title="Mark as read" aria-label="Mark as read" onClick={() => markRead(item)}>
