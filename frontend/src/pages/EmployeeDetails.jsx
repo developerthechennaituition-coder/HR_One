@@ -2,6 +2,7 @@ import { getOrganizationTimezone } from "../services/organizationTime.js";
 import { HRONE_API_BASE } from "../config/api.js";
 import { parseInstant } from "../services/attendanceHistoryFormat.js";
 import { useEffect, useMemo, useState } from "react";
+import EmployeeDocumentsPanel from "../components/documents/EmployeeDocumentsPanel.jsx";
 
 const API_BASE_URL = HRONE_API_BASE;
 
@@ -2222,6 +2223,22 @@ export default function EmployeeDetails({
 
         </div>
       </section>
+
+      {/* =====================================================
+          DOCUMENTS (HR Admin only)
+      ===================================================== */}
+
+      {canAssignApprovers && employeeId && (
+        <section className="employee-details-section" id="employee-documents">
+          <div className="employee-details-section-header">
+            <div>
+              <h3>Documents</h3>
+              <p>ID proofs, education certificates and experience letters. Verify uploads or add copies on the employee's behalf.</p>
+            </div>
+          </div>
+          <EmployeeDocumentsPanel userId={String(employeeId)} isHrAdmin />
+        </section>
+      )}
 
       {/* =====================================================
           READ ONLY NOTE

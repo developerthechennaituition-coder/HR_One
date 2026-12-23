@@ -32,6 +32,9 @@ from app.time_adjustments import router as time_adjustments_router
 from app.weekly_off_selection import router as weekly_off_selection_router
 from app.weekly_off_birthday import router as weekly_off_birthday_router, run_birthday_notification_sweep, ensure_feature_indexes
 from app.pip import router as pip_router, ensure_pip_indexes, send_pip_reminders
+from app.employee_documents import (
+    router as employee_documents_router, ensure_employee_document_indexes, import_preboarding_documents,
+)
 
 # Notification
 from app.notifications import (
@@ -120,6 +123,14 @@ def start_wfh_absence_scheduler() -> None:
     ensure_session_indexes()
     ensure_feature_indexes()
     ensure_pip_indexes()
+    ensure_employee_document_indexes()
+    try:
+        # Copy joining documents of already-converted employees; runs once per file.
+        imported = import_preboarding_documents()
+        if imported:
+            logger.info("Imported %s pre-boarding documents into employee records", imported)
+    except Exception:  # noqa: BLE001 - never block startup on the backfill
+        logger.exception("Importing pre-boarding documents failed")
     if _wfh_absence_scheduler_thread and _wfh_absence_scheduler_thread.is_alive():
         return
     # The sweep uses an atomic upsert protected by the unique
@@ -209,6 +220,7 @@ app.include_router(leave_router)
 app.include_router(payroll_router)
 app.include_router(core_router)
 app.include_router(pip_router)
+app.include_router(employee_documents_router)
 # --- x ---
 
 app.add_middleware(

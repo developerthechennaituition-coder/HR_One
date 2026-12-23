@@ -29,6 +29,7 @@ const Dashboard = lazy(() => import("../pages/Dashboard"));
 const TeamMembers = lazy(() => import("../pages/TeamMembers"));
 const TeamMemberDetails = lazy(() => import("../pages/TeamMemberDetails"));
 const PerformancePlans = lazy(() => import("../pages/PerformancePlans"));
+const MyDocuments = lazy(() => import("../pages/MyDocuments"));
 
 import { canManageUsers } from "../auth";
 
@@ -70,6 +71,7 @@ const PAGE_PATHS = {
   "notifications": "/notifications", "profile": "/profile", "change-password": "/change-password",
   "team-members": "/team-members", "team-member-details": "/team-member-details", "403": "/403",
   "performance-plans": "/performance-plans",
+  "documents": "/documents",
 };
 
 const LEAVE_TABS = new Set(["dashboard", "my-leave", "permissions", "weekly-off", "approvals", "history", "reports", "setup"]);
@@ -833,6 +835,7 @@ function MainLayout({ session, onLogout }) {
       "notifications": true,
       "dashboard": true,
       "performance-plans": true,
+      "documents": true,
       "403": true,
     };
 
@@ -1550,6 +1553,10 @@ function MainLayout({ session, onLogout }) {
 
     if (activePage === "performance-plans") {
       return <PerformancePlans />;
+    }
+
+    if (activePage === "documents") {
+      return <MyDocuments onOpenEmployee={canManageEmployeeMaster ? openEmployeeDetails : undefined} />;
     }
 
     /*

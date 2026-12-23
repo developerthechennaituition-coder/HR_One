@@ -467,6 +467,11 @@ function NotificationManagement({ user = {}, onNavigate }) {
                     </div>
                     <p className="mb-0 mt-2 notification-message-text">{displayNotificationMessage(item.message)}</p>
                     <div className="d-flex flex-wrap justify-content-end gap-2 mt-3">
+                      {item.action_url === "/documents" && (
+                        <button type="button" className="btn btn-sm btn-primary me-auto" onClick={() => { if (canActOnInbox && !item.is_read) markRead(item); onNavigate?.("documents"); }}>
+                          <i className="bi bi-folder2-open me-1" /> Open Documents
+                        </button>
+                      )}
                       {canActOnInbox && !item.is_read && (
                         <button type="button" className="btn btn-sm btn-outline-success" title="Mark as read" aria-label="Mark as read" onClick={() => markRead(item)}>
                           <i className="bi bi-check-lg me-1" /> Mark read

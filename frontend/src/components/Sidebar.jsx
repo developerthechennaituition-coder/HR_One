@@ -11,6 +11,7 @@ const PAGE_URLS = {
   "leave-approvals": "/leave/approvals", "leave-history": "/leave/history",
   "leave-reports": "/leave/reports", "leave-setup": "/leave/setup",
   "performance-plans": "/performance-plans",
+  documents: "/documents",
 };
 const PAYROLL_PAGES = [
   ["payroll-dashboard", "Payroll Dashboard", "speedometer2"],
@@ -152,6 +153,7 @@ function Sidebar({
           </div>}
         </div>}
         {showPerformancePlans && item("performance-plans", "Performance Plans", "graph-up-arrow")}
+        {item("documents", isHrAdmin ? "Documents" : "My Documents", "folder2-open")}
         <div className="sidebar-group sidebar-payroll-group">
           {isHrAdmin ? (
             <>
