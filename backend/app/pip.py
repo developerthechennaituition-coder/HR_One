@@ -286,6 +286,17 @@ def _event(action: str, actor: dict[str, Any] | None, comment: str | None = None
     }
 
 
+def _utc(value: Any) -> Any:
+    """MongoDB returns naive UTC datetimes; mark them as UTC (recursively) before they leave the API."""
+    if isinstance(value, datetime):
+        return value if value.tzinfo else value.replace(tzinfo=timezone.utc)
+    if isinstance(value, dict):
+        return {key: _utc(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_utc(item) for item in value]
+    return value
+
+
 def _goals(payload_goals: list[GoalPayload]) -> list[dict[str, Any]]:
     return [{"goal_id": uuid4().hex[:12], **goal.model_dump()} for goal in payload_goals]
 
@@ -318,8 +329,11 @@ def _department(user: dict[str, Any]) -> str:
 
 ATTENDANCE_BUCKETS = {
     "present": "present", "half-day present": "half_day", "absent": "absent",
-    "leave": "leave", "medical leave": "leave", "attendance issue": "attendance_issue",
-    "not marked": "not_marked", "weekly off": "non_working", "holiday": "non_working",
+    # A Permission is a short absence inside a working day: the employee attended.
+    "permission": "present",
+    "leave": "leave", "medical leave": "leave", "casual leave (cl)": "leave", "medical leave (ml)": "leave",
+    "attendance issue": "attendance_issue", "not marked": "not_marked",
+    "weekly off": "non_working", "holiday": "non_working", "not applicable": "non_working",
 }
 
 
@@ -395,22 +409,31 @@ def _can_initiate_for(actor: dict[str, Any], employee: dict[str, Any]) -> bool:
 
 def _viewer_roles(plan: dict[str, Any], user_id: str) -> set[str]:
     roles = set()
-    if plan.get("employee_id") == user_id and plan.get("status") in EMPLOYEE_VISIBLE_STATUSES:
-        roles.add("employee")
-    if plan.get("initiator_id") == user_id:
-        roles.add("initiator")
+    if plan.get("employee_id") == user_id:
+        # The employee never holds a managing role on their own plan, whatever the stored ids say.
+        if plan.get("status") in EMPLOYEE_VISIBLE_STATUSES:
+            roles.add("employee")
+        return roles
     if plan.get("manager_id") == user_id:
         roles.add("manager")
     if plan.get("hr_admin_id") == user_id:
         roles.add("hr_admin")
     if plan.get("hod_id") == user_id:
         roles.add("hod")
+    # Fix 6: once a plan is issued, the person who started it keeps access only while they
+    # still manage it; before that they need it to edit or withdraw.
+    if plan.get("initiator_id") == user_id and (
+        plan.get("status") in (PENDING_HR_REVIEW, CHANGES_REQUESTED) or roles & {"manager", "hr_admin"}
+    ):
+        roles.add("initiator")
     return roles
 
 
 def _load(plan_id: str, actor: dict[str, Any]) -> tuple[dict[str, Any], set[str]]:
     if not ObjectId.is_valid(plan_id):
         raise HTTPException(status_code=404, detail="Performance plan not found")
+    # Every action sees current assignments and acknowledgement status.
+    _refresh()
     plan = pip_collection.find_one({"_id": ObjectId(plan_id)})
     roles = _viewer_roles(plan, _uid(actor)) if plan else set()
     # Not found and not allowed look the same, so a plan's existence stays private.
@@ -424,16 +447,76 @@ def _require(roles: set[str], *allowed: str, detail: str) -> None:
         raise HTTPException(status_code=403, detail=detail)
 
 
-def _transition(plan: dict[str, Any], from_statuses: tuple[str, ...], update: dict[str, Any]) -> dict[str, Any]:
+def _transition(plan: dict[str, Any], from_statuses: tuple[str, ...], update: dict[str, Any],
+                extra_filter: dict[str, Any] | None = None) -> dict[str, Any]:
     """Apply an update only if the plan is still in an expected status."""
     result = pip_collection.find_one_and_update(
-        {"_id": plan["_id"], "status": {"$in": list(from_statuses)}},
+        {"_id": plan["_id"], "status": {"$in": list(from_statuses)}, **(extra_filter or {})},
         update,
         return_document=ReturnDocument.AFTER,
     )
     if not result:
         raise HTTPException(status_code=409, detail="This performance plan was changed by someone else. Refresh and try again.")
     return result
+
+
+def _valid_assignee(user_id: str | None, employee_id: str, role: str | None = None) -> str | None:
+    user = _user(user_id)
+    if not user or not user.get("is_active") or _uid(user) == employee_id:
+        return None
+    if role and _role(user) != role:
+        return None
+    return _uid(user)
+
+
+def sync_open_plan_assignments() -> int:
+    """Move open plans to the employee's current HR Admin, HOD and Reporting Manager.
+
+    Plans store who manages them; without this a reassigned HR Admin could not act on an
+    open plan and the previous one would keep access to it. Closed plans keep their record.
+    """
+    changed = 0
+    for plan in pip_collection.find({"open_for": {"$type": "string"}}, {"history": 0, "check_ins": 0}):
+        employee = _user(plan["employee_id"])
+        if not employee:
+            continue
+        employee_id = plan["employee_id"]
+        updates: dict[str, Any] = {}
+        # Keep the current HR Admin if the employee has none (someone must be able to close the plan).
+        hr_admin_id = _valid_assignee(employee.get("hr_admin_id"), employee_id, HR_ADMIN_ROLE)
+        if hr_admin_id and hr_admin_id != plan.get("hr_admin_id"):
+            updates["hr_admin_id"] = hr_admin_id
+        hod_id = _valid_assignee(employee.get("hod_id"), employee_id)
+        if hod_id != plan.get("hod_id"):
+            updates["hod_id"] = hod_id
+        current_rm = _valid_assignee(_stored_reporting_manager_id(employee), employee_id)
+        if "reporting_manager_snapshot" not in plan:
+            updates["reporting_manager_snapshot"] = current_rm
+        elif current_rm != plan.get("reporting_manager_snapshot"):
+            # The employee moved to another Reporting Manager: the new one manages the plan.
+            updates["reporting_manager_snapshot"] = current_rm
+            if current_rm:
+                updates["manager_id"] = current_rm
+        if not updates:
+            continue
+        visible = {key: value for key, value in updates.items() if key != "reporting_manager_snapshot"}
+        update: dict[str, Any] = {"$set": {**updates, "updated_at": company_now()}}
+        if visible:
+            update["$push"] = {"history": _event("reassigned", None, "Assignments updated to match the employee's record", **visible)}
+        result = pip_collection.find_one_and_update(
+            {"_id": plan["_id"], "open_for": {"$type": "string"}}, update, return_document=ReturnDocument.AFTER,
+        )
+        if result and visible:
+            changed += 1
+            _notify(result, "reassigned", "Performance Improvement Plan assigned to you",
+                    f"{result['pip_id']} is now assigned to you after a change in the employee's assignments.",
+                    [visible.get("hr_admin_id"), visible.get("manager_id")])
+    return changed
+
+
+def _refresh() -> None:
+    sync_open_plan_assignments()
+    sweep_unacknowledged_plans()
 
 
 def sweep_unacknowledged_plans() -> int:
@@ -520,7 +603,7 @@ def _serialize(plan: dict[str, Any], roles: set[str], people: dict[str, dict[str
         "viewer_roles": sorted(roles),
     }
     if not detail:
-        return data
+        return _utc(data)
 
     status = plan["status"]
     manages = bool(roles & {"manager", "hr_admin"})
@@ -544,7 +627,7 @@ def _serialize(plan: dict[str, Any], roles: set[str], people: dict[str, dict[str
             "can_edit": "initiator" in roles and status == CHANGES_REQUESTED,
             "can_withdraw": "initiator" in roles and status in (PENDING_HR_REVIEW, CHANGES_REQUESTED),
             "can_review": "hr_admin" in roles and status == PENDING_HR_REVIEW,
-            "can_acknowledge": "employee" in roles and status == ACTIVE
+            "can_acknowledge": "employee" in roles and status in (ACTIVE, PENDING_FINAL_REVIEW)
                 and (plan.get("acknowledgement") or {}).get("status") != "acknowledged",
             "can_check_in": manages and status in CHECK_IN_STATUSES,
             "can_respond": "employee" in roles and status in (ACTIVE, PENDING_FINAL_REVIEW),
@@ -555,7 +638,7 @@ def _serialize(plan: dict[str, Any], roles: set[str], people: dict[str, dict[str
             "can_download_pdf": status in (ACTIVE, PENDING_FINAL_REVIEW, CLOSED),
         },
     })
-    return data
+    return _utc(data)
 
 
 # ============================================================
@@ -567,7 +650,8 @@ def pip_context(authorization: str | None = Header(default=None)):
     """What the signed-in user can do with PIPs, for the frontend tabs."""
     actor = _current_user(authorization)
     actor_id = _uid(actor)
-    eligible_ids = _team_ids(actor_id)
+    # Candidates from either manager field, kept only if the authoritative chain check agrees.
+    eligible_ids = {member_id for member_id in _team_ids(actor_id) if _team_member_for_manager(actor, member_id)}
     if _role(actor) == HR_ADMIN_ROLE:
         eligible_ids |= {
             str(item["_id"]) for item in users_collection.find({"hr_admin_id": actor_id, "is_active": True}, {"_id": 1})
@@ -605,7 +689,7 @@ def list_pips(
     authorization: str | None = Header(default=None),
 ):
     actor = _current_user(authorization)
-    sweep_unacknowledged_plans()
+    _refresh()
     actor_id = _uid(actor)
     if scope == "my":
         query: dict[str, Any] = {"employee_id": actor_id, "status": {"$in": list(EMPLOYEE_VISIBLE_STATUSES)}}
@@ -618,10 +702,11 @@ def list_pips(
             return {"items": []}
         query = {"$and": [query, {"status": status}]}
     people: dict[str, dict[str, Any]] = {}
-    items = [
-        _serialize(plan, _viewer_roles(plan, actor_id), people, detail=False)
-        for plan in pip_collection.find(query, {"history": 0}).sort("created_at", -1).limit(500)
-    ]
+    items = []
+    for plan in pip_collection.find(query, {"history": 0}).sort("created_at", -1).limit(500):
+        roles = _viewer_roles(plan, actor_id)
+        if roles:
+            items.append(_serialize(plan, roles, people, detail=False))
     return {"items": items}
 
 
@@ -653,7 +738,7 @@ def pip_dashboard(authorization: str | None = Header(default=None)):
     """Summary for the HR Admin / HOD of the plans assigned to them."""
     actor = _current_user(authorization)
     actor_id = _uid(actor)
-    sweep_unacknowledged_plans()
+    _refresh()
     plans = list(pip_collection.find({"$or": [{"hr_admin_id": actor_id}, {"hod_id": actor_id}]}, {"history": 0}))
     if not plans and _role(actor) != HR_ADMIN_ROLE:
         raise HTTPException(status_code=403, detail="Only the assigned HR Admin or HOD can view the PIP dashboard")
@@ -700,7 +785,7 @@ def pip_dashboard(authorization: str | None = Header(default=None)):
 @router.get("/{plan_id}")
 def get_pip(plan_id: str, authorization: str | None = Header(default=None)):
     actor = _current_user(authorization)
-    sweep_unacknowledged_plans()
+    _refresh()
     plan, roles = _load(plan_id, actor)
     return _serialize(plan, roles)
 
@@ -715,7 +800,7 @@ def create_pip(payload: PipCreatePayload, authorization: str | None = Header(def
         raise HTTPException(status_code=403, detail="Only the employee's Reporting Manager or assigned HR Admin can start a Performance Improvement Plan")
 
     hr_admin_id = str(employee.get("hr_admin_id") or "")
-    hr_admin = _user(hr_admin_id)
+    hr_admin = _user(hr_admin_id) if hr_admin_id != _uid(employee) else None
     if not hr_admin or not hr_admin.get("is_active") or _role(hr_admin) != HR_ADMIN_ROLE:
         raise HTTPException(status_code=400, detail="Assign an active HR Admin to this employee before starting a Performance Improvement Plan")
 
@@ -723,10 +808,10 @@ def create_pip(payload: PipCreatePayload, authorization: str | None = Header(def
     employee_id = _uid(employee)
     self_approved = actor_id == hr_admin_id
     if self_approved:
-        manager_id = _stored_reporting_manager_id(employee) or None
+        manager_id = _valid_assignee(_stored_reporting_manager_id(employee), employee_id)
     else:
         manager_id = actor_id
-    hod_id = str(employee.get("hod_id") or "") or None
+    hod_id = _valid_assignee(employee.get("hod_id"), employee_id)
 
     now = company_now()
     evidence: dict[str, Any] = {}
@@ -742,6 +827,7 @@ def create_pip(payload: PipCreatePayload, authorization: str | None = Header(def
         "hr_admin_id": hr_admin_id,
         "hod_id": hod_id,
         "department": _department(employee),
+        "reporting_manager_snapshot": _valid_assignee(_stored_reporting_manager_id(employee), employee_id),
         "reason": payload.reason,
         "support": payload.support,
         "duration_days": payload.duration_days,
@@ -861,7 +947,7 @@ def acknowledge_pip(plan_id: str, payload: CommentPayload, authorization: str | 
         raise HTTPException(status_code=409, detail="You have already acknowledged this plan")
     now = company_now()
     comment = (payload.comment or "").strip() or None
-    updated = _transition(plan, (ACTIVE,), {
+    updated = _transition(plan, (ACTIVE, PENDING_FINAL_REVIEW), {
         "$set": {
             "acknowledgement.status": "acknowledged",
             "acknowledgement.acknowledged_at": now,
@@ -870,7 +956,7 @@ def acknowledge_pip(plan_id: str, payload: CommentPayload, authorization: str | 
             "updated_at": now,
         },
         "$push": {"history": _event("acknowledged", actor, comment)},
-    })
+    }, extra_filter={"acknowledgement.status": {"$ne": "acknowledged"}})
     _notify(updated, "acknowledged", "Performance Improvement Plan acknowledged",
             f"{actor.get('name') or 'The employee'} acknowledged {updated['pip_id']}.",
             [updated.get("manager_id"), updated["hr_admin_id"]])
@@ -1035,7 +1121,7 @@ def _remind_once(plan: dict[str, Any], key: str, title: str, message: str, recip
 
 
 def send_pip_reminders() -> dict[str, int]:
-    sweep_unacknowledged_plans()
+    _refresh()
     today = _today()
     sent = {"check_in_overdue": 0, "past_end_date": 0, "not_acknowledged": 0, "awaiting_final_review": 0}
     for plan in pip_collection.find({"status": {"$in": [ACTIVE, PENDING_FINAL_REVIEW]}}, {"history": 0}):

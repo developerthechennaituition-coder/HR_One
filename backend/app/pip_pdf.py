@@ -6,7 +6,7 @@ never contains HR review notes that the employee cannot see on screen.
 
 from __future__ import annotations
 
-from datetime import date, datetime
+from datetime import date, datetime, timezone
 from io import BytesIO
 from typing import Any
 from xml.sax.saxutils import escape
@@ -34,7 +34,8 @@ def _fmt_date(value: Any) -> str:
     if not value:
         return "-"
     if isinstance(value, datetime):
-        value = value if value.tzinfo else value.replace(tzinfo=ORG_TIMEZONE)
+        # MongoDB returns naive datetimes in UTC.
+        value = value if value.tzinfo else value.replace(tzinfo=timezone.utc)
         return value.astimezone(ORG_TIMEZONE).strftime("%d %b %Y")
     try:
         return date.fromisoformat(str(value)[:10]).strftime("%d %b %Y")
@@ -81,7 +82,8 @@ def build_pip_pdf(plan: dict[str, Any], employee_business_id: str | None = None)
 
     def table(rows: list[list[Any]], widths: list[float], header: bool = True) -> Table:
         data = [[p(value, head if header and index == 0 else cell) for value in row] for index, row in enumerate(rows)]
-        result = Table(data, colWidths=widths, repeatRows=1 if header else 0)
+        # splitInRow lets one very tall row (a long note or response) continue on the next page.
+        result = Table(data, colWidths=widths, repeatRows=1 if header else 0, splitInRow=1)
         style = [
             ("GRID", (0, 0), (-1, -1), 0.4, border),
             ("VALIGN", (0, 0), (-1, -1), "TOP"),

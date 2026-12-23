@@ -391,6 +391,88 @@ class PipWorkflowTests(unittest.TestCase):
                     self.assertIsNone(seen["data"]["review"])
         self.assert_http(404, pip.download_pip_pdf, plan["id"], self.peer["auth"])
 
+    # -- Regression tests for the review fixes ----------------------------
+
+    def test_fix_pdf_with_very_long_check_in(self):
+        plan = self.live_plan()
+        ratings = [{"goal_id": g["goal_id"], "rating": "at_risk"} for g in plan["goals"]]
+        plan = pip.add_check_in(plan["id"], pip.CheckInPayload(ratings=ratings, note="slipped " * 370), self.manager["auth"])
+        pip.respond_to_check_in(plan["id"], plan["check_ins"][0]["check_in_id"],
+                                pip.ResponsePayload(response="blocked " * 370), self.employee["auth"])
+        response = pip.download_pip_pdf(plan["id"], self.hr["auth"])
+        self.assertTrue(response.body.startswith(b"%PDF"))
+
+    def test_fix_datetimes_are_timezone_aware(self):
+        plan = self.live_plan()
+        reloaded = pip.get_pip(plan["id"], self.manager["auth"])  # read back from MongoDB (naive there)
+        self.assertIsNotNone(reloaded["acknowledgement"]["due_at"].tzinfo)
+        self.assertTrue(all(event["at"].tzinfo for event in reloaded["history"]))
+        listed = pip.list_pips("team", None, self.manager["auth"])["items"][0]
+        self.assertIsNotNone(listed["created_at"].tzinfo)
+
+    def test_fix_all_attendance_statuses_are_counted(self):
+        uid = str(self.employee["_id"])
+        rows = [("2026-12-28", "Casual Leave (CL)"), ("2026-12-29", "Medical Leave (ML)"),
+                ("2026-12-30", "Permission"), ("2026-12-31", "Not Applicable"), ("2027-01-01", "Present")]
+        db["attendance"].insert_many([{"user_id": uid, "attendance_date": d, "status": st} for d, st in rows])
+        baseline = self.live_plan()["evidence"]["attendance_baseline"]
+        self.assertEqual(baseline["counts"]["leave"], 2)
+        self.assertEqual(baseline["counts"]["present"], 2)
+        self.assertEqual(baseline["counts"]["non_working"], 1)
+        self.assertEqual(baseline["counts"]["other"], 0)
+        self.assertEqual(baseline["attendance_rate"], 50.0)  # 2 attended of 4 working days
+
+    def test_fix_late_acknowledgement_during_final_review(self):
+        plan = self.reach_end_and_recommend(self.live_plan(), "successful")
+        self.assertEqual(plan["acknowledgement"]["status"], "not_acknowledged")
+        view = pip.get_pip(plan["id"], self.employee["auth"])
+        self.assertTrue(view["actions"]["can_acknowledge"])
+        plan = pip.acknowledge_pip(plan["id"], pip.CommentPayload(comment="Late"), self.employee["auth"])
+        self.assertEqual((plan["status"], plan["acknowledgement"]["status"], plan["acknowledgement"]["late"]),
+                         ("pending_final_review", "acknowledged", True))
+        self.assert_http(409, pip.acknowledge_pip, plan["id"], pip.CommentPayload(), self.employee["auth"])
+
+    def test_fix_open_plans_follow_reassignment(self):
+        plan = self.live_plan()
+        self.assign(self.employee, hr_admin_id=self.hr_other, reporting_manager_id=self.line)
+        # New HR Admin and new Reporting Manager take over; the previous ones lose access.
+        view = pip.get_pip(plan["id"], self.hr_other["auth"])
+        self.assertEqual((view["hr_admin"]["id"], view["manager"]["id"]), (str(self.hr_other["_id"]), str(self.line["_id"])))
+        self.assert_http(404, pip.get_pip, plan["id"], self.hr["auth"])
+        self.assert_http(404, pip.get_pip, plan["id"], self.manager["auth"])
+        self.assertEqual(pip.list_pips("team", None, self.manager["auth"])["items"], [])
+        self.assertIn("reassigned", [event["action"] for event in view["history"]])
+        self.assertGreaterEqual(self.inbox(self.hr_other), 1)
+        # Closed plans keep their record.
+        self.now = datetime(2027, 2, 2, 5, 0, tzinfo=timezone.utc)
+        pip.recommend_outcome(plan["id"], pip.RecommendPayload(outcome="successful", summary="ok"), self.line["auth"])
+        pip.close_pip(plan["id"], pip.ClosePayload(outcome="successful"), self.hr_other["auth"])
+        self.assign(self.employee, hr_admin_id=self.hr)
+        self.assertEqual(pip.get_pip(plan["id"], self.hr_other["auth"])["hr_admin"]["id"], str(self.hr_other["_id"]))
+
+    def test_fix_line_manager_initiator_keeps_plan_when_rm_unchanged(self):
+        plan = self.approve(self.create(self.line))
+        self.assertEqual(pip.get_pip(plan["id"], self.line["auth"])["manager"]["id"], str(self.line["_id"]))
+
+    def test_fix_eligible_list_matches_permission_check(self):
+        # Stale details record points the peer at the line manager; the users record says Mani.
+        db["employee_details"].update_one({"user_id": str(self.peer["_id"])},
+                                          {"$set": {"reporting_manager_id": str(self.hr_other["_id"])}}, upsert=True)
+        names = {item["name"] for item in pip.pip_context(self.hr_other["auth"])["eligible_employees"]}
+        self.assertNotIn("Priya", names)
+        self.assert_http(403, self.create, self.hr_other, employee=self.peer)
+
+    def test_fix_no_one_approves_their_own_plan(self):
+        db["users"].update_one({"_id": self.peer["_id"]}, {"$set": {"hr_admin_id": str(self.peer["_id"])}})
+        self.assertIn("Assign an active HR Admin", self.assert_http(400, self.create, employee=self.peer))
+        db["users"].update_one({"_id": self.employee["_id"]}, {"$set": {"hod_id": str(self.employee["_id"])}})
+        plan = self.create()
+        self.assertIsNone(plan["hod"])
+        self.assert_http(404, pip.get_pip, plan["id"], self.employee["auth"])  # not visible before issue
+        # Even a stored self-assignment grants nothing.
+        db["pip_plans"].update_one({"_id": ObjectId(plan["id"])}, {"$set": {"hr_admin_id": str(self.employee["_id"])}})
+        self.assertEqual(pip._viewer_roles(db["pip_plans"].find_one({"_id": ObjectId(plan["id"])}), str(self.employee["_id"])), set())
+
 
 if __name__ == "__main__":
     unittest.main()

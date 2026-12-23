@@ -81,8 +81,13 @@ async function downloadPdf(plan) {
 
 function formatDate(value) {
   if (!value) return "—";
-  const match = String(value).match(/^(\d{4})-(\d{2})-(\d{2})$/);
-  const date = match ? new Date(Number(match[1]), Number(match[2]) - 1, Number(match[3])) : new Date(value);
+  const text = String(value);
+  const match = text.match(/^(\d{4})-(\d{2})-(\d{2})$/);
+  // Timestamps without an offset are UTC; without the "Z" the browser would read them as local time.
+  const hasOffset = /(Z|[+-]\d{2}:?\d{2})$/i.test(text);
+  const date = match
+    ? new Date(Number(match[1]), Number(match[2]) - 1, Number(match[3]))
+    : new Date(hasOffset ? text : `${text}Z`);
   if (Number.isNaN(date.getTime())) return String(value);
   return date.toLocaleDateString("en-IN", { day: "2-digit", month: "short", year: "numeric", ...(match ? {} : { timeZone: "Asia/Kolkata" }) });
 }
@@ -243,7 +248,9 @@ function PlanDetail({ plan, onChange, onBack, onEdit }) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [comment, setComment] = useState("");
-  const [note, setNote] = useState("");
+  const [checkInNote, setCheckInNote] = useState("");
+  const [summary, setSummary] = useState("");
+  const [extendReason, setExtendReason] = useState("");
   const [ratings, setRatings] = useState({});
   const [responses, setResponses] = useState({});
   const [outcome, setOutcome] = useState("successful");
@@ -258,7 +265,9 @@ function PlanDetail({ plan, onChange, onBack, onEdit }) {
     try {
       onChange(await request());
       setComment("");
-      setNote("");
+      setCheckInNote("");
+      setSummary("");
+      setExtendReason("");
       setRatings({});
     } catch (err) {
       setError(err.message);
@@ -386,11 +395,11 @@ function PlanDetail({ plan, onChange, onBack, onEdit }) {
               </div>
             ))}
             <textarea className="form-control mb-2" rows={2} placeholder="Check-in notes" aria-label="Check-in notes"
-              value={note} onChange={(e) => setNote(e.target.value)} />
+              value={checkInNote} onChange={(e) => setCheckInNote(e.target.value)} />
             <button className="btn btn-primary btn-sm"
-              disabled={busy || !note.trim() || plan.goals.some((g) => !ratings[g.goal_id])}
+              disabled={busy || !checkInNote.trim() || plan.goals.some((g) => !ratings[g.goal_id])}
               onClick={() => run(() => post(`/${plan.id}/check-ins`, {
-                note, ratings: plan.goals.map((g) => ({ goal_id: g.goal_id, rating: ratings[g.goal_id] })),
+                note: checkInNote, ratings: plan.goals.map((g) => ({ goal_id: g.goal_id, rating: ratings[g.goal_id] })),
               }))}>Save check-in</button>
           </ActionBox>
         )}
@@ -403,9 +412,9 @@ function PlanDetail({ plan, onChange, onBack, onEdit }) {
                 .map(([value, label]) => <option key={value} value={value}>{label}</option>)}
             </select>
             <textarea className="form-control mb-2" rows={2} placeholder="Summary of performance over the plan" aria-label="Outcome summary"
-              value={note} onChange={(e) => setNote(e.target.value)} />
-            <button className="btn btn-primary btn-sm" disabled={busy || !note.trim()}
-              onClick={() => run(() => post(`/${plan.id}/recommend`, { outcome, summary: note }))}>Send to HR Admin</button>
+              value={summary} onChange={(e) => setSummary(e.target.value)} />
+            <button className="btn btn-primary btn-sm" disabled={busy || !summary.trim()}
+              onClick={() => run(() => post(`/${plan.id}/recommend`, { outcome, summary }))}>Send to HR Admin</button>
           </ActionBox>
         )}
 
@@ -437,10 +446,10 @@ function PlanDetail({ plan, onChange, onBack, onEdit }) {
               <span className="small">days (max {actions.max_extension_days})</span>
             </div>
             <textarea className="form-control mb-2" rows={2} placeholder="Why the plan is being extended (required)" aria-label="Extension reason"
-              value={note} onChange={(e) => setNote(e.target.value)} />
+              value={extendReason} onChange={(e) => setExtendReason(e.target.value)} />
             <button className="btn btn-outline-primary btn-sm"
-              disabled={busy || !note.trim() || !(Number(extendDays) >= 1 && Number(extendDays) <= actions.max_extension_days)}
-              onClick={() => run(() => post(`/${plan.id}/extend`, { days: Number(extendDays), comment: note }))}>Extend plan</button>
+              disabled={busy || !extendReason.trim() || !(Number(extendDays) >= 1 && Number(extendDays) <= actions.max_extension_days)}
+              onClick={() => run(() => post(`/${plan.id}/extend`, { days: Number(extendDays), comment: extendReason }))}>Extend plan</button>
           </ActionBox>
         )}
 
