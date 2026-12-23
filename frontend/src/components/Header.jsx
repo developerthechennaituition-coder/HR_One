@@ -32,6 +32,7 @@ const pageTitles = {
   notifications: "Notifications",
   "team-members": "Team Members",
   "team-member-details": "Team Member Details",
+  "performance-plans": "Performance Improvement Plans",
   "payroll-dashboard": "Payroll Dashboard",
   "employee-salary-setup": "Employee Salary Setup",
   "monthly-payroll": "Monthly Payroll",

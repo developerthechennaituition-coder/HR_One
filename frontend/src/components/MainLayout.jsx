@@ -28,6 +28,7 @@ const Dashboard = lazy(() => import("../pages/Dashboard"));
 
 const TeamMembers = lazy(() => import("../pages/TeamMembers"));
 const TeamMemberDetails = lazy(() => import("../pages/TeamMemberDetails"));
+const PerformancePlans = lazy(() => import("../pages/PerformancePlans"));
 
 import { canManageUsers } from "../auth";
 
@@ -68,6 +69,7 @@ const PAGE_PATHS = {
   "user-attendance": "/attendance/employee-attendance", "essl-setup": "/attendance/essl-setup", "attendance": "/attendance/daily-attendance", "attendance-requests": "/attendance/attendance-requests", "leave": "/leave",
   "notifications": "/notifications", "profile": "/profile", "change-password": "/change-password",
   "team-members": "/team-members", "team-member-details": "/team-member-details", "403": "/403",
+  "performance-plans": "/performance-plans",
 };
 
 const LEAVE_TABS = new Set(["dashboard", "my-leave", "permissions", "weekly-off", "approvals", "history", "reports", "setup"]);
@@ -295,6 +297,33 @@ function MainLayout({ session, onLogout }) {
       window.history[method]({ page, itemId: itemId || null }, "", url);
     }
   };
+
+  /*
+   * =======================================================
+   * PERFORMANCE PLANS (PIP) MENU VISIBILITY
+   * =======================================================
+   */
+
+  const [showPerformancePlans, setShowPerformancePlans] = useState(false);
+
+  useEffect(() => {
+    let cancelled = false;
+    const token = getStoredSession()?.token;
+    if (!token) return undefined;
+    fetch(`${API_BASE_URL}/api/pip/context`, {
+      headers: { Authorization: `Bearer ${token}`, Accept: "application/json" },
+    })
+      .then((response) => (response.ok ? response.json() : null))
+      .then((context) => {
+        if (!cancelled && context) {
+          setShowPerformancePlans(Boolean(
+            context.has_own_pip || context.can_initiate || context.manages_pips || context.is_hr_reviewer,
+          ));
+        }
+      })
+      .catch(() => {});
+    return () => { cancelled = true; };
+  }, [currentUser?.id, currentUser?._id]);
 
   /*
    * =======================================================
@@ -803,6 +832,7 @@ function MainLayout({ session, onLogout }) {
       "holiday-calendar": true,
       "notifications": true,
       "dashboard": true,
+      "performance-plans": true,
       "403": true,
     };
 
@@ -1518,6 +1548,10 @@ function MainLayout({ session, onLogout }) {
       );
     }
 
+    if (activePage === "performance-plans") {
+      return <PerformancePlans />;
+    }
+
     /*
      * =====================================================
      * FALLBACK
@@ -1564,6 +1598,7 @@ function MainLayout({ session, onLogout }) {
           setIsMobileSidebarOpen(false);
         }}
         role={currentUserRole}
+        showPerformancePlans={showPerformancePlans || activePage === "performance-plans"}
         canManageUsers={
           canManageUsersForSession
         }

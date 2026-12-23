@@ -31,6 +31,7 @@ from app.attendance_requests import router as attendance_requests_router
 from app.time_adjustments import router as time_adjustments_router
 from app.weekly_off_selection import router as weekly_off_selection_router
 from app.weekly_off_birthday import router as weekly_off_birthday_router, run_birthday_notification_sweep, ensure_feature_indexes
+from app.pip import router as pip_router, ensure_pip_indexes, send_pip_reminders
 
 # Notification
 from app.notifications import (
@@ -92,6 +93,12 @@ def _run_wfh_absence_scheduler() -> None:
                 logger.info("Birthday notification sweep: %s", birthday_summary)
         except Exception:
             logger.exception("Birthday notification sweep failed.")
+        try:
+            pip_reminders = send_pip_reminders()
+            if any(pip_reminders.values()):
+                logger.info("PIP reminders: %s", pip_reminders)
+        except Exception:
+            logger.exception("PIP reminder sweep failed.")
         _wfh_absence_scheduler_stop.wait(60)
 
 
@@ -112,6 +119,7 @@ def start_wfh_absence_scheduler() -> None:
     global _wfh_absence_scheduler_thread
     ensure_session_indexes()
     ensure_feature_indexes()
+    ensure_pip_indexes()
     if _wfh_absence_scheduler_thread and _wfh_absence_scheduler_thread.is_alive():
         return
     # The sweep uses an atomic upsert protected by the unique
@@ -200,6 +208,7 @@ app.include_router(notifications_router)
 app.include_router(leave_router)
 app.include_router(payroll_router)
 app.include_router(core_router)
+app.include_router(pip_router)
 # --- x ---
 
 app.add_middleware(

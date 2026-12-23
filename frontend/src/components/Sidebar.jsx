@@ -10,6 +10,7 @@ const PAGE_URLS = {
   "leave-permissions": "/leave/permissions", "leave-weekly-off": "/leave/weekly-off",
   "leave-approvals": "/leave/approvals", "leave-history": "/leave/history",
   "leave-reports": "/leave/reports", "leave-setup": "/leave/setup",
+  "performance-plans": "/performance-plans",
 };
 const PAYROLL_PAGES = [
   ["payroll-dashboard", "Payroll Dashboard", "speedometer2"],
@@ -32,6 +33,7 @@ function Sidebar({
   canAccessLeaveApprovals = false,
   canManageEmployeeMaster,
   approvalIndicators = {},
+  showPerformancePlans = false,
 }) {
   const normalizedRole = String(role || "").trim().toLowerCase();
   const isHrAdmin = normalizedRole === "hr admin";
@@ -149,6 +151,7 @@ function Sidebar({
             {(isHrAdmin || isAdministrator) && item("leave-setup", "Leave Setup", "gear")}
           </div>}
         </div>}
+        {showPerformancePlans && item("performance-plans", "Performance Plans", "graph-up-arrow")}
         <div className="sidebar-group sidebar-payroll-group">
           {isHrAdmin ? (
             <>
