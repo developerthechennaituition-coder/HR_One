@@ -56,7 +56,12 @@ class MemoryCollection:
 
     def find_one(self, query):
         for record in self.records.values():
-            if all(record.get(key) == value for key, value in query.items()):
+            if all(
+                record.get(key) != value.get("$ne")
+                if isinstance(value, dict) and "$ne" in value
+                else record.get(key) == value
+                for key, value in query.items()
+            ):
                 return dict(record)
         return None
 
@@ -102,12 +107,13 @@ class HolidayWorkflowTests(unittest.TestCase):
         self.holidays = MemoryCollection()
         self.assignments = MemoryCollection()
         self.patch = patch.multiple(
-            "app.main",
+            "app.core_routes",
             companies_collection=self.companies,
             employees_collection=self.employees,
             holiday_calendars_collection=self.calendars,
             holidays_collection=self.holidays,
             employee_holiday_calendars_collection=self.assignments,
+            _resolve_employee_religion=lambda religion: religion,
             _record_organization_audit=lambda *args, **kwargs: None,
         )
         self.patch.start()
@@ -122,6 +128,8 @@ class HolidayWorkflowTests(unittest.TestCase):
                 location="Chennai",
                 calendar_name=f"India Holidays {self.calendar_year}",
                 calendar_year=self.calendar_year,
+                religion="Hinduism",
+                assignments=[{"company_id": self.company_id, "location": "Chennai"}],
             )
         )
         calendar_id = calendar["id"]
@@ -195,9 +203,11 @@ class HolidayWorkflowTests(unittest.TestCase):
                     location="Bengaluru",
                     calendar_name="Invalid Scope",
                     calendar_year=self.calendar_year,
+                    religion="Hinduism",
+                    assignments=[{"company_id": self.company_id, "location": "Bengaluru"}],
                 )
             )
-        self.assertEqual(invalid_scope.exception.status_code, 400)
+        self.assertEqual(invalid_scope.exception.status_code, 422)
         self.assertEqual(self.calendars.records, {})
 
         calendar = create_holiday_calendar(
@@ -206,6 +216,8 @@ class HolidayWorkflowTests(unittest.TestCase):
                 location="Chennai",
                 calendar_name=f"India Holidays {self.calendar_year}",
                 calendar_year=self.calendar_year,
+                religion="Hinduism",
+                assignments=[{"company_id": self.company_id, "location": "Chennai"}],
             )
         )
         with self.assertRaises(HTTPException) as invalid_date:

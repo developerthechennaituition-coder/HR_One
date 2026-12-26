@@ -288,72 +288,96 @@ def create_system_notification(
     user_ids: list[str] | None = None,
     roles: set[str] | None = None,
     notification_kind: str = "normal",
+    action_url: str | None = None,
 ):
     """Persist idempotent organization notifications in each recipient's inbox."""
-    existing_notification = notifications_collection.find_one(
-        {"event_key": event_key}, {"_id": 1}
-    )
-    if existing_notification:
-        return str(existing_notification["_id"])
+    # Resolve recipients once and de-duplicate before persistence. The unique
+    # event_key index is the idempotency boundary for repeated GPS sweeps.
     user_query: dict = {"is_active": True}
     if user_ids is not None:
-        valid_ids = [ObjectId(value) for value in user_ids if ObjectId.is_valid(value)]
+        valid_ids = list(dict.fromkeys(
+            ObjectId(value) for value in user_ids if ObjectId.is_valid(str(value))
+        ))
         user_query["_id"] = {"$in": valid_ids}
     elif roles:
         user_query["role"] = {"$in": list(roles)}
-    recipients = [
+    recipients = list(dict.fromkeys(
         str(record["_id"])
         for record in notifications_users_collection().find(user_query, {"_id": 1})
-    ]
+    ))
     if not recipients:
         return None
+
     now = utc_now()
-    document = {
-        "notification_id": _next_business_id("common_notification", "N"),
-        "notification_type": "organization",
-        "notification_kind": notification_kind,
-        "title": title,
-        "message": message,
-        "created_by_user_id": "system",
-        "created_by_name": "HRMS",
-        "created_by_role": "system",
-        "audience": {
-            "type": "users" if user_ids is not None else "roles" if roles else "all"
-        },
-        "recipient_user_ids": recipients,
-        "created_at": now,
-        "updated_at": now,
-        "expires_at": now + validity,
-        "validity_value": int(validity.total_seconds() // 86400),
-        "validity_unit": "days",
-        "status": "ACTIVE",
-        "is_deleted": False,
-        "deleted_at": None,
-        "updates": [],
-        "event_key": event_key,
-        "action_url": "/organization/holiday-calendar",
-    }
-    try:
-        result = notifications_collection.insert_one(document)
-    except DuplicateKeyError:
-        return None
-    now_id = result.inserted_id
-    recipient_documents = [
-        {
-            "notification_id": now_id,
-            "user_id": recipient_id,
-            "viewed_at": None,
-            "acknowledged_at": None,
-            "read_at": None,
-            "is_read": False,
-            "is_starred": False,
-            "is_deleted": False,
+    existing_notification = notifications_collection.find_one(
+        {"event_key": event_key}
+    )
+    if existing_notification:
+        now_id = existing_notification["_id"]
+        # Heal a prior interrupted fan-out without creating another notification.
+        recipients = list(dict.fromkeys(
+            str(value) for value in (existing_notification.get("recipient_user_ids") or recipients)
+        ))
+    else:
+        document = {
+            "notification_id": _next_business_id("common_notification", "N"),
+            "notification_type": "organization",
+            "notification_kind": notification_kind,
+            "title": title,
+            "message": message,
+            "created_by_user_id": "system",
+            "created_by_name": "HRMS",
+            "created_by_role": "system",
+            "audience": {
+                "type": "users" if user_ids is not None else "roles" if roles else "all"
+            },
+            "recipient_user_ids": recipients,
             "created_at": now,
+            "updated_at": now,
+            "expires_at": now + validity,
+            "validity_value": int(validity.total_seconds() // 86400),
+            "validity_unit": "days",
+            "status": "ACTIVE",
+            "is_deleted": False,
+            "deleted_at": None,
+            "updates": [],
+            "event_key": event_key,
+            "action_url": action_url,
         }
-        for recipient_id in recipients
-    ]
-    if recipient_documents:
-        notification_recipients_collection.insert_many(recipient_documents)
+        try:
+            result = notifications_collection.insert_one(document)
+            now_id = result.inserted_id
+        except DuplicateKeyError:
+            # Another worker won the event race. Reuse its exact notification.
+            existing_notification = notifications_collection.find_one({"event_key": event_key})
+            if not existing_notification:
+                return None
+            now_id = existing_notification["_id"]
+            recipients = list(dict.fromkeys(
+                str(value) for value in (existing_notification.get("recipient_user_ids") or [])
+            ))
+
+    # Upserts make retries safe even if a process stopped during recipient fan-out.
+    for recipient_id in recipients:
+        try:
+            notification_recipients_collection.update_one(
+                {"notification_id": now_id, "user_id": recipient_id},
+                {"$setOnInsert": {
+                    "notification_id": now_id,
+                    "user_id": recipient_id,
+                    "viewed_at": None,
+                    "acknowledged_at": None,
+                    "read_at": None,
+                    "is_read": False,
+                    "is_starred": False,
+                    "is_deleted": False,
+                    "created_at": now,
+                }},
+                upsert=True,
+            )
+        except DuplicateKeyError:
+            # A concurrent delivery already created this recipient inbox row.
+            pass
     return str(now_id)
 
 
@@ -747,6 +771,12 @@ def serialize_notification(
             }
         )
 
+    creator_user_id = str(notification.get("created_by_user_id") or "")
+    creator_user = (
+        notifications_users_collection().find_one({"_id": ObjectId(creator_user_id)}, {"employee_id": 1})
+        if ObjectId.is_valid(creator_user_id) else None
+    )
+
     return {
         "id": str(notification["_id"]),
         "notification_id": notification.get("notification_id"),
@@ -764,6 +794,7 @@ def serialize_notification(
         "notification_kind": notification.get("notification_kind", "normal"),
         "birthday_event_id": notification.get("birthday_event_id"),
         "birthday_employee_id": notification.get("birthday_employee_id"),
+        "action_url": notification.get("action_url"),
         "birthday_noted": bool(
             notification.get("birthday_event_id")
             and recipient_state.get("user_id")
@@ -792,6 +823,7 @@ def serialize_notification(
             "created_by_role",
             "",
         ),
+        "created_by_employee_id": (creator_user or {}).get("employee_id"),
 
         # ----------------------------------------------------
         # Dates
@@ -1248,12 +1280,43 @@ def get_notification_snapshot(
     pending_time_adjustment = db["time_adjustment_requests"].find_one({
         "status": "pending", "current_approver_id": user_id,
     }, {"_id": 1}) is not None
+    # Approval dots reflect actionable requests assigned to this user, not merely
+    # unread notification titles. This prevents stale dots after a decision.
+    leave_pending = db["leave_requests"].find_one({
+        "$or": [
+            {"status": {"$in": ["pending", "pending_hr_admin"]}, "approver_id": user_id},
+            {"status": "approved", "cancellation.status": "pending", "cancellation.approver_id": user_id},
+        ],
+    }, {"_id": 1}) is not None
+    permission_pending = db["permission_requests"].find_one({
+        "status": "pending",
+        "$or": [
+            {"approver_id": user_id},
+            {"approver_id": {"$exists": False}, "reporting_manager_id": user_id},
+        ],
+    }, {"_id": 1}) is not None
+    permission_cancellation_pending = db["permission_requests"].find_one({
+        "status": "approved", "cancellation.status": "pending",
+        "cancellation.approver_id": user_id,
+    }, {"_id": 1}) is not None
+    weekly_off_conditions = [
+        {"status": "pending", "approver_id": user_id},
+        {"status": "approved", "cancellation.status": "pending", "cancellation.approver_id": user_id},
+    ]
+    if str(user.get("role") or "").strip().lower() in {"hr admin", "administrator"}:
+        weekly_off_conditions.extend([
+            {"status": "pending", "approver_id": {"$exists": False}},
+            {"status": "approved", "cancellation.status": "pending", "cancellation.approver_id": {"$exists": False}},
+        ])
+    weekly_off_pending = db["attendance_requests"].find_one({
+        "request_type": "weekly_off_selection", "$or": weekly_off_conditions,
+    }, {"_id": 1}) is not None
     approval_indicators = {
         "time_adjustment": pending_time_adjustment,
         "attendance": any("attendance" in title and any(word in title for word in ("request", "approval", "forward")) for title in approval_titles) or pending_time_adjustment,
-        "leave": any("leave" in title and any(word in title for word in ("request", "approval", "forward")) for title in approval_titles),
-        "permission": any("permission" in title and any(word in title for word in ("request", "approval", "forward")) for title in approval_titles),
-        "weekly_off": any("weekly off" in title and any(word in title for word in ("request", "approval", "forward")) for title in approval_titles),
+        "leave": leave_pending or permission_pending or permission_cancellation_pending or weekly_off_pending,
+        "permission": permission_pending or permission_cancellation_pending,
+        "weekly_off": weekly_off_pending,
     }
     return {
         "approval_indicators": approval_indicators,

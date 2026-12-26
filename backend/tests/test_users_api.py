@@ -28,7 +28,6 @@ from app.main import (
     get_current_user,
     logout_user,
     serialize_user,
-    active_sessions,
 )
 
 
@@ -71,7 +70,7 @@ class UserApiTests(unittest.TestCase):
         })
         self.assertNotIn("password_hash", serialized)
 
-    @patch("app.main.users_collection")
+    @patch("app.core_routes.users_collection")
     def test_create_user_stores_employee_id_and_hashed_password(self, collection):
         collection.find_one.return_value = None
         collection.insert_one.return_value.inserted_id = self.user_id
@@ -97,7 +96,7 @@ class UserApiTests(unittest.TestCase):
         self.assertNotIn("password", inserted)
         self.assertEqual(response["delivery"], "direct")
 
-    @patch("app.main.users_collection")
+    @patch("app.core_routes.users_collection")
     def test_employee_id_login_returns_protected_session(self, collection):
         collection.find_one.return_value = {
             "_id": self.user_id,
@@ -121,7 +120,7 @@ class UserApiTests(unittest.TestCase):
 
     def test_auth_me_returns_active_sessions_for_current_user(self):
         naive_utc_login = datetime(2026, 10, 2, 11, 0)
-        user = serialize_user({
+        user_record = {
             "_id": self.user_id,
             "name": "Anand Kumar",
             "work_email": str(self.payload.work_email),
@@ -131,39 +130,28 @@ class UserApiTests(unittest.TestCase):
             "created_at": naive_utc_login,
             "updated_at": naive_utc_login,
             "last_login": naive_utc_login,
-        })
+        }
 
         with (
-            patch.dict(
-                "app.main.active_sessions",
-                {
-                    "session-one": str(self.user_id),
-                    "session-two": str(self.user_id),
-                    "other-user-session": "507f1f77bcf86cd799439012",
-                },
-                clear=True,
-            ),
-            patch("app.main.get_user", return_value=user),
+            patch("app.core_routes.get_session_user_id", return_value=str(self.user_id)),
+            patch("app.core_routes.count_user_sessions", return_value=2),
+            patch("app.core_routes.users_collection") as users,
         ):
+            users.find_one.return_value = user_record
             response = get_current_user("Bearer session-one")
 
         self.assertEqual(response["active_login_count"], 2)
         self.assertEqual(response["last_login"].utcoffset(), timezone.utc.utcoffset(None))
 
     def test_logout_removes_only_the_current_session(self):
-        with patch.dict(
-            "app.main.active_sessions",
-            {
-                "session-one": str(self.user_id),
-                "session-two": str(self.user_id),
-            },
-            clear=True,
+        with (
+            patch("app.core_routes.get_session_user_id", return_value=None),
+            patch("app.core_routes.revoke_session") as revoke_session,
         ):
             response = logout_user("Bearer session-one")
 
             self.assertEqual(response["message"], "Logged out successfully")
-            self.assertNotIn("session-one", active_sessions)
-            self.assertIn("session-two", active_sessions)
+            revoke_session.assert_called_once_with("session-one")
 
     def test_hr_admin_role_is_accepted(self):
         payload = UserPayload(
@@ -188,8 +176,9 @@ class UserApiTests(unittest.TestCase):
         self.assertTrue(first_call.kwargs["upsert"])
         self.assertEqual(first_call.args[1]["$setOnInsert"]["status"], "Active")
 
-    @patch("app.main.users_collection")
-    def test_create_user_starts_inactive_with_activation_reference(self, collection):
+    @patch("app.core_routes.users_collection")
+    @patch("app.core_routes.send_activation_email", return_value="development_console")
+    def test_create_user_starts_inactive_with_activation_reference(self, collection, send_email):
         collection.find_one.return_value = None
         collection.insert_one.return_value.inserted_id = self.user_id
 
@@ -203,8 +192,9 @@ class UserApiTests(unittest.TestCase):
         self.assertNotIn("password", inserted)
         self.assertEqual(response["user"]["id"], str(self.user_id))
 
-    @patch("app.main.users_collection")
-    def test_create_user_does_not_store_a_password_before_activation(self, collection):
+    @patch("app.core_routes.users_collection")
+    @patch("app.core_routes.send_activation_email", return_value="development_console")
+    def test_create_user_does_not_store_a_password_before_activation(self, collection, send_email):
         collection.find_one.return_value = None
         collection.insert_one.return_value.inserted_id = self.user_id
 
@@ -214,7 +204,7 @@ class UserApiTests(unittest.TestCase):
         self.assertNotIn("password", inserted)
         self.assertNotIn("password_hash", inserted)
 
-    @patch("app.main.users_collection")
+    @patch("app.core_routes.users_collection")
     def test_activation_sets_password_and_consumes_token(self, collection):
         raw_token = "activation-token"
         collection.find_one.return_value = {
@@ -236,7 +226,7 @@ class UserApiTests(unittest.TestCase):
         self.assertTrue(response["is_active"])
         self.assertIn("activation_token_hash", update["$unset"])
 
-    @patch("app.main.users_collection")
+    @patch("app.core_routes.users_collection")
     def test_expired_activation_token_is_rejected(self, collection):
         collection.find_one.return_value = {
             "activation_token_hash": hash_activation_token("expired"),
@@ -248,7 +238,7 @@ class UserApiTests(unittest.TestCase):
 
         self.assertEqual(context.exception.status_code, 400)
 
-    @patch("app.main.users_collection")
+    @patch("app.core_routes.users_collection")
     def test_activation_hashes_new_password(self, collection):
         collection.update_one.return_value.matched_count = 1
         collection.find_one.return_value = {
@@ -269,7 +259,7 @@ class UserApiTests(unittest.TestCase):
         self.assertNotIn("password", update["$set"])
         self.assertTrue(verify_password("secret123", update["$set"]["password_hash"]))
 
-    @patch("app.main.users_collection")
+    @patch("app.core_routes.users_collection")
     def test_duplicate_email_returns_conflict(self, collection):
         collection.find_one.return_value = {
             "_id": self.user_id,
@@ -284,7 +274,7 @@ class UserApiTests(unittest.TestCase):
         self.assertEqual(context.exception.detail, "Work email already exists")
         collection.insert_one.assert_not_called()
 
-    @patch("app.main.users_collection")
+    @patch("app.core_routes.users_collection")
     def test_duplicate_index_error_returns_mobile_conflict(self, collection):
         collection.find_one.return_value = None
         collection.insert_one.side_effect = DuplicateKeyError("mobile unique index")
@@ -295,7 +285,7 @@ class UserApiTests(unittest.TestCase):
         self.assertEqual(context.exception.status_code, 409)
         self.assertEqual(context.exception.detail, "Mobile number already exists")
 
-    @patch("app.main.users_collection")
+    @patch("app.core_routes.users_collection")
     def test_update_allows_current_users_unchanged_unique_fields(self, collection):
         collection.find_one.side_effect = [None, {
             "_id": self.user_id,
@@ -312,7 +302,7 @@ class UserApiTests(unittest.TestCase):
         collection.update_one.assert_called_once()
         self.assertEqual(response["id"], str(self.user_id))
 
-    @patch("app.main.users_collection")
+    @patch("app.core_routes.users_collection")
     def test_update_rejects_another_users_duplicate_email(self, collection):
         collection.find_one.return_value = {
             "_id": ObjectId("507f1f77bcf86cd799439012"),
@@ -326,7 +316,7 @@ class UserApiTests(unittest.TestCase):
         self.assertEqual(context.exception.status_code, 409)
         collection.update_one.assert_not_called()
 
-    @patch("app.main.users_collection")
+    @patch("app.core_routes.users_collection")
     def test_status_patch_deactivates_without_deleting(self, collection):
         collection.update_one.return_value.matched_count = 1
         collection.find_one.return_value = {
@@ -344,7 +334,7 @@ class UserApiTests(unittest.TestCase):
         self.assertFalse(response["is_active"])
         self.assertEqual(collection.update_one.call_args.args[0], {"_id": self.user_id})
 
-    @patch("app.main.users_collection")
+    @patch("app.core_routes.users_collection")
     def test_login_rejects_inactive_user(self, collection):
         collection.find_one.return_value = {
             "_id": self.user_id,
@@ -358,7 +348,7 @@ class UserApiTests(unittest.TestCase):
         self.assertEqual(context.exception.status_code, 401)
         self.assertEqual(context.exception.detail["code"], "INVALID_CREDENTIALS")
 
-    @patch("app.main.users_collection")
+    @patch("app.core_routes.users_collection")
     def test_login_returns_active_user(self, collection):
         password_hash = hash_password("secret")
         collection.find_one.return_value = {
@@ -378,7 +368,7 @@ class UserApiTests(unittest.TestCase):
         self.assertEqual(response["user"]["id"], str(self.user_id))
         self.assertNotIn("password_hash", response["user"])
 
-    @patch("app.main.users_collection")
+    @patch("app.core_routes.users_collection")
     def test_fifth_failed_login_locks_user_for_five_minutes(self, collection):
         collection.find_one.return_value = {
             "_id": self.user_id,
@@ -400,7 +390,11 @@ class UserApiTests(unittest.TestCase):
         self.assertGreater(update["locked_until"], datetime.now(timezone.utc) + timedelta(minutes=4, seconds=50))
 
     def test_step_nine_routes_are_registered(self):
-        routes = {(route.path, method) for route in app.routes for method in (route.methods or set())}
+        routes = {
+            (path, method)
+            for path, operations in app.openapi()["paths"].items()
+            for method in operations
+        }
         expected = {
             ("/api/users", "GET"),
             ("/api/users/{user_id}", "GET"),
@@ -413,7 +407,7 @@ class UserApiTests(unittest.TestCase):
         }
         self.assertTrue(expected.issubset(routes))
 
-    @patch("app.main.users_collection")
+    @patch("app.core_routes.users_collection")
     def test_list_users_supports_search_and_status(self, collection):
         collection.find.return_value.sort.return_value = []
 

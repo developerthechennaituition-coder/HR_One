@@ -1,8 +1,11 @@
 // Session-aware entry point for public auth pages and the authenticated shell.
 
 import { lazy, Suspense, useEffect, useState } from "react";
+import { Capacitor } from "@capacitor/core";
+import { WfhGpsProvider } from "./contexts/WfhGpsContext.jsx";
 
 const MainLayout = lazy(() => import("./components/MainLayout"));
+const MobileApp = lazy(() => import("./mobile/MobileApp.jsx"));
 const Login = lazy(() => import("./pages/Login"));
 const ActivateAccount = lazy(() => import("./pages/ActivateAccount"));
 
@@ -10,6 +13,8 @@ const ForgotPassword = lazy(() => import("./pages/ForgotPassword"));
 const VerifyResetOTP = lazy(() => import("./pages/VerifyResetOTP"));
 const ResetPassword = lazy(() => import("./pages/ResetPassword"));
 const WfhEmailVerification = lazy(() => import("./pages/WfhEmailVerification"));
+const CandidatePortal = lazy(() => import("./pages/CandidatePortal"));
+const Careers = lazy(() => import("./pages/Careers"));
 
 import { readStoredSession } from "./auth";
 
@@ -47,6 +52,22 @@ function AppContent() {
 
   const pathname = window.location.pathname;
 
+  // ---------------------------------------------------------
+  // Candidate portal (offer response & joining documents).
+  // Public: the private token in the link identifies the offer.
+  // ---------------------------------------------------------
+  if (pathname === "/candidate-portal" || pathname.endsWith("/candidate-portal")) {
+    return <CandidatePortal />;
+  }
+
+  // Public careers page: published job openings and the application form.
+  if (pathname === "/careers" || pathname.endsWith("/careers")) {
+    return <Careers />;
+  }
+
+  if (Capacitor.isNativePlatform()) {
+    return <MobileApp />;
+  }
 
   // ---------------------------------------------------------
   // Forgot Password
@@ -121,10 +142,9 @@ function AppContent() {
   // Authenticated Application
   // ---------------------------------------------------------
   return session ? (
-    <MainLayout
-      session={session}
-      onLogout={() => setSession(null)}
-    />
+    <WfhGpsProvider session={session}>
+      <MainLayout session={session} onLogout={() => setSession(null)} />
+    </WfhGpsProvider>
   ) : (
     <Login onLogin={setSession} />
   );

@@ -5,11 +5,36 @@ This module owns the database setup used by the FastAPI application.  The
 application startup without replacing existing data.
 """
 
+import logging
 import os
 
 from dotenv import load_dotenv
 from pymongo import MongoClient
 
+
+def _configure_mongodb_logging() -> None:
+    """Prevent PyMongo command monitoring from leaking document contents to logs.
+
+    PyMongo DEBUG command events can include complete query filters and returned
+    documents (including employee personal information). Keep operational
+    warnings and errors visible while suppressing verbose driver diagnostics.
+    This is deliberately scoped to PyMongo; application and Uvicorn logging
+    configuration is left unchanged.
+    """
+    for logger_name in (
+        "pymongo",
+        "pymongo.command",
+        "pymongo.connection",
+        "pymongo.serverSelection",
+        "pymongo.topology",
+        "pymongo.pool",
+        "pymongo.monitoring",
+        "pymongo.logger",
+    ):
+        logging.getLogger(logger_name).setLevel(logging.WARNING)
+
+
+_configure_mongodb_logging()
 
 # Read the local ``backend/.env`` file before creating the MongoDB client.
 load_dotenv()

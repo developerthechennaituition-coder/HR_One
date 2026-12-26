@@ -5,6 +5,28 @@ import { authenticatedFetch as fetch } from "../services/authenticatedFetch";
 // Company is the parent master referenced by organization and holiday features.
 const API_URL = HRONE_API_BASE + "/api/companies";
 
+// Printed at the top and bottom of formal PDFs (PIP, offer letter).
+const emptyLetterhead = {
+  brand_name: "",
+  tagline: "",
+  established: "",
+  accreditation: "",
+  regions: "",
+  phones: "",
+  email: "",
+  website: "",
+};
+
+const letterheadFields = [
+  ["brand_name", "Brand name", "THE CHENNAI TUITION", 80],
+  ["tagline", "Tagline", "A MENTOR FOR STUDENT", 80],
+  ["established", "Established", "EST.1987", 30],
+  ["regions", "Regions", "India • UAE • UK • USA", 120],
+  ["phones", "Phone numbers", "+91 9042171782 | +971 58 6971729", 120],
+  ["email", "Email", "info@example.com", 120],
+  ["website", "Website", "www.example.com", 120],
+];
+
 const emptyCompany = {
   company: "",
   legalEntity: "",
@@ -12,6 +34,7 @@ const emptyCompany = {
   location: "",
   branch_code: "",
   employee_ids: [],
+  letterhead: emptyLetterhead,
 };
 
 const companyFields = [
@@ -27,6 +50,9 @@ function CompanySetup({ currentUser }) {
   const [employees, setEmployees] = useState([]);
   const [employeeDropdownOpen, setEmployeeDropdownOpen] = useState(false);
   const [employeeSearchTerm, setEmployeeSearchTerm] = useState("");
+  const [employeeDepartmentFilter, setEmployeeDepartmentFilter] = useState("all");
+  const [employeeSelectionFilter, setEmployeeSelectionFilter] = useState("all");
+  const [originalFormValues, setOriginalFormValues] = useState(emptyCompany);
   const [searchTerm, setSearchTerm] = useState("");
   const [formValues, setFormValues] = useState(emptyCompany);
   const [isFormOpen, setIsFormOpen] = useState(false);
@@ -56,18 +82,22 @@ function CompanySetup({ currentUser }) {
     location: company.location,
     branch_code: company.branch_code || "",
     employee_ids: company.employee_ids || [],
+    letterhead: { ...emptyLetterhead, ...(company.letterhead || {}) },
   });
 
   // Refresh employee records whenever the assignment form is opened. Employee
   // profiles are edited in User Management, so a page-level snapshot can become
   // stale while Company Setup remains mounted.
   const refreshEmployees = async () => {
-    const [employeeResponse, usersResponse] = await Promise.all([
+    const [employeeResponse, usersResponse, resolvedResponse] = await Promise.all([
       fetch(HRONE_API_BASE + "/api/employees"),
       fetch(HRONE_API_BASE + "/api/users"),
+      fetch(HRONE_API_BASE + "/api/attendance/department-employees"),
     ]);
     const employeeData = employeeResponse.ok ? await employeeResponse.json() : [];
     const userData = usersResponse.ok ? await usersResponse.json() : [];
+    const resolvedDepartments = resolvedResponse.ok ? await resolvedResponse.json() : [];
+    const departmentByUserId = new Map((Array.isArray(resolvedDepartments) ? resolvedDepartments : []).map((row) => [String(row.user_id || row.id), row.department_name || row.department || ""]));
     const employeeRecords = [
       ...(Array.isArray(employeeData) ? employeeData : []),
       ...(Array.isArray(userData)
@@ -92,6 +122,8 @@ function CompanySetup({ currentUser }) {
         ...employee,
         id,
         employee_name: employee.employee_name || employee.name || existing?.employee_name || "Unnamed employee",
+        department_name: employee.department_name || existing?.department_name || departmentByUserId.get(id) || "",
+        department: employee.department || existing?.department || departmentByUserId.get(id) || "",
       });
     });
     setEmployees([...uniqueEmployees.values()]);
@@ -154,11 +186,28 @@ function CompanySetup({ currentUser }) {
       !assignedToOtherBranches.has(employeeId)
     );
   });
+  const employeeDepartments = [...new Set(availableEmployees.map((employee) =>
+    String(employee.department_name || employee.department || "Unassigned").trim() || "Unassigned"
+  ))].sort((a, b) => a.localeCompare(b));
+  const visibleEmployees = availableEmployees.filter((employee) => {
+    const term = employeeSearchTerm.trim().toLowerCase();
+    const name = employee.employee_name || employee.name || employee.employee_id || "Unnamed employee";
+    const matchesSearch = !term || `${name} ${employee.employee_id || ""}`.toLowerCase().includes(term);
+    const department = String(employee.department_name || employee.department || "Unassigned").trim() || "Unassigned";
+    const matchesDepartment = employeeDepartmentFilter === "all" || department === employeeDepartmentFilter;
+    const selected = selectedEmployeeIds.includes(String(employee.id || employee._id || ""));
+    const matchesSelection = employeeSelectionFilter === "all" || (employeeSelectionFilter === "selected" ? selected : !selected);
+    return matchesSearch && matchesDepartment && matchesSelection;
+  });
+  const companyFormDirty = JSON.stringify({ ...formValues, employee_ids: [...(formValues.employee_ids || [])].map(String).sort() }) !== JSON.stringify({ ...originalFormValues, employee_ids: [...(originalFormValues.employee_ids || [])].map(String).sort() });
 
   // Add and edit share one form; editingId selects POST versus PUT on submit.
   const openAddForm = () => {
     setEditingId(null);
     setFormValues(emptyCompany);
+    setOriginalFormValues(emptyCompany);
+    setEmployeeDepartmentFilter("all");
+    setEmployeeSelectionFilter("all");
     setEmployeeSearchTerm("");
     setEmployeeDropdownOpen(false);
     setFeedback({ type: "", message: "" });
@@ -169,6 +218,9 @@ function CompanySetup({ currentUser }) {
   const openEditForm = (company) => {
     setEditingId(company.id);
     setFormValues(toFormCompany(company));
+    setOriginalFormValues(toFormCompany(company));
+    setEmployeeDepartmentFilter("all");
+    setEmployeeSelectionFilter("all");
     setEmployeeSearchTerm("");
     setEmployeeDropdownOpen(false);
     setFeedback({ type: "", message: "" });
@@ -179,6 +231,9 @@ function CompanySetup({ currentUser }) {
   const closeForm = () => {
     setEditingId(null);
     setFormValues(emptyCompany);
+    setOriginalFormValues(emptyCompany);
+    setEmployeeDepartmentFilter("all");
+    setEmployeeSelectionFilter("all");
     setEmployeeSearchTerm("");
     setEmployeeDropdownOpen(false);
     setFeedback({ type: "", message: "" });
@@ -188,6 +243,12 @@ function CompanySetup({ currentUser }) {
   const handleChange = (event) => {
     const { name, value } = event.target;
     setFormValues((currentValues) => ({ ...currentValues, [name]: value }));
+    setFeedback({ type: "", message: "" });
+  };
+
+  const handleLetterheadChange = (event) => {
+    const { name, value } = event.target;
+    setFormValues((currentValues) => ({ ...currentValues, letterhead: { ...currentValues.letterhead, [name]: value } }));
     setFeedback({ type: "", message: "" });
   };
 
@@ -213,6 +274,9 @@ function CompanySetup({ currentUser }) {
       location: formValues.location.trim(),
       branch_code: formValues.branch_code.trim(),
       employee_ids: formValues.employee_ids || [],
+      letterhead: Object.fromEntries(
+        Object.keys(emptyLetterhead).map((key) => [key, String(formValues.letterhead?.[key] || "").trim()]),
+      ),
     };
 
     try {
@@ -312,13 +376,19 @@ function CompanySetup({ currentUser }) {
       )}
 
       {isFormOpen && (
-        <div className="card border-0 shadow-sm mb-4">
-          <div className="card-body p-4">
-            <h5 className="card-title mb-4">
-              {editingId === null ? "Add Branch / Legal Entity" : "Edit Branch / Legal Entity"}
-            </h5>
-
-            <form onSubmit={handleSubmit}>
+        <div className="modal d-block company-setup-modal" tabIndex="-1" role="dialog"
+          aria-modal="true" aria-labelledby="company-setup-modal-title"
+          style={{ backgroundColor: "rgba(0, 0, 0, 0.5)", zIndex: 1060 }}>
+          <div className="modal-dialog modal-lg modal-dialog-centered modal-dialog-scrollable">
+            <div className="modal-content">
+              <div className="modal-header">
+                <h5 className="modal-title" id="company-setup-modal-title">
+                  {editingId === null ? "Add Branch / Legal Entity" : "Edit Branch / Legal Entity"}
+                </h5>
+                <button type="button" className="btn-close" onClick={closeForm} aria-label="Close" disabled={isSaving} />
+              </div>
+              <form onSubmit={handleSubmit}>
+                <div className="modal-body">
               <div className="row g-3">
                 {companyFields.map(([name, label]) => (
                   <div className="col-md-6" key={name}>
@@ -369,6 +439,28 @@ function CompanySetup({ currentUser }) {
                           autoFocus
                         />
                       </div>
+                      <div className="row g-2 px-1 mb-2">
+                        <div className="col-sm-6">
+                          <select className="form-select form-select-sm" aria-label="Filter employees by department" value={employeeDepartmentFilter} onChange={(event) => setEmployeeDepartmentFilter(event.target.value)}>
+                            <option value="all">All departments</option>
+                            {employeeDepartments.map((department) => <option key={department} value={department}>{department}</option>)}
+                          </select>
+                        </div>
+                        <div className="col-sm-6">
+                          <select className="form-select form-select-sm" aria-label="Filter selected employees" value={employeeSelectionFilter} onChange={(event) => setEmployeeSelectionFilter(event.target.value)}>
+                            <option value="all">Selected and unselected</option>
+                            <option value="selected">Selected employees</option>
+                            <option value="unselected">Unselected employees</option>
+                          </select>
+                        </div>
+                      </div>
+                      <div className="d-flex justify-content-between align-items-center px-2 pb-2 border-bottom mb-1">
+                        <small className="text-muted">{visibleEmployees.length} matching employees</small>
+                        <div className="d-flex gap-2">
+                          <button type="button" className="btn btn-link btn-sm p-0 text-decoration-none" onClick={() => setFormValues((current) => ({ ...current, employee_ids: [...new Set([...(current.employee_ids || []).map(String), ...visibleEmployees.map((employee) => String(employee.id || employee._id))])] }))}>Select all</button>
+                          <button type="button" className="btn btn-link btn-sm p-0 text-decoration-none" onClick={() => { const visibleIds = new Set(visibleEmployees.map((employee) => String(employee.id || employee._id))); setFormValues((current) => ({ ...current, employee_ids: (current.employee_ids || []).filter((id) => !visibleIds.has(String(id))) })); }}>Unselect all</button>
+                        </div>
+                      </div>
                       {(formValues.employee_ids || []).length > 0 && (
                         <div className="d-flex justify-content-between align-items-center px-2 pb-2 mb-1 border-bottom">
                           <small className="text-muted">{formValues.employee_ids.length} selected</small>
@@ -379,12 +471,7 @@ function CompanySetup({ currentUser }) {
                           >Clear all</button>
                         </div>
                       )}
-                      {availableEmployees
-                        .filter((employee) => {
-                          const term = employeeSearchTerm.trim().toLowerCase();
-                          const name = employee.employee_name || employee.name || employee.employee_id || "Unnamed employee";
-                          return !term || `${name} ${employee.employee_id || ""}`.toLowerCase().includes(term);
-                        })
+                      {visibleEmployees
                         .map((employee) => {
                           const employeeId = String(employee.id || employee._id || "").trim();
                           const selected = (formValues.employee_ids || []).map(String).includes(employeeId);
@@ -412,11 +499,7 @@ function CompanySetup({ currentUser }) {
                             </label>
                           );
                         })}
-                      {availableEmployees.filter((employee) => {
-                        const term = employeeSearchTerm.trim().toLowerCase();
-                        const name = employee.employee_name || employee.name || employee.employee_id || "Unnamed employee";
-                        return !term || `${name} ${employee.employee_id || ""}`.toLowerCase().includes(term);
-                      }).length === 0 && (
+                      {visibleEmployees.length === 0 && (
                         <div className="text-muted small text-center py-3">
                            {employees.length === 0
                              ? "No active employees were returned by Employee Master. Check that employee accounts are active and reload this page."
@@ -442,24 +525,50 @@ function CompanySetup({ currentUser }) {
                 )}
                 <div className="form-text">Open the dropdown and check one or more employees. You can select multiple employees without holding Ctrl.</div>
               </div>
+              <fieldset className="mt-4 border-top pt-3">
+                <legend className="fs-6 fw-semibold mb-1">PDF letterhead</legend>
+                <div className="form-text mt-0 mb-2">
+                  Printed on the header and footer of Performance Improvement Plan and offer letter PDFs. Leave a field empty to omit it; the brand name falls back to the legal entity.
+                </div>
+                <div className="row g-3">
+                  {letterheadFields.map(([name, label, placeholder, maxLength]) => (
+                    <div className="col-md-6" key={name}>
+                      <label htmlFor={`letterhead-${name}`} className="form-label">{label}</label>
+                      <input
+                        id={`letterhead-${name}`}
+                        name={name}
+                        type={name === "email" ? "email" : "text"}
+                        className="form-control"
+                        value={formValues.letterhead?.[name] || ""}
+                        onChange={handleLetterheadChange}
+                        placeholder={placeholder}
+                        maxLength={maxLength}
+                      />
+                    </div>
+                  ))}
+                  <div className="col-12">
+                    <label htmlFor="letterhead-accreditation" className="form-label">Accreditation line</label>
+                    <textarea
+                      id="letterhead-accreditation"
+                      name="accreditation"
+                      className="form-control"
+                      rows={2}
+                      maxLength={600}
+                      value={formValues.letterhead?.accreditation || ""}
+                      onChange={handleLetterheadChange}
+                      placeholder="(Approved by ... License No: ... | IEC Number: ... | An ISO 9001 2008 certified institution)"
+                    />
+                  </div>
+                </div>
+              </fieldset>
 
-              <div className="company-form-actions d-flex justify-content-end gap-2 mt-4">
-                <button
-                  type="button"
-                  className="btn btn-outline-secondary"
-                  onClick={closeForm}
-                >
-                  Cancel
-                </button>
-                <button
-                  type="submit"
-                  className="btn btn-primary"
-                  disabled={isSaving}
-                >
-                  {isSaving ? "Saving..." : "Save"}
-                </button>
-              </div>
-            </form>
+                </div>
+                <div className="modal-footer company-form-actions">
+                  <button type="button" className="btn btn-outline-secondary" onClick={closeForm} disabled={isSaving}>Cancel</button>
+                  <button type="submit" className="btn btn-primary" disabled={isSaving || !companyFormDirty}>{isSaving ? "Saving..." : "Save"}</button>
+                </div>
+              </form>
+            </div>
           </div>
         </div>
       )}

@@ -28,9 +28,9 @@ class InsertResult:
 class HolidayApiTests(unittest.TestCase):
     def test_f005_routes_are_registered(self):
         routes = {
-            (route.path, method)
-            for route in app.routes
-            for method in (getattr(route, "methods", None) or set())
+            (path, method.upper())
+            for path, operations in app.openapi()["paths"].items()
+            for method in operations
         }
         expected_routes = {
             ("/api/holiday-calendars", "GET"),
@@ -48,8 +48,8 @@ class HolidayApiTests(unittest.TestCase):
         }
         self.assertTrue(expected_routes.issubset(routes))
 
-    @patch("app.main.holidays_collection")
-    @patch("app.main.get_holiday_calendar_reference")
+    @patch("app.core_routes.holidays_collection")
+    @patch("app.core_routes.get_holiday_calendar_reference")
     def test_holiday_date_must_match_calendar_year(self, get_calendar, holidays):
         calendar_id = str(ObjectId())
         get_calendar.return_value = {"calendar_year": 2026}
@@ -65,17 +65,19 @@ class HolidayApiTests(unittest.TestCase):
         self.assertEqual(context.exception.status_code, 400)
         holidays.insert_one.assert_not_called()
 
-    @patch("app.main.employee_holiday_calendars_collection")
-    @patch("app.main.get_holiday_calendar_reference")
-    @patch("app.main.validate_employee_reference")
+    @patch("app.core_routes.employee_holiday_calendars_collection")
+    @patch("app.core_routes.get_holiday_calendar_reference")
+    @patch("app.core_routes.validate_employee_reference")
     def test_employee_assignment_rejects_duplicate_active_assignment(
         self, validate_employee, get_calendar, assignments
     ):
-        assignments.find_one.return_value = {"_id": ObjectId()}
         payload = EmployeeHolidayCalendarPayload(
             employee_id=str(ObjectId()),
             calendar_id=str(ObjectId()),
         )
+        validate_employee.return_value = {"employee_id": payload.employee_id}
+        get_calendar.return_value = {"calendar_year": 2026}
+        assignments.find_one.return_value = {"_id": ObjectId()}
 
         with self.assertRaises(HTTPException) as context:
             assign_employee_holiday_calendar(payload)
@@ -93,7 +95,7 @@ class HolidayApiTests(unittest.TestCase):
         self.assertEqual(payload.location, "Chennai")
         self.assertEqual(payload.calendar_year, 2026)
 
-    @patch("app.main.companies_collection")
+    @patch("app.core_routes.companies_collection")
     def test_company_creation_rejects_an_existing_company(self, companies):
         companies.count_documents.return_value = 1
         payload = CompanyPayload(
@@ -101,6 +103,7 @@ class HolidayApiTests(unittest.TestCase):
             legal_entity="Example LLC",
             branch="Head Office",
             location="Chennai",
+            employee_ids=[],
         )
         with self.assertRaises(HTTPException) as context:
             create_company(payload)
@@ -119,9 +122,9 @@ class HolidayApiTests(unittest.TestCase):
             validate_holiday_date({"calendar_year": yesterday.year}, yesterday)
         self.assertEqual(context.exception.status_code, 400)
 
-    @patch("app.main.holiday_calendar_reminders_collection")
-    @patch("app.main.holiday_calendars_collection")
-    @patch("app.main.create_system_notification")
+    @patch("app.core_routes.holiday_calendar_reminders_collection")
+    @patch("app.core_routes.holiday_calendars_collection")
+    @patch("app.core_routes.create_system_notification")
     def test_calendar_reminder_targets_next_year_hr_admins(
         self, create_notification, calendars, reminders
     ):

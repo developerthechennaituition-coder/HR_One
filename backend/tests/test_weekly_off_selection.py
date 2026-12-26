@@ -2,7 +2,7 @@
 
 import os
 import unittest
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from unittest.mock import patch
 
 os.environ.setdefault("MONGODB_DATABASE", "hrms_weekly_off_selection_test")
@@ -51,11 +51,23 @@ class WeeklyOffSelectionTests(unittest.TestCase):
             "role": "Employee", "is_active": True,
         }
         self.employee["reporting_manager_id"] = str(self.manager["_id"])
+        self.hod = {
+            "_id": ObjectId(), "name": "HOD", "employee_id": "HOD1",
+            "role": "HR Manager", "is_active": True,
+        }
+        self.manager["reporting_manager_id"] = str(self.hod["_id"])
         self.admin = {
             "_id": ObjectId(), "name": "HR Admin", "employee_id": "HR1",
             "role": "HR Admin", "is_active": True,
         }
-        db["users"].insert_many([self.employee.copy(), self.manager.copy(), self.admin.copy()])
+        self.employee["hod_id"] = str(self.hod["_id"])
+        self.employee["hr_admin_id"] = str(self.admin["_id"])
+        db["users"].insert_many([
+            self.employee.copy(),
+            self.manager.copy(),
+            self.hod.copy(),
+            self.admin.copy(),
+        ])
         patchers = (
             patch.object(weekly_off_selection, "company_today", return_value=self.today),
             patch.object(attendance_requests, "company_today", return_value=self.today),
@@ -71,6 +83,8 @@ class WeeklyOffSelectionTests(unittest.TestCase):
             return self.admin
         if authorization == "Bearer manager":
             return self.manager
+        if authorization == "Bearer hod":
+            return self.hod
         if authorization == "Bearer employee":
             return self.employee
         raise HTTPException(401, "Authentication required")
@@ -136,6 +150,11 @@ class WeeklyOffSelectionTests(unittest.TestCase):
         self.assertEqual(wrong_approver.exception.status_code, 403)
         weekly_off_selection.decide_weekly_off_selection(
             request["id"], weekly_off_selection.WeeklyOffDecisionPayload(action="approve"), "Bearer manager",
+        )
+        forwarded = db["attendance_requests"].find_one({"_id": ObjectId(request["id"])})
+        self.assertEqual(forwarded["approval_stage"], "line_manager")
+        weekly_off_selection.decide_weekly_off_selection(
+            request["id"], weekly_off_selection.WeeklyOffDecisionPayload(action="approve"), "Bearer hod",
         )
         attendance = db["attendance"].find_one({
             "user_id": str(self.employee["_id"]), "attendance_date": self.today.isoformat(),
@@ -352,23 +371,31 @@ class WeeklyOffSelectionTests(unittest.TestCase):
         self.assertEqual(second["previous_weekly_off_date"], first_date.isoformat())
 
 
-    def test_reporting_manager_approved_weekly_off_cancellation_requires_same_approver(self):
+    def test_final_approver_weekly_off_cancellation_requires_same_approver(self):
         selected = self.select([self.today])["requests"][0]
         self.assertEqual(selected["status"], "pending")
         weekly_off_selection.decide_weekly_off_selection(
             selected["id"], weekly_off_selection.WeeklyOffDecisionPayload(action="approve"), "Bearer manager",
         )
+        weekly_off_selection.decide_weekly_off_selection(
+            selected["id"], weekly_off_selection.WeeklyOffDecisionPayload(action="approve"), "Bearer hod",
+        )
         result = weekly_off_selection.cancel_my_weekly_off_selection(selected["id"], "Bearer employee")
         self.assertEqual(result["cancellation"]["status"], "pending")
-        self.assertEqual(result["cancellation"]["approver_id"], str(self.manager["_id"]))
+        self.assertEqual(result["cancellation"]["approver_id"], str(self.hod["_id"]))
         self.assertTrue(result["notification_sent"])
         self.assertIsNotNone(db["leave_notifications"].find_one({
             "weekly_off_request_id": selected["id"],
-            "recipient_user_id": str(self.manager["_id"]),
+            "recipient_user_id": str(self.hod["_id"]),
             "notification_type": "weekly_off_cancellation",
         }))
+        with self.assertRaises(HTTPException) as wrong_approver:
+            weekly_off_selection.decide_weekly_off_cancellation(
+                selected["id"], weekly_off_selection.WeeklyOffDecisionPayload(action="approve"), "Bearer manager",
+            )
+        self.assertEqual(wrong_approver.exception.status_code, 403)
         weekly_off_selection.decide_weekly_off_cancellation(
-            selected["id"], weekly_off_selection.WeeklyOffDecisionPayload(action="approve"), "Bearer manager",
+            selected["id"], weekly_off_selection.WeeklyOffDecisionPayload(action="approve"), "Bearer hod",
         )
         self.assertEqual(db["attendance_requests"].find_one({"_id": ObjectId(selected["id"])})["status"], "cancelled")
         self.assertIsNone(db["attendance"].find_one({

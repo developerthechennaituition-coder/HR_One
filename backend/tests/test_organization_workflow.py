@@ -90,7 +90,7 @@ class OrganizationWorkflowTests(unittest.TestCase):
         self.designations = InMemoryCollection()
         self.employees = InMemoryCollection()
         self.collections_patch = patch.multiple(
-            "app.main",
+            "app.core_routes",
             companies_collection=self.companies,
             business_units_collection=self.business_units,
             departments_collection=self.departments,

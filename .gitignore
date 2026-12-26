@@ -1,5 +1,7 @@
-# Environment variables
+# Environment variables (keep only the example templates)
 .env
+.env.*
+!.env.example
 
 # Python virtual environment
 venv/
@@ -10,6 +12,7 @@ node_modules/
 
 # Build output
 dist/
+backend/var/
 
 # Python cache
 __pycache__/
@@ -17,3 +20,37 @@ __pycache__/
 
 # Ignore frontend Apache configuration
 .htaccess
+# Backend runtime logs (GPS upload log)
+backend/logs/
+
+# Firebase service-account keys (server wake push)
+*firebase-adminsdk*.json
+backend/secrets/
+
+# Test caches, coverage and log output
+.pytest_cache/
+.coverage
+htmlcov/
+*.log
+
+# Zip archives made for deployment
+*.zip
+
+# Local HTTPS certificates and private keys
+certs/
+*.pem
+*.key
+*.p12
+*.pfx
+
+# Android signing files and built apps
+*.jks
+*.keystore
+keystore.properties
+*.apk
+*.aab
+
+# Editor and OS files
+.idea/
+.DS_Store
+Thumbs.db

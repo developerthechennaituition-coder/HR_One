@@ -5,6 +5,7 @@ import RejectDialog from "../components/documents/RejectDialog.jsx";
 import StatusBadge from "../components/documents/StatusBadge.jsx";
 import { documentName, formatDate, formatSize } from "../components/documents/documentUtils.js";
 import { getPendingDocuments, openDocumentFile, reviewDocument } from "../services/employeeDocumentsApi.js";
+import useLiveRefresh from "../services/useLiveRefresh.js";
 
 function isHrAdminSession() {
   try {
@@ -34,6 +35,7 @@ function ReviewQueue({ onOpenEmployee, onCountChange }) {
   }, [onCountChange]);
 
   useEffect(() => { load(); }, [load]);
+  useLiveRefresh(load);
 
   const run = async (doc, action, message) => {
     setBusyId(doc.id);

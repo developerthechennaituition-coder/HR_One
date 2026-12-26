@@ -1,6 +1,8 @@
 import { getOrganizationTimezone } from "../services/organizationTime.js";
 import { useEffect, useMemo, useState } from "react";
 import { HRONE_API_BASE } from "../config/api.js";
+import { isNativeApp } from "../services/pdfFiles.js";
+import { saveFileInApp } from "../services/nativeFiles.js";
 
 const API = `${HRONE_API_BASE}/api/attendance`;
 
@@ -108,14 +110,18 @@ export default function AttendanceExportModal({ departments = [], getHeaders, on
       const disposition = response.headers.get("Content-Disposition") || "";
       const filename = disposition.match(/filename="?([^";]+)"?/i)?.[1]
         || `Daily_Attendance_Report_${month}_${year}.xlsx`;
-      const objectUrl = window.URL.createObjectURL(blob);
-      const link = document.createElement("a");
-      link.href = objectUrl;
-      link.download = filename;
-      document.body.appendChild(link);
-      link.click();
-      link.remove();
-      window.URL.revokeObjectURL(objectUrl);
+      if (isNativeApp()) {
+        await saveFileInApp(blob, filename);
+      } else {
+        const objectUrl = window.URL.createObjectURL(blob);
+        const link = document.createElement("a");
+        link.href = objectUrl;
+        link.download = filename;
+        document.body.appendChild(link);
+        link.click();
+        link.remove();
+        window.URL.revokeObjectURL(objectUrl);
+      }
       setNotice(`Attendance report generated for ${selected.length} employee(s).`);
     } catch (err) {
       setError(err.message || "Unable to generate the attendance Excel report.");

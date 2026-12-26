@@ -41,14 +41,16 @@ import os
 import re
 import secrets
 import hashlib
+import hmac
 import smtplib
 import calendar
+from contextlib import contextmanager
 from email.message import EmailMessage
 from urllib.parse import quote, urlsplit
 from datetime import date, datetime, time, timedelta, timezone
 from io import BytesIO
 from time import time as unix_time
-from typing import Any, Literal
+from typing import Any, Callable, Literal
 
 from bson import ObjectId
 from fastapi import APIRouter, Header, HTTPException, Query, Request, Response, status
@@ -84,16 +86,41 @@ from app.attendance_calculations import (
     half_day_status_override,
     permission_minutes_outside_total_duration,
 )
-from app.attendance_export import build_multi_employee_attendance_workbook
+from app.attendance_export import (
+    build_multi_employee_attendance_workbook,
+    manual_punch_days,
+    manual_punch_fill,
+    manual_punch_text,
+)
 
 load_dotenv()
+from app.wfh_face_attempts import (
+    CLIENT_STAGES as WFH_ATTEMPT_CLIENT_STAGES,
+    MAX_CLIENT_EVENTS_PER_DAY as WFH_ATTEMPT_MAX_CLIENT_EVENTS_PER_DAY,
+    attempt_detail as wfh_attempt_detail,
+    client_events_today as wfh_attempt_client_events_today,
+    ensure_wfh_face_attempt_indexes,
+    record_attempt_event as _record_wfh_attempt_event,
+    summarize_attempts as wfh_summarize_attempts,
+    wfh_face_attempts_collection,
+)
+from app.wfh_face_devices import (
+    active_device_template,
+    delete_device_templates,
+    device_class_for,
+    device_templates_for_admin,
+    device_templates_summary,
+    ensure_wfh_face_device_indexes,
+    suggested_device_classes,
+)
 from app.wfh_biometrics import (
+    FaceCheckError,
+    verify_face_templates,
     create_face_template,
     decode_frames,
     decrypt_face_photo,
     encrypt_face_photo,
     encrypt_face_template,
-    verify_face_template,
 )
 
 
@@ -103,8 +130,20 @@ router = APIRouter(
 )
 logger = logging.getLogger(__name__)
 WFH_MAX_LOCATION_ACCURACY_METERS = 100
+# Native Android reports on a 60-second cadence; allow two missed cycles plus buffer
+# before classifying a session as GPS unavailable.
+WFH_GPS_STALE_AFTER_SECONDS = 300
+# With the screen off, Android (Doze) and phone makers' battery managers hold
+# back network access, so a phone's readings often arrive in a batch a few
+# minutes late. Five minutes without any contact before "GPS unavailable"
+# keeps those delays from looking like outages.
 WFH_MAX_ALLOWED_RADIUS_METERS = 5000
+# Smaller areas cannot be told apart from normal indoor GPS error.
+WFH_MIN_ALLOWED_RADIUS_METERS = 50
+# A registered WFH location must be at least this accurate (after averaging).
+WFH_REGISTRATION_MAX_ACCURACY_METERS = 20.0
 WFH_MAX_LOCATION_AGE_SECONDS = 120
+WFH_MAX_OFFLINE_LOCATION_AGE_SECONDS = 24 * 60 * 60
 WFH_MAX_LOCATION_FUTURE_SKEW_SECONDS = 120
 WFH_LATE_CHECK_IN_REQUEST_TYPE = "wfh_late_check_in"
 WFH_LATE_CHECK_IN_EXTENSION = timedelta(hours=2)
@@ -135,13 +174,14 @@ wfh_email_sessions_collection = db["wfh_email_verification_sessions"]
 # Shared with the Leave module's permission workflow (approval queue/decisions).
 permission_requests_collection = db["permission_requests"]
 wfh_date_preferences_collection = db["wfh_date_preferences"]
+wfh_late_check_in_drafts_collection = db["wfh_late_check_in_drafts"]
 
 
 # ---------------------------------------------------------------------------
 # Company settings
 # ---------------------------------------------------------------------------
 
-from app.timezone import ORG_TIMEZONE as COMPANY_TZ
+from app.timezone import ORG_TIMEZONE as COMPANY_TZ, ORG_TIMEZONE_NAME
 
 COMPANY_START_TIME = os.getenv(
     "COMPANY_START_TIME",
@@ -389,6 +429,12 @@ class AttendanceResponse(BaseModel):
     break_duration: str | None = None
     working_intervals: list[dict[str, Any]] | None = None
     break_intervals: list[dict[str, Any]] | None = None
+    wfh_sessions: list[dict[str, Any]] | None = None
+    wfh_day_completed: bool | None = None
+    wfh_attendance_state: str | None = None
+    wfh_manual_pending: bool | None = None
+    wfh_manual_rejected: bool | None = None
+    wfh_manual: dict[str, Any] | None = None
     half_day_present: str | None = None
     calculated_attendance_status: str | None = None
     half_day_present_side: str | None = None
@@ -448,11 +494,12 @@ class AttendanceResponse(BaseModel):
 
 class WfhSettingsPayload(BaseModel):
     is_wfh_enabled: bool
+    gps_track_enabled: bool = False
     home_latitude: float | None = Field(default=None, ge=-90, le=90)
     home_longitude: float | None = Field(default=None, ge=-180, le=180)
     allowed_radius: float = Field(
         default=100,
-        gt=0,
+        ge=WFH_MIN_ALLOWED_RADIUS_METERS,
         le=WFH_MAX_ALLOWED_RADIUS_METERS,
     )
     home_location_accuracy_meters: float | None = Field(default=None, gt=0)
@@ -496,7 +543,7 @@ class WfhApprovedLocationPayload(BaseModel):
     name: str = Field(min_length=2, max_length=80)
     latitude: float = Field(ge=-90, le=90)
     longitude: float = Field(ge=-180, le=180)
-    allowed_radius: float = Field(default=100, gt=0, le=WFH_MAX_ALLOWED_RADIUS_METERS)
+    allowed_radius: float = Field(default=100, ge=WFH_MIN_ALLOWED_RADIUS_METERS, le=WFH_MAX_ALLOWED_RADIUS_METERS)
     verification_method: Literal["browser", "manual"] = "manual"
     accuracy_meters: float | None = Field(default=None, gt=0)
     location_timestamp: float | None = Field(default=None, gt=0)
@@ -547,8 +594,28 @@ class WfhLocationPayload(BaseModel):
         return value
 
 
-class WfhChallengePayload(BaseModel):
-    purpose: Literal["register", "check_in", "check_out"]
+class WfhAttemptFields(BaseModel):
+    """Lets the server group the requests of one verification attempt.
+
+    Optional, so older app versions keep working (each request then counts as
+    its own attempt).
+    """
+
+    attempt_id: str | None = Field(default=None, max_length=64)
+    # Milliseconds since the employee pressed Continue, from the device.
+    client_elapsed_ms: float | None = Field(default=None, ge=0)
+    client_platform: str | None = Field(default=None, max_length=20)
+    # "guided" (live on-device face guide) or "timed" (fixed-timer capture).
+    capture_mode: Literal["guided", "timed"] | None = None
+
+
+# Face registration challenges: the main template, or the second template
+# for the employee's other device type (app.wfh_face_devices).
+WFH_REGISTER_PURPOSES = ("register", "register_device")
+
+
+class WfhChallengePayload(WfhAttemptFields):
+    purpose: Literal["register", "register_device", "check_in", "check_out"]
     latitude: float | None = Field(default=None, ge=-90, le=90)
     longitude: float | None = Field(default=None, ge=-180, le=180)
     accuracy_m: float | None = Field(default=None, gt=0)
@@ -556,7 +623,7 @@ class WfhChallengePayload(BaseModel):
     location_age_ms: float | None = Field(default=None, ge=0)
 
 
-class WfhFacePayload(BaseModel):
+class WfhFacePayload(WfhAttemptFields):
     challenge_id: str = Field(min_length=20, max_length=100)
     frames: list[str] = Field(min_length=8, max_length=24)
 
@@ -565,9 +632,18 @@ class WfhLocationVerifyPayload(WfhLocationPayload):
     purpose: Literal["check_in", "check_out"]
 
 
-class WfhAttendancePayload(WfhLocationPayload):
+class WfhAttendancePayload(WfhLocationPayload, WfhAttemptFields):
     challenge_id: str = Field(min_length=20, max_length=100)
     frames: list[str] = Field(min_length=8, max_length=24)
+    finish_day: bool = False
+
+
+class WfhClientAttemptPayload(WfhAttemptFields):
+    """A failure that happened on the device and never reached the server."""
+
+    purpose: Literal["register", "register_device", "check_in", "check_out"]
+    stage: Literal["gps", "camera", "capture", "network", "timeout", "client_error"]
+    reason: str | None = Field(default=None, max_length=300)
 
 
 # ---------------------------------------------------------------------------
@@ -610,6 +686,9 @@ def ensure_attendance_indexes() -> None:
         "expires_at",
         expireAfterSeconds=0,
     )
+    wfh_liveness_challenges_collection.create_index([("user_id", 1), ("purpose", 1)])
+    ensure_wfh_face_attempt_indexes()
+    ensure_wfh_face_device_indexes()
     wfh_email_tokens_collection.create_index("token_hash", unique=True)
     wfh_email_tokens_collection.create_index("expires_at", expireAfterSeconds=0)
     wfh_email_tokens_collection.create_index([("user_id", 1), ("created_at", -1)])
@@ -619,6 +698,11 @@ def ensure_attendance_indexes() -> None:
         [("user_id", 1), ("preference_date", 1)],
         unique=True,
         name="uniq_wfh_employee_preference_date",
+    )
+    wfh_late_check_in_drafts_collection.create_index("expires_at", expireAfterSeconds=0)
+    wfh_late_check_in_drafts_collection.create_index(
+        [("user_id", 1), ("attendance_date", 1)], unique=True,
+        name="uniq_wfh_late_check_in_draft_per_day",
     )
     # One late check-in request per employee per day, so repeated attempts
     # cannot create duplicate requests/notifications or repeated extensions.
@@ -705,6 +789,46 @@ def _require_hr_admin(
             message,
         )
 
+    return user
+
+
+# HRMS stores the HOD role as "HR Manager"; accept the older labels as well.
+HOD_ATTENDANCE_ROLES = {"hr manager", "hod", "head of department"}
+
+
+def _attendance_view_scope(
+    authorization: str | None,
+    message: str,
+) -> tuple[dict[str, Any], set[str] | None]:
+    """Who may read Employee Attendance, and for which employees.
+
+    HR Admin / Administrator: every employee (``None``). HOD: only employees
+    allocated under their authority, resolved with the same rule as WFH team
+    tracking. Everyone else is refused. Export stays HR Admin-only and does
+    not use this helper.
+    """
+    user = _current_user(authorization)
+    role = str(user.get("role", "")).strip().lower()
+    if role in {"hr admin", "administrator"}:
+        return user, None
+    if role in HOD_ATTENDANCE_ROLES:
+        allowed_ids, _ = wfh_tracking_scope(user)
+        return user, set(allowed_ids)
+    raise HTTPException(status.HTTP_403_FORBIDDEN, message)
+
+
+def _require_attendance_viewer(
+    authorization: str | None,
+    target_user_id: str,
+    message: str,
+) -> dict[str, Any]:
+    """HR Admin, or an HOD viewing an employee allocated to them."""
+    user, allowed_ids = _attendance_view_scope(authorization, message)
+    if allowed_ids is not None and str(target_user_id) not in allowed_ids:
+        raise HTTPException(
+            status.HTTP_403_FORBIDDEN,
+            "You can view attendance only for employees allocated under your authority.",
+        )
     return user
 
 
@@ -1144,6 +1268,59 @@ def _sync_leave_for_user_range(
 # Response builder
 # ---------------------------------------------------------------------------
 
+def wfh_manual_summary(record: dict[str, Any] | None) -> dict[str, Any] | None:
+    """Manual WFH punches of one attendance day, for HR screens.
+
+    A manual check-in/out is made after repeated face verification failures
+    (app.wfh_manual_attendance). Returns None when the day has none; else the
+    overall status ("pending", "rejected" or "approved"), a short label and
+    each manual punch, plus sessions removed because a manual punch was
+    rejected.
+    """
+    if not record:
+        return None
+    punches: list[dict[str, Any]] = []
+    for session in record.get("wfh_sessions") or []:
+        if not isinstance(session, dict):
+            continue
+        for kind in ("check_in", "check_out"):
+            if session.get(f"{kind}_verification") != "manual":
+                continue
+            punches.append({
+                "punch": kind,
+                "time": str(session.get(f"{kind}_time") or "")[:5] or None,
+                "status": session.get(f"{kind}_manual_status") or "pending",
+                "request_id": session.get(f"{kind}_manual_request_id"),
+                "session_id": session.get("session_id"),
+            })
+    removed = [
+        {
+            "session_id": item.get("session_id"),
+            "request_id": item.get("request_id"),
+            "check_in_time": str(item.get("check_in_time") or "")[:5] or None,
+            "check_out_time": str(item.get("check_out_time") or "")[:5] or None,
+        }
+        for item in record.get("wfh_removed_sessions") or []
+        if isinstance(item, dict)
+    ]
+    if not punches and not removed:
+        return None
+    if any(item["status"] == "pending" for item in punches):
+        status_value = "pending"
+    elif removed:
+        status_value = "rejected"
+    else:
+        status_value = "approved"
+    words = {"check_in": "check-in", "check_out": "check-out"}
+    parts = [f"Manual {words[item['punch']]} {item['time'] or ''}".strip() + f" ({item['status']})" for item in punches]
+    if removed:
+        parts.append(
+            "Absent: manual check-in rejected" if record.get("wfh_manual_rejected")
+            else f"{len(removed)} session(s) removed after rejection"
+        )
+    return {"status": status_value, "label": " · ".join(parts), "punches": punches, "removed_sessions": removed}
+
+
 def _to_response(
     record: dict[str, Any],
     user: dict[str, Any],
@@ -1266,6 +1443,13 @@ def _to_response(
         "check_in_at": record.get("check_in_at"),
         "check_out_at": record.get("check_out_at"),
         "wfh_breaks": record.get("wfh_breaks", []),
+        "wfh_sessions": record.get("wfh_sessions", []),
+        "wfh_day_completed": bool(record.get("wfh_day_completed", bool(record.get("check_out_time")))),
+        "wfh_attendance_state": record.get("wfh_attendance_state") or ("Completed" if record.get("check_out_time") else "Working" if record.get("check_in_time") else "Not Checked In"),
+        # A manual check-in/out (after failed face verification) awaiting approval.
+        "wfh_manual_pending": bool(record.get("wfh_manual_pending")),
+        "wfh_manual_rejected": bool(record.get("wfh_manual_rejected")),
+        "wfh_manual": wfh_manual_summary(record),
         "created_at": record.get(
             "created_at"
         ),
@@ -1375,14 +1559,14 @@ def _send_wfh_verification_email(recipient: str, employee_name: str, link: str, 
 
     action_label = {"register": "face registration", "check_in": "WFH check-in", "check_out": "WFH check-out"}[purpose]
     message = EmailMessage()
-    message["Subject"] = f"HR One secure WFH {action_label} verification"
+    message["Subject"] = f"HRMS secure WFH {action_label} verification"
     message["From"] = sender
     message["To"] = recipient
     message.set_content(
         f"Hello {employee_name or 'Employee'},\n\n"
         f"You requested a secure fallback for {action_label}. Open this link on the device you want to use for face and live-location verification:\n\n"
         f"{link}\n\nThis link expires in 15 minutes and can be used only once for this action. It does not bypass face, liveness, location-accuracy or geofence checks.\n\n"
-        "If you did not request this, ignore this email and contact HR.\n\nHR One"
+        "If you did not request this, ignore this email and contact HR.\n\nHRMS"
     )
     if port == 465:
         with smtplib.SMTP_SSL(host, port, timeout=20) as smtp:
@@ -1420,6 +1604,65 @@ def _calculate_distance_meters(
         + math.cos(lat_a) * math.cos(lat_b) * math.sin(lon_delta / 2) ** 2
     )
     return earth_radius_m * 2 * math.asin(math.sqrt(min(1, haversine)))
+
+
+# Inside/outside decisions use only readings at least this accurate. Worse
+# readings (up to WFH_MAX_LOCATION_ACCURACY_METERS) are kept as history.
+WFH_DECISION_MAX_ACCURACY_METERS = 50.0
+# Faster than this between two readings is a GPS spike, not movement.
+WFH_MAX_PLAUSIBLE_SPEED_MPS = 42.0  # about 150 km/h
+WFH_CONFIDENT_DECISIONS = ("outside", "within_radius")
+
+
+def _wfh_decision_accuracy_limit() -> float:
+    try:
+        value = float(os.getenv("WFH_DECISION_MAX_ACCURACY_METERS", str(WFH_DECISION_MAX_ACCURACY_METERS)))
+    except (TypeError, ValueError):
+        return WFH_DECISION_MAX_ACCURACY_METERS
+    return value if math.isfinite(value) and value > 0 else WFH_DECISION_MAX_ACCURACY_METERS
+
+
+def _wfh_location_decision(distance_m: float, radius_m: float, accuracy_m: float) -> str:
+    """Classify one reading against the approved area, using its accuracy.
+
+    - "outside": outside even if the true position is at the near edge of the
+      accuracy circle (distance - accuracy > radius).
+    - "within_radius": the reading is inside the approved area. Benefit of the
+      doubt: a reading inside the circle is inside, however large its error.
+    - "borderline": just outside, but within the GPS error of the boundary.
+    - "low_accuracy": too inaccurate to decide anything.
+    Only the first two may change the status or count towards an alert.
+    """
+    accuracy = max(0.0, float(accuracy_m or 0))
+    if accuracy > _wfh_decision_accuracy_limit():
+        return "low_accuracy"
+    if distance_m <= radius_m:
+        return "within_radius"
+    if distance_m - accuracy > radius_m:
+        return "outside"
+    return "borderline"
+
+
+def _wfh_is_implausible_jump(previous_tracking: dict, latitude: float, longitude: float,
+                             accuracy_m: float, captured_at: datetime) -> bool:
+    """True when reaching this reading from the last accepted one needs an
+    impossible speed. Never two in a row: if the last reading was already set
+    aside as a jump, this one is accepted, so one bad reference point cannot
+    lock out every later reading."""
+    if int(previous_tracking.get("rejected_jump_count") or 0) >= 1:
+        return False
+    prev_lat, prev_lon = previous_tracking.get("current_latitude"), previous_tracking.get("current_longitude")
+    prev_time = previous_tracking.get("last_capture_at")
+    if prev_lat is None or prev_lon is None or not isinstance(prev_time, datetime):
+        return False
+    prev_time = prev_time.replace(tzinfo=timezone.utc) if prev_time.tzinfo is None else prev_time
+    seconds = (captured_at - prev_time).total_seconds()
+    if seconds <= 0:
+        return False
+    moved = _wfh_distance_m(float(prev_lat), float(prev_lon), float(latitude), float(longitude))
+    # Movement within the combined GPS error is never a jump.
+    slack = float(accuracy_m or 0) + float(previous_tracking.get("accuracy_m") or 0) + 50.0
+    return moved > slack and (moved - slack) / seconds > WFH_MAX_PLAUSIBLE_SPEED_MPS
 
 
 def _configured_wfh_accuracy_limit() -> float:
@@ -1526,6 +1769,16 @@ def _validate_wfh_location(
             "longitude": home_longitude,
             "radius": home_radius,
         })
+    for location in user.get("wfh_approved_locations") or []:
+        if not isinstance(location, dict) or location.get("active", True) is not True:
+            continue
+        candidates.append({
+            "id": location.get("id") or "approved",
+            "name": location.get("name") or "Approved location",
+            "latitude": location.get("latitude"),
+            "longitude": location.get("longitude"),
+            "radius": location.get("allowed_radius", 100),
+        })
     valid_candidates: list[tuple[float, float, str, float, float, str]] = []
     for candidate in candidates:
         lat, lon, radius = candidate["latitude"], candidate["longitude"], candidate["radius"]
@@ -1570,9 +1823,10 @@ def _wfh_effective_schedule(user: dict[str, Any], attendance_day: date) -> dict[
     """Resolve date-specific WFH hours after approved permissions and half-day leave."""
     user_id = str(user.get("_id") or "")
     employee_schedule = _schedule_fields_for_date(user_id, attendance_day)
+    has_time_adjustment = employee_schedule.get("time_adjustment", {}).get("status") == "approved"
     # A manager-approved one-day adjustment takes precedence over the employee's
     # ordinary WFH window for that date only; all other dates retain WFH settings.
-    if employee_schedule.get("time_adjustment", {}).get("status") == "approved":
+    if has_time_adjustment:
         scheduled_start = str(employee_schedule.get("scheduled_work_start_time") or "")
         scheduled_end = str(employee_schedule.get("scheduled_work_end_time") or "")
     else:
@@ -1587,6 +1841,13 @@ def _wfh_effective_schedule(user: dict[str, Any], attendance_day: date) -> dict[
     end_dt = datetime.combine(attendance_day, time.fromisoformat(scheduled_end), tzinfo=COMPANY_TZ)
     if end_dt <= start_dt:
         end_dt += timedelta(days=1)
+    original_start = str(
+        employee_schedule.get("original_scheduled_work_start_time") or scheduled_start
+    ) if has_time_adjustment else scheduled_start
+    original_end = str(
+        employee_schedule.get("original_scheduled_work_end_time") or scheduled_end
+    ) if has_time_adjustment else scheduled_end
+    base_start_dt = datetime.combine(attendance_day, time.fromisoformat(original_start), tzinfo=COMPANY_TZ)
     effective_start, effective_end = start_dt, end_dt
     adjustments: list[dict[str, Any]] = []
     date_iso = attendance_day.isoformat()
@@ -1612,16 +1873,18 @@ def _wfh_effective_schedule(user: dict[str, Any], attendance_day: date) -> dict[
                                 "start_time": item.get("start_time"), "end_time": item.get("end_time"),
                                 "reason": item.get("reason", "")})
     approved_leaves = _approved_leaves_for_date(date_iso, user_id)
-    base_duration = schedule_duration(scheduled_start, scheduled_end)
+    base_duration = schedule_duration(original_start, original_end)
     half_minutes = int(employee_schedule.get("half_day_working_duration") or base_duration // 2)
+    first_half_boundary = None
     for leave in approved_leaves:
         part = str(leave.get("day_part") or "full_day")
         leave_type = _get_leave_type_code(leave) or leave.get("leave_type", "Leave")
         if part == "first_half" and half_minutes > 0:
-            effective_start = max(effective_start, start_dt + timedelta(minutes=half_minutes))
+            first_half_boundary = base_start_dt + timedelta(minutes=half_minutes)
+            effective_start = max(effective_start, first_half_boundary)
             adjustments.append({"type": "leave", "direction": "check_in", "leave_type": leave_type, "day_part": part})
         elif part == "second_half" and half_minutes > 0:
-            effective_end = min(effective_end, start_dt + timedelta(minutes=half_minutes))
+            effective_end = min(effective_end, base_start_dt + timedelta(minutes=half_minutes))
             adjustments.append({"type": "leave", "direction": "check_out", "leave_type": leave_type, "day_part": part})
     if effective_end <= effective_start:
         effective_start = effective_end
@@ -1629,7 +1892,11 @@ def _wfh_effective_schedule(user: dict[str, Any], attendance_day: date) -> dict[
         "scheduled_start": scheduled_start, "scheduled_end": scheduled_end,
         "applicable_start": effective_start.strftime("%H:%M"),
         "applicable_end": effective_end.strftime("%H:%M"),
-        "check_in_opens": (effective_start if effective_start > start_dt else start_dt - timedelta(minutes=15)).strftime("%H:%M"),
+        "check_in_opens": (
+            max(start_dt - timedelta(minutes=15), first_half_boundary)
+            if first_half_boundary else
+            effective_start if effective_start > start_dt else start_dt - timedelta(minutes=15)
+        ).strftime("%H:%M"),
         "check_out_opens": (effective_end - timedelta(minutes=15)).strftime("%H:%M"),
         "adjustments": adjustments,
         "time_adjustment": employee_schedule.get("time_adjustment"),
@@ -1676,6 +1943,11 @@ def _wfh_late_check_in_status(user: dict[str, Any]) -> dict[str, Any] | None:
     request = _wfh_late_check_in_request(str(user["_id"]), now_local.date().isoformat())
     if request and request.get("end_time"):
         extended = datetime.combine(now_local.date(), time.fromisoformat(str(request["end_time"])), tzinfo=now_local.tzinfo)
+    unassigned = bool(request and request.get("routing_problem") and not request.get("approver_id"))
+    approver_id = "" if unassigned else str((request.get("approver_id") or request.get("reporting_manager_id")) if request else "")
+    approver = users_collection.find_one({"_id": ObjectId(approver_id)}, {"name": 1, "employee_id": 1}) if ObjectId.is_valid(approver_id) else None
+    decision_user_id = str(request.get("decided_by") or "") if request else ""
+    decision_user = users_collection.find_one({"_id": ObjectId(decision_user_id)}, {"name": 1, "employee_id": 1}) if ObjectId.is_valid(decision_user_id) else None
     return {
         "attendance_date": now_local.date().isoformat(),
         "normal_deadline": latest_normal.strftime("%H:%M"),
@@ -1684,9 +1956,17 @@ def _wfh_late_check_in_status(user: dict[str, Any]) -> dict[str, Any] | None:
         "is_expired": now_local > extended,
         "request_id": str(request["_id"]) if request else None,
         "status": request.get("status") if request else None,
+        "approval_stage": (request.get("approval_stage") or "reporting_manager") if request and request.get("status") == "pending" else (request.get("approval_stage") if request else None),
+        "approver_name": approver.get("name") if approver else None,
+        "approver_employee_id": approver.get("employee_id") if approver else None,
+        "decided_by_name": decision_user.get("name") if decision_user else None,
+        "decided_by_employee_id": decision_user.get("employee_id") if decision_user else None,
+        "approval_chain": request.get("approval_chain") or [] if request else [],
+        "approval_history": request.get("approval_history") or [] if request else [],
         "requested_at": request.get("created_at") if request else None,
         "decided_at": request.get("decided_at") if request else None,
         "decision_remarks": request.get("decision_remarks") if request else None,
+        "routing_problem": request.get("routing_problem") if unassigned else None,
     }
 
 
@@ -1695,20 +1975,31 @@ def _submit_wfh_late_check_in_request(
     now_local: datetime,
     earliest: datetime,
     latest_normal: datetime,
+    scheduled_start: datetime,
     extended: datetime,
+    click_at: datetime | None = None,
 ) -> None:
     # Reuse the Leave module's permission workflow so the request appears in the
     # existing approval queue and decision endpoints. Imported lazily because
     # app.leave imports this module.
-    from app.leave import _audit, _get_reporting_manager_id, _permission_notify
+    from app.leave import _audit, _permission_notify, resolve_wfh_late_check_in_approval_chain
 
     user_id = str(user["_id"])
-    manager_id = _get_reporting_manager_id(user)
-    manager = (
-        users_collection.find_one({"_id": ObjectId(manager_id), "is_active": True})
-        if manager_id and ObjectId.is_valid(manager_id)
-        else None
-    )
+    try:
+        approval_chain = resolve_wfh_late_check_in_approval_chain(user)
+    except HTTPException as exc:
+        raise HTTPException(
+            status.HTTP_422_UNPROCESSABLE_CONTENT,
+            f"WFH late check-in permission cannot be routed: {exc.detail}",
+        ) from exc
+    if not approval_chain:
+        raise HTTPException(
+            status.HTTP_422_UNPROCESSABLE_CONTENT,
+            "WFH late check-in permission requires an active Reporting Manager and an active Line Manager or HOD fallback. Please contact HR Admin.",
+        )
+    first_step = approval_chain[0]
+    manager_id = str(first_step["approver_id"])
+    manager = users_collection.find_one({"_id": ObjectId(manager_id), "is_active": True}) if ObjectId.is_valid(manager_id) else None
     if not manager or str(manager["_id"]) == user_id:
         raise HTTPException(
             status.HTTP_422_UNPROCESSABLE_CONTENT,
@@ -1717,21 +2008,33 @@ def _submit_wfh_late_check_in_request(
         )
     manager_id = str(manager["_id"])
     attendance_date = now_local.date().isoformat()
-    attempted_at = now_local.strftime("%H:%M")
+    attempted_at = (click_at or now_local).strftime("%H:%M")
     window = f"{earliest.strftime('%H:%M')}–{latest_normal.strftime('%H:%M')}"
-    extension_minutes = int((extended - latest_normal).total_seconds() // 60)
-    extension = f"{extension_minutes // 60}h {extension_minutes % 60:02d}m"
+    permission_minutes = max(0, int((extended - (click_at or now_local)).total_seconds() // 60))
+    permission_duration = f"{permission_minutes // 60}h {permission_minutes % 60:02d}m"
     now = now_local.astimezone(timezone.utc)
     record = {
         "user_id": user_id,
         "reporting_manager_id": manager_id,
+        "approver_id": manager_id,
+        "approval_stage": first_step["stage"],
+        "approval_chain": approval_chain,
+        "approval_history": [{
+            "stage": first_step["stage"],
+            "approver_id": manager_id,
+            "approver_name": first_step.get("approver_name"),
+            "action": "assigned",
+            "at": now,
+        }],
         "request_type": WFH_LATE_CHECK_IN_REQUEST_TYPE,
         "permission_date": attendance_date,
-        "start_time": latest_normal.strftime("%H:%M"),
+        "start_time": scheduled_start.strftime("%H:%M"),
         "end_time": extended.strftime("%H:%M"),
+        "scheduled_start_time": scheduled_start.strftime("%H:%M"),
+        "check_in_button_clicked_at": (click_at or now_local).astimezone(timezone.utc),
         "reason": (
             f"WFH late check-in attempted at {attempted_at}. Normal check-in window: {window}. "
-            f"Requested {extension} extension until {extended.strftime('%H:%M')}."
+            f"Requested permission duration {permission_duration} until {extended.strftime('%H:%M')}."
         ),
         "status": "pending",
         "check_in_attempted_at": now,
@@ -1751,10 +2054,10 @@ def _submit_wfh_late_check_in_request(
     employee_label = f"{user.get('name') or 'Employee'} ({user.get('employee_id') or 'No employee ID'})"
     message = (
         f"{employee_label}{f', {department}' if department else ''} attempted to check in after the permitted "
-        f"WFH attendance window on {datetime.strptime(attendance_date, '%Y-%m-%d').strftime('%A, %d %b %Y')}. Scheduled start: {user.get('wfh_permitted_start_time')}; "
-        f"normal check-in window: {window}; attempted at: {attempted_at}. Requested permission: {extension} "
-        f"extension, check-in allowed until {extended.strftime('%H:%M')} if approved. Please review the request "
-        "in Leave > Permission > Permission Approval Queue and approve or reject the additional check-in permission."
+        f"WFH attendance window on {datetime.strptime(attendance_date, '%Y-%m-%d').strftime('%A, %d %b %Y')}. Scheduled start: {scheduled_start.strftime('%H:%M')}; "
+        f"normal check-in window: {window}; attempted at: {attempted_at}. Requested permission duration: {permission_duration} "
+        f"from {scheduled_start.strftime('%H:%M')} until {extended.strftime('%H:%M')} if approved. Please review the request "
+        "in Leave > Approval Queue and approve or reject the additional check-in permission."
     )
     try:
         _permission_notify(manager_id, "WFH Late Check-In Approval Required", message, request_id)
@@ -1785,13 +2088,14 @@ def _assert_wfh_late_check_in_permitted(
             return
         raise HTTPException(status.HTTP_403_FORBIDDEN, f"Your approved late WFH check-in permission for today expired at {request['end_time']}.")
     if request_status == "pending":
-        raise HTTPException(status.HTTP_403_FORBIDDEN, f"Your late WFH check-in request for today is awaiting reporting-manager approval. Check-in will be available after approval, until {request.get('end_time')}.")
+        stage = str(request.get("approval_stage") or "reporting_manager")
+        stage_label = {"reporting_manager": "Reporting Manager", "line_manager": "Line Manager", "hod": "HOD", "hr_admin": "HR Admin"}.get(stage, "final approver")
+        raise HTTPException(status.HTTP_403_FORBIDDEN, f"Your late WFH check-in request for today is awaiting {stage_label} approval. Check-in will be available after final approval, until {request.get('end_time')}.")
     if request:
         raise HTTPException(status.HTTP_403_FORBIDDEN, "Your reporting manager rejected late WFH check-in permission for today. Check-in is not available outside the normal WFH check-in window.")
     if now_local > extended:
         raise HTTPException(status.HTTP_403_FORBIDDEN, f"The WFH check-in window closed at {latest_normal.strftime('%H:%M')}, and the late check-in permission period ended at {extended.strftime('%H:%M')}. Please contact HR Admin.")
-    _submit_wfh_late_check_in_request(user, now_local, earliest, latest_normal, extended)
-    raise HTTPException(status.HTTP_403_FORBIDDEN, f"You are outside the normal WFH check-in window. A reporting manager must approve late-time permission before check-in can proceed. Your request has been sent to your reporting manager; once approved, you can check in until {extended.strftime('%H:%M')}.")
+    raise HTTPException(status.HTTP_403_FORBIDDEN, "Late WFH check-in permission is required. Open the permission form, submit your requested end time, and wait for final approval before checking in.")
 
 
 def _wfh_allocation_allows_date(user: dict[str, Any], target_day: date) -> tuple[bool, str]:
@@ -1891,6 +2195,31 @@ def _wfh_allocation_allows_date(user: dict[str, Any], target_day: date) -> tuple
     return True, ""
 
 
+@router.get("/wfh/preference-date")
+def get_wfh_preference_dates(
+    authorization: str | None = Header(default=None),
+):
+    """Return the authenticated employee's selected WFH preference dates."""
+    user = _require_wfh_employee(authorization)
+    _assert_wfh_email_scope(authorization)
+    user_id = str(user["_id"])
+    details = db["employee_details"].find_one({"user_id": user_id}) or {}
+    if details.get("working_category") != "Hybrid":
+        raise HTTPException(status.HTTP_403_FORBIDDEN, "Preference-date selection is available only to Hybrid employees.")
+    if str(user.get("wfh_allocation_mode") or "") != "employee_preference":
+        raise HTTPException(status.HTTP_403_FORBIDDEN, "Your WFH allocation does not use employee preference dates.")
+    today_iso = company_today().isoformat()
+    dates = [
+        row.get("preference_date")
+        for row in wfh_date_preferences_collection.find(
+            {"user_id": user_id, "preference_date": {"$gte": today_iso}, "status": "approved"},
+            {"_id": 0, "preference_date": 1},
+        ).sort("preference_date", 1).limit(100)
+        if row.get("preference_date")
+    ]
+    return {"items": dates, "preference_dates": dates}
+
+
 @router.post("/wfh/preference-date")
 def submit_wfh_preference_date(
     payload: WfhPreferenceDatePayload,
@@ -1919,10 +2248,37 @@ def submit_wfh_preference_date(
     return {"preference_date": payload.preference_date.isoformat(), "status": "selected"}
 
 
+def _is_wfh_resume_session(record: dict[str, Any] | None) -> bool:
+    """Return True when a WFH employee is resuming an unfinished day after a break.
+
+    Support both the current per-session schema and older WFH rows that only
+    stored the top-level Check-Out plus the Break state. A late first-check-in
+    approval applies to starting the workday, never to resuming an already
+    verified workday.
+    """
+    if not record or record.get("attendance_source") != "WFH_FACE_GPS":
+        return False
+    if record.get("wfh_day_completed") is True:
+        return False
+    sessions = record.get("wfh_sessions") or []
+    if sessions:
+        last_session = sessions[-1] or {}
+        return bool(last_session.get("check_out_at") or last_session.get("check_out_time"))
+    state = str(record.get("wfh_attendance_state") or "").strip().casefold()
+    return bool(record.get("check_out_time") or record.get("check_out_at") or state == "break")
+
+
 def _assert_wfh_action_allowed(
     user: dict[str, Any],
     purpose: str,
+    at_local: datetime | None = None,
 ) -> None:
+    """Raise unless the employee may check in/out now.
+
+    ``at_local`` evaluates the check-in window at another moment of today: a
+    manual check-in is judged at the employee's first failed verification
+    attempt, not at the later moment the request is submitted.
+    """
     user_id = str(user["_id"])
     today = company_today()
     permitted_from = user.get("wfh_permitted_from")
@@ -1957,19 +2313,21 @@ def _assert_wfh_action_allowed(
     if not start_time or not end_time:
         raise HTTPException(status.HTTP_403_FORBIDDEN, "WFH start and end times have not been configured. Please contact HR Admin.")
     late_check_in = False
-    now_local = company_now()
+    now_local = at_local or company_now()
+    prior_wfh_record = _today_wfh_attendance(user_id) if purpose == "check_in" else None
+    is_resume_session = _is_wfh_resume_session(prior_wfh_record) if purpose == "check_in" else False
     if purpose == "check_in":
         earliest, latest_normal, extended = _wfh_check_in_deadlines(user, now_local)
         applicable_end = schedule.get("applicable_end")
         end_dt = datetime.combine(today, time.fromisoformat(str(applicable_end)), tzinfo=now_local.tzinfo)
         if end_dt <= earliest or now_local >= end_dt:
             raise HTTPException(status.HTTP_403_FORBIDDEN, "Your approved permission or leave leaves no WFH working time today.")
-        if now_local < earliest:
+        if now_local < earliest and not is_resume_session:
             regular_early_start = datetime.combine(today, time.fromisoformat(str(start_time)), tzinfo=now_local.tzinfo) - timedelta(minutes=15)
             if earliest > regular_early_start:
                 raise HTTPException(status.HTTP_403_FORBIDDEN, f"WFH check-in will be available after your approved permission or first-half leave ends at {earliest.strftime('%H:%M')}.")
             raise HTTPException(status.HTTP_403_FORBIDDEN, f"WFH check-in opens 15 minutes before your scheduled start time ({start_time}).")
-        late_check_in = now_local > latest_normal
+        late_check_in = now_local > latest_normal and not is_resume_session
     attendance = _today_wfh_attendance(user_id)
     if purpose == "check_in":
         approved_leaves = _approved_leaves_for_date(company_today().isoformat(), user_id)
@@ -1990,9 +2348,20 @@ def _assert_wfh_action_allowed(
             and str(attendance.get("leave_day_part") or "") in {"first_half", "second_half"}
         )
         placeholder_can_be_promoted = attendance_status in {"not marked", "not_marked"}
-        if attendance and not (leave_attendance_can_be_extended or placeholder_can_be_promoted):
-            if attendance.get("attendance_source") == "WFH_FACE_GPS":
-                raise HTTPException(status.HTTP_409_CONFLICT, "You have already checked in today.")
+        if attendance and attendance.get("attendance_source") == "WFH_FACE_GPS":
+            sessions = attendance.get("wfh_sessions") or []
+            if attendance.get("wfh_day_completed"):
+                raise HTTPException(status.HTTP_409_CONFLICT, "Your WFH workday is already completed.")
+            if sessions and sessions[-1].get("check_out_at") is None:
+                raise HTTPException(status.HTTP_409_CONFLICT, "You are already in an active working session.")
+            if (
+                attendance.get("check_in_time")
+                and attendance.get("wfh_attendance_state") != "Break"
+                and attendance.get("check_out_at") is None
+                and attendance.get("check_out_time") is None
+            ):
+                raise HTTPException(status.HTTP_409_CONFLICT, "You are already checked in for WFH today.")
+        elif attendance and not (leave_attendance_can_be_extended or placeholder_can_be_promoted):
             raise HTTPException(status.HTTP_409_CONFLICT, "Attendance has already been marked for today. Please contact HR Admin.")
         if late_check_in:
             _assert_wfh_late_check_in_permitted(user, now_local, earliest, latest_normal, extended)
@@ -2006,28 +2375,11 @@ def _assert_wfh_action_allowed(
                 status.HTTP_409_CONFLICT,
                 "A valid WFH Check-In is required before Check-Out.",
             )
-        if attendance.get("check_out_time"):
-            raise HTTPException(
-                status.HTTP_409_CONFLICT,
-                "You have already checked out today.",
-            )
-        if any(
-            isinstance(item, dict) and not item.get("ended_at")
-            for item in (attendance.get("wfh_breaks") or [])
-        ):
-            raise HTTPException(
-                status.HTTP_409_CONFLICT,
-                "Please end your active break before checking out.",
-            )
-        effective_schedule = _wfh_effective_schedule(user, today)
-        checkout_open = effective_schedule.get("check_out_opens")
-        if checkout_open:
-            checkout_open_dt = datetime.combine(today, time.fromisoformat(str(checkout_open)), tzinfo=now_local.tzinfo)
-            if now_local < checkout_open_dt:
-                raise HTTPException(
-                    status.HTTP_403_FORBIDDEN,
-                    f"WFH check-out opens 15 minutes before your applicable end time ({checkout_open}).",
-                )
+        sessions = attendance.get("wfh_sessions") or []
+        if attendance.get("wfh_day_completed") or (not sessions and attendance.get("check_out_time")):
+            raise HTTPException(status.HTTP_409_CONFLICT, "Your WFH workday is already completed.")
+        if sessions and sessions[-1].get("check_out_at") is not None:
+            raise HTTPException(status.HTTP_409_CONFLICT, "There is no active WFH working session to check out.")
 
 
 def _face_is_registered(user_id: str) -> bool:
@@ -2056,7 +2408,7 @@ def request_wfh_email_fallback(
 ):
     token_value = _bearer_token(authorization)
     if token_value and wfh_email_sessions_collection.find_one({"token_hash": hashlib.sha256(token_value.encode("utf-8")).hexdigest()}):
-        raise HTTPException(status.HTTP_403_FORBIDDEN, "Request a new fallback link from your signed-in HR One session.")
+        raise HTTPException(status.HTTP_403_FORBIDDEN, "Request a new fallback link from your signed-in HRMS session.")
     user = _require_wfh_employee(authorization)
     _assert_wfh_email_scope(authorization, payload.purpose)
     user_id = str(user["_id"])
@@ -2136,7 +2488,7 @@ def request_wfh_qr_fallback(
     }):
         raise HTTPException(
             status.HTTP_403_FORBIDDEN,
-            "QR verification can only be created from your signed-in HR One session.",
+            "QR verification can only be created from your signed-in HRMS session.",
         )
 
     user = _require_wfh_employee(authorization)
@@ -2193,7 +2545,7 @@ def redeem_wfh_email_fallback(payload: WfhEmailFallbackRedeem):
         return_document=ReturnDocument.BEFORE,
     )
     if not record:
-        raise HTTPException(status.HTTP_410_GONE, "This WFH email link is invalid, expired or already used. Request a new link from HR One.")
+        raise HTTPException(status.HTTP_410_GONE, "This WFH email link is invalid, expired or already used. Request a new link from HRMS.")
     user_id = record.get("user_id")
     if not ObjectId.is_valid(user_id):
         raise HTTPException(status.HTTP_401_UNAUTHORIZED, "Invalid employee verification link.")
@@ -2227,9 +2579,12 @@ def get_my_wfh_settings(
     # enablement flag is relaxed so the page can show an explicit "not enabled"
     # state instead of a generic error. No WFH details are exposed in that case.
     user = _require_wfh_employee(authorization, require_wfh_enabled=False)
-    if user.get("is_wfh_enabled") is not True:
+    employee_details_for_category = db["employee_details"].find_one({"user_id": str(user["_id"])}) or {}
+    working_category = employee_details_for_category.get("working_category") or ("Work From Home" if user.get("is_wfh_enabled") is True else "Work From Office")
+    if user.get("is_wfh_enabled") is not True or working_category == "Work From Office":
         return {
             "is_wfh_enabled": False,
+            "working_category": working_category,
             "wfh_company_enabled": bool(WFH_ATTENDANCE_ENABLED),
             "server_time_ms": unix_time() * 1000,
         }
@@ -2241,7 +2596,7 @@ def get_my_wfh_settings(
     user_id = str(user["_id"])
     record = _today_wfh_attendance(user_id)
     face_record = wfh_face_templates_collection.find_one(
-        {"user_id": user_id}, {"created_at": 1, "photo_encrypted": 1}
+        {"user_id": user_id}, {"created_at": 1, "photo_encrypted": 1, "device_class": 1}
     )
     today_iso = company_today().isoformat()
     today_leaves = _approved_leaves_for_date(today_iso, user_id)
@@ -2400,6 +2755,8 @@ def get_my_wfh_settings(
         "attendance_date": company_today().isoformat(),
         "organization_timezone": str(COMPANY_TZ),
         "is_wfh_enabled": user.get("is_wfh_enabled") is True,
+        "gps_track_enabled": user.get("gps_track_enabled") is True,
+        "wfh_gps_tracking_globally_enabled": _wfh_gps_tracking_globally_enabled(),
         "wfh_company_enabled": bool(WFH_ATTENDANCE_ENABLED),
         "wfh_permitted_from": user.get("wfh_permitted_from"),
         "wfh_permitted_to": user.get("wfh_permitted_to"),
@@ -2413,10 +2770,7 @@ def get_my_wfh_settings(
             for day in (user.get("wfh_permitted_weekdays") or list(WEEKDAY_NAMES))
             if str(day).strip().lower() in WEEKDAY_NAMES
         ],
-        "working_category": (
-            (db["employee_details"].find_one({"user_id": user_id}) or {}).get("working_category")
-            or ("Work From Home" if user.get("is_wfh_enabled") is True or user.get("wfh_permitted_from") else "Work From Office")
-        ),
+        "working_category": working_category,
         "wfh_allocation_mode": user.get("wfh_allocation_mode", "count"),
         "wfh_allocation_count": int(user.get("wfh_allocation_count") or 1),
         "wfh_allocation_unit": user.get("wfh_allocation_unit", "day"),
@@ -2444,10 +2798,20 @@ def get_my_wfh_settings(
         "approved_locations": [],
         "max_location_accuracy_meters": _configured_wfh_accuracy_limit(),
         "max_location_age_seconds": _configured_wfh_location_max_age_seconds(),
+        # What the camera step asks for today: "blink" or "head_turn".
+        "liveness_check": "blink" if _wfh_attendance_liveness_actions(user_id) == ["blink"] else "head_turn",
         "face_registered": face_record is not None,
         "face_registration_details": {
             "registered_at": _utc_iso(face_record.get("created_at")) if face_record else None,
             "photograph_available": bool(face_record and face_record.get("photo_encrypted")),
+            # "phone" / "laptop", or None for registrations before 24 Dec 2026.
+            "device_class": (face_record or {}).get("device_class"),
+            # A second template for the other device type and its status.
+            "devices": device_templates_summary(user_id) if face_record else [],
+            # Device types where the page offers that second registration.
+            "suggested_device_classes": (
+                suggested_device_classes(user_id, (face_record or {}).get("device_class")) if face_record else []
+            ),
         },
         "attendance": (
             _to_response(record, user)
@@ -2476,6 +2840,171 @@ def get_my_wfh_settings(
         "wfh_breaks": (record or {}).get("wfh_breaks", []),
         "late_check_in_permission": _wfh_late_check_in_status(user),
     }
+
+
+def _late_permission_month_summary(user_id: str) -> dict[str, Any]:
+    # Imported lazily because app.leave imports this module.
+    from app.leave import wfh_late_permission_month_summary
+    return wfh_late_permission_month_summary(user_id)
+
+
+def _wfh_late_check_in_monthly_count(user_id: str, today: date) -> int:
+    month_start = today.replace(day=1)
+    next_month = date(today.year + (1 if today.month == 12 else 0), 1 if today.month == 12 else today.month + 1, 1)
+    records = attendance_collection.find({
+        "user_id": user_id,
+        "attendance_date": {"$gte": month_start.isoformat(), "$lt": next_month.isoformat()},
+        "attendance_source": "WFH_FACE_GPS",
+        "check_in_time": {"$exists": True, "$nin": [None, ""]},
+    })
+    count = 0
+    for record in records:
+        day_value = str(record.get("attendance_date") or "")
+        try:
+            day_date = date.fromisoformat(day_value)
+            schedule = _wfh_effective_schedule(users_collection.find_one({"_id": ObjectId(user_id)}), day_date)
+            scheduled = str(schedule.get("scheduled_start") or "")
+            actual = str(record.get("check_in_time") or "")[:5]
+            if scheduled and actual and actual > scheduled:
+                count += 1
+        except (TypeError, ValueError):
+            continue
+    return count
+
+
+@router.post("/wfh/late-check-in/preview")
+async def preview_wfh_late_check_in(
+    request: Request,
+    authorization: str | None = Header(default=None),
+):
+    """Create a short-lived server-timestamped draft before the employee submits."""
+    _ensure_wfh_attendance_enabled()
+    user = _require_wfh_employee(authorization)
+    _assert_wfh_email_scope(authorization)
+    now_local = company_now()
+    existing_attendance = _today_wfh_attendance(str(user["_id"]))
+    if existing_attendance:
+        attendance_status = str(existing_attendance.get("status") or "").strip().casefold()
+        approved_leaves = _approved_leaves_for_date(now_local.date().isoformat(), str(user["_id"]))
+        has_partial_leave = any(str(item.get("day_part") or "full_day") in {"first_half", "second_half"} for item in approved_leaves)
+        leave_attendance_can_be_extended = bool(
+            attendance_status == "leave" and has_partial_leave
+            and str(existing_attendance.get("leave_day_part") or "") in {"first_half", "second_half"}
+        )
+        placeholder_can_be_promoted = attendance_status in {"not marked", "not_marked"}
+        already_wfh_checked_in = bool(
+            existing_attendance.get("attendance_source") == "WFH_FACE_GPS"
+            and existing_attendance.get("check_in_time")
+        )
+        if already_wfh_checked_in or not (placeholder_can_be_promoted or leave_attendance_can_be_extended):
+            raise HTTPException(status.HTTP_409_CONFLICT, "WFH attendance is already marked for today.")
+    schedule = _wfh_effective_schedule(user, now_local.date())
+    scheduled_start_value = schedule.get("scheduled_start")
+    if not scheduled_start_value:
+        raise HTTPException(status.HTTP_403_FORBIDDEN, "Your scheduled WFH start time is not configured for today.")
+    scheduled_start = datetime.combine(
+        now_local.date(), time.fromisoformat(str(scheduled_start_value)), tzinfo=now_local.tzinfo,
+    )
+    # Permission End Time = the minute the employee clicked Check-In + 1 hour,
+    # so the form reads e.g. "clicked 12:34 -> ends 13:34" (exactly one hour).
+    minimum_end = now_local.replace(second=0, microsecond=0) + timedelta(minutes=60)
+    # A late request is an approval request, not an employee-granted extension.
+    # Do not block the employee from submitting it merely because the normal
+    # two-hour self-service window has elapsed; the configured approvers decide
+    # whether the one-hour requested permission may be granted.
+    maximum_end = minimum_end
+    draft_id = secrets.token_urlsafe(32)
+    attendance_date = now_local.date().isoformat()
+    expires_at = datetime.now(timezone.utc) + timedelta(minutes=10)
+    wfh_late_check_in_drafts_collection.update_one(
+        {"user_id": str(user["_id"]), "attendance_date": attendance_date},
+        {"$set": {
+            "draft_id_hash": hashlib.sha256(draft_id.encode()).hexdigest(),
+            "user_id": str(user["_id"]), "attendance_date": attendance_date,
+            "clicked_at": now_local.astimezone(timezone.utc),
+            "scheduled_start_time": scheduled_start.strftime("%H:%M"),
+            "expires_at": expires_at,
+        }},
+        upsert=True,
+    )
+    return {
+        "draft_id": draft_id,
+        "attendance_date": attendance_date,
+        "permission_start_time": scheduled_start.strftime("%H:%M"),
+        "check_in_clicked_time": now_local.strftime("%H:%M"),
+        "scheduled_check_out_time": str(schedule.get("scheduled_end") or ""),
+        "permission_end_time": minimum_end.strftime("%H:%M"),
+        "minimum_end_time": minimum_end.strftime("%H:%M"),
+        "maximum_end_time": minimum_end.strftime("%H:%M"),
+        "permission_duration_minutes": 60,
+        "monthly_late_check_in_count": _wfh_late_check_in_monthly_count(str(user["_id"]), now_local.date()),
+        # Same count as the Permission page and the approval views.
+        "late_permission_month_summary": _late_permission_month_summary(str(user["_id"])),
+        "organization_timezone": ORG_TIMEZONE_NAME,
+    }
+
+
+@router.post("/wfh/late-check-in/request", status_code=status.HTTP_201_CREATED)
+async def submit_wfh_late_check_in(
+    request: Request,
+    authorization: str | None = Header(default=None),
+):
+    _ensure_wfh_attendance_enabled()
+    user = _require_wfh_employee(authorization)
+    _assert_wfh_email_scope(authorization)
+    payload = await request.json()
+    if not isinstance(payload, dict):
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, "Invalid late check-in permission request.")
+    # The browser intentionally submits only the opaque draft token. The
+    # authoritative click timestamp and one-hour permission deadline are kept
+    # server-side so stale/locale-formatted UI values cannot cause HTTP 422.
+    draft_id = str(payload.get("draft_id") or "").strip()
+    if not draft_id:
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, "Late check-in draft is missing. Reopen the permission form and try again.")
+    now_local = company_now()
+    attendance_date = now_local.date().isoformat()
+    draft = wfh_late_check_in_drafts_collection.find_one({
+        "user_id": str(user["_id"]), "attendance_date": attendance_date,
+        "draft_id_hash": hashlib.sha256(draft_id.encode()).hexdigest(),
+        "expires_at": {"$gt": datetime.now(timezone.utc)},
+    })
+    if not draft:
+        raise HTTPException(status.HTTP_410_GONE, "Your late check-in permission form expired. Reopen it and try again.")
+    schedule = _wfh_effective_schedule(user, now_local.date())
+    scheduled_value = str(schedule.get("scheduled_start") or "")
+    if not scheduled_value:
+        raise HTTPException(status.HTTP_403_FORBIDDEN, "Your scheduled WFH start time is not configured for today.")
+    scheduled_start = datetime.combine(now_local.date(), time.fromisoformat(scheduled_value), tzinfo=now_local.tzinfo)
+    clicked_at = draft["clicked_at"]
+    # MongoDB returns naive UTC datetimes. astimezone() on a naive value treats
+    # it as the server machine's local time, which shifted the click (and the
+    # one-hour permission end) by the host UTC offset and made a genuine late
+    # request fail with "must be later than the scheduled start time".
+    if clicked_at.tzinfo is None:
+        clicked_at = clicked_at.replace(tzinfo=timezone.utc)
+    click_at = clicked_at.astimezone(now_local.tzinfo)
+    minimum_end = click_at.replace(second=0, microsecond=0) + timedelta(minutes=60)
+    # Approval workflow owns the decision for late requests beyond the normal
+    # two-hour schedule window. Keep the requested duration fixed at one hour
+    # from the employee's click time, but do not reject the request here.
+    maximum_end = minimum_end
+    # The draft's server-side click timestamp is authoritative. The browser may
+    # submit a rounded HH:MM value that differs by a minute because of seconds,
+    # rendering delay, or a stale form state; do not reject an otherwise valid
+    # request on that client-side display value.
+    requested_end = minimum_end
+    if requested_end <= scheduled_start:
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, "Permission End Time must be later than the scheduled start time.")
+    existing = _wfh_late_check_in_request(str(user["_id"]), attendance_date)
+    if existing:
+        raise HTTPException(status.HTTP_409_CONFLICT, f"A WFH late check-in request already exists with status {existing.get('status', 'pending')}.")
+    earliest, latest_normal, _ = _wfh_check_in_deadlines(user, now_local)
+    _submit_wfh_late_check_in_request(
+        user, now_local, earliest, latest_normal, scheduled_start, requested_end, click_at,
+    )
+    wfh_late_check_in_drafts_collection.delete_one({"_id": draft["_id"]})
+    created = _wfh_late_check_in_request(str(user["_id"]), attendance_date)
+    return _wfh_late_check_in_status(user) | {"request_id": str(created["_id"]) if created else None}
 
 
 @router.post("/wfh/break/start")
@@ -2636,7 +3165,7 @@ def generate_due_wfh_absences(now: datetime | None = None) -> dict[str, int]:
                 approved_end = late_permission.get("end_time")
                 if approved_end:
                     try:
-                        absence_end_clock = min(absence_end_clock, time.fromisoformat(str(approved_end)))
+                        absence_end_clock = time.fromisoformat(str(approved_end))
                     except (TypeError, ValueError):
                         logger.warning("Skipping invalid approved late WFH check-in end time for %s on %s", user_id, date_iso)
                         cursor += timedelta(days=1)
@@ -2827,6 +3356,7 @@ def list_wfh_employee_settings(
             "schedule_start_time": default_start,
             "schedule_end_time": default_end,
             "is_wfh_enabled": employee.get("is_wfh_enabled") is True,
+            "gps_track_enabled": employee.get("gps_track_enabled") is True,
             "wfh_permitted_from": employee.get("wfh_permitted_from"),
             "wfh_permitted_to": employee.get("wfh_permitted_to"),
             "wfh_permitted_start_time": employee.get("wfh_permitted_start_time") or default_start,
@@ -3029,6 +3559,7 @@ def update_wfh_employee_settings(
         {
             "$set": {
                 "is_wfh_enabled": payload.is_wfh_enabled,
+                "gps_track_enabled": payload.gps_track_enabled,
                 "wfh_permitted_from": payload.wfh_permitted_from,
                 "wfh_permitted_to": payload.wfh_permitted_to,
                 "wfh_permitted_start_time": payload.wfh_permitted_start_time,
@@ -3071,6 +3602,7 @@ def update_wfh_employee_settings(
     return {
         "user_id": user_id,
         "is_wfh_enabled": payload.is_wfh_enabled,
+        "gps_track_enabled": payload.gps_track_enabled,
         "wfh_permitted_from": payload.wfh_permitted_from,
         "wfh_permitted_to": payload.wfh_permitted_to,
         "wfh_permitted_start_time": payload.wfh_permitted_start_time,
@@ -3105,9 +3637,45 @@ def update_wfh_employee_settings(
     }
 
 
+class WfhLocationSample(BaseModel):
+    latitude: float = Field(ge=-90, le=90)
+    longitude: float = Field(ge=-180, le=180)
+    accuracy_m: float = Field(gt=0)
+
+
+class WfhLocationRegisterPayload(WfhLocationPayload):
+    # Several readings taken a few seconds apart; their weighted average is
+    # registered. Older apps send only the single reading above.
+    samples: list[WfhLocationSample] = Field(default_factory=list, max_length=10)
+
+
+def _wfh_registration_accuracy_limit() -> float:
+    try:
+        value = float(os.getenv("WFH_REGISTRATION_MAX_ACCURACY_METERS", str(WFH_REGISTRATION_MAX_ACCURACY_METERS)))
+    except (TypeError, ValueError):
+        return WFH_REGISTRATION_MAX_ACCURACY_METERS
+    return value if math.isfinite(value) and value > 0 else WFH_REGISTRATION_MAX_ACCURACY_METERS
+
+
+def _average_wfh_location(readings: list[tuple[float, float, float]]) -> tuple[float, float, float]:
+    """Weighted average of (latitude, longitude, accuracy) readings.
+
+    More accurate readings weigh more (1 / accuracy squared). The reported
+    accuracy is the larger of the statistical error and how far the readings
+    lie from the average, so scattered readings never look precise.
+    """
+    weights = [1.0 / max(1.0, accuracy) ** 2 for _lat, _lon, accuracy in readings]
+    total = sum(weights)
+    latitude = sum(w * lat for w, (lat, _lon, _acc) in zip(weights, readings)) / total
+    longitude = sum(w * lon for w, (_lat, lon, _acc) in zip(weights, readings)) / total
+    statistical = 1.0 / math.sqrt(total)
+    spread = max(_wfh_distance_m(latitude, longitude, lat, lon) for lat, lon, _acc in readings)
+    return latitude, longitude, round(max(statistical, spread, 1.0), 1)
+
+
 @router.post("/wfh/location/register")
 def register_my_wfh_location(
-    payload: WfhLocationPayload,
+    payload: WfhLocationRegisterPayload,
     authorization: str | None = Header(default=None),
 ):
     """Register the authenticated user's current home/WFH location from their own device."""
@@ -3119,13 +3687,28 @@ def register_my_wfh_location(
     _validate_wfh_location_timestamp(payload.location_timestamp, payload.location_age_ms)
     if payload.accuracy_m > _configured_wfh_accuracy_limit():
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, f"Location accuracy must be within ±{round(_configured_wfh_accuracy_limit())} metres. Please retry from your phone with location services enabled.")
+    readings = [(payload.latitude, payload.longitude, payload.accuracy_m)]
+    readings += [
+        (sample.latitude, sample.longitude, sample.accuracy_m)
+        for sample in payload.samples
+        if sample.accuracy_m <= _configured_wfh_accuracy_limit()
+    ]
+    latitude, longitude, accuracy = _average_wfh_location(readings)
+    registration_limit = _wfh_registration_accuracy_limit()
+    if accuracy > registration_limit:
+        raise HTTPException(
+            status.HTTP_422_UNPROCESSABLE_CONTENT,
+            f"The GPS readings were not precise enough (±{round(accuracy)} m; ±{round(registration_limit)} m is needed). "
+            "Stand where you work, near a window or outdoors, wait a minute and try again.",
+        )
     now = datetime.now(timezone.utc)
     users_collection.update_one(
         {"_id": user["_id"]},
         {"$set": {
-            "home_latitude": payload.latitude,
-            "home_longitude": payload.longitude,
-            "home_location_accuracy_meters": payload.accuracy_m,
+            "home_latitude": latitude,
+            "home_longitude": longitude,
+            "home_location_accuracy_meters": accuracy,
+            "home_location_sample_count": len(readings),
             "home_location_timestamp": payload.location_timestamp,
             "home_location_verification_method": "browser",
             "home_location_manually_verified": False,
@@ -3135,7 +3718,7 @@ def register_my_wfh_location(
             "updated_at": now,
         }},
     )
-    return {"location_registered": True, "latitude": payload.latitude, "longitude": payload.longitude, "accuracy_meters": payload.accuracy_m, "registered_at": _utc_iso(now)}
+    return {"location_registered": True, "latitude": latitude, "longitude": longitude, "accuracy_meters": accuracy, "sample_count": len(readings), "registered_at": _utc_iso(now)}
 
 
 @router.delete("/wfh/admin/employees/{user_id}/location")
@@ -3148,7 +3731,7 @@ def reset_wfh_employee_location(
         raise HTTPException(status.HTTP_400_BAD_REQUEST, "Invalid employee ID.")
     result = users_collection.update_one(
         {"_id": ObjectId(user_id), "role": {"$regex": "^(employee|hr admin|hr_admin|administrator|admin|hr manager|manager)$", "$options": "i"}},
-        {"$unset": {"home_latitude": "", "home_longitude": "", "home_location_accuracy_meters": "", "home_location_timestamp": "", "home_location_verification_method": "", "home_location_manually_verified": "", "home_location_updated_at": "", "home_location_updated_by": "", "wfh_approved_locations": ""}, "$set": {"wfh_location_registration_required": True, "updated_at": datetime.now(timezone.utc)}},
+        {"$unset": {"home_latitude": "", "home_longitude": "", "home_location_accuracy_meters": "", "home_location_sample_count": "", "home_location_timestamp": "", "home_location_verification_method": "", "home_location_manually_verified": "", "home_location_updated_at": "", "home_location_updated_by": "", "wfh_approved_locations": ""}, "$set": {"wfh_location_registration_required": True, "updated_at": datetime.now(timezone.utc)}},
     )
     if result.matched_count != 1:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Account not found.")
@@ -3237,7 +3820,7 @@ def get_wfh_employee_face_details(
 
     face_record = wfh_face_templates_collection.find_one(
         {"user_id": user_id},
-        {"template_encrypted": 1, "photo_encrypted": 1, "created_at": 1},
+        {"template_encrypted": 1, "photo_encrypted": 1, "created_at": 1, "device_class": 1},
     )
     if not face_record:
         return {
@@ -3275,6 +3858,8 @@ def get_wfh_employee_face_details(
         "registered_at": _utc_iso(face_record.get("created_at")),
         "photograph_available": photo_data_url is not None,
         "photograph_data_url": photo_data_url,
+        "primary_device_class": face_record.get("device_class"),
+        "device_registrations": device_templates_for_admin(user_id),
     }
 
 
@@ -3296,6 +3881,8 @@ def reset_wfh_employee_face(
     if not employee:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Account not found.")
     wfh_face_templates_collection.delete_one({"user_id": user_id})
+    # Device templates were approved against the main registration.
+    delete_device_templates(user_id)
     return {"face_registered": False}
 
 
@@ -3323,23 +3910,88 @@ def verify_wfh_location(
     }
 
 
+def _record_wfh_attempt(user: dict[str, Any], purpose: str, payload: Any, **event: Any) -> None:
+    _record_wfh_attempt_event(
+        user=user,
+        purpose=purpose,
+        attempt_id=getattr(payload, "attempt_id", None),
+        client_elapsed_ms=getattr(payload, "client_elapsed_ms", None),
+        client_platform=getattr(payload, "client_platform", None),
+        capture_mode=getattr(payload, "capture_mode", None),
+        **event,
+    )
+
+
+@contextmanager
+def _tracked_wfh_attempt(
+    user: dict[str, Any],
+    purpose: str,
+    payload: Any,
+    *,
+    record_success: bool,
+):
+    """Record why a verification step failed, or that the attempt passed.
+
+    The body moves ``tracker["stage"]`` forward as it goes, so an
+    HTTPException is filed under the step that raised it. Face checks attach
+    their own stage and match distances to the exception.
+    """
+    tracker: dict[str, Any] = {"stage": "eligibility", "metrics": None}
+    try:
+        yield tracker
+    except HTTPException as exc:
+        _record_wfh_attempt(
+            user, purpose, payload,
+            result="failed",
+            stage=getattr(exc, "wfh_stage", None) or tracker["stage"],
+            reason=exc.detail if isinstance(exc.detail, str) else None,
+            metrics=getattr(exc, "wfh_metrics", None),
+        )
+        raise
+    except Exception:
+        _record_wfh_attempt(
+            user, purpose, payload,
+            result="failed", stage="server", reason="Unexpected server error.",
+        )
+        raise
+    else:
+        if record_success:
+            _record_wfh_attempt(
+                user, purpose, payload,
+                result="success", stage="verified", metrics=tracker.get("metrics"),
+            )
+
+
 @router.post("/wfh/face/challenge")
 def create_wfh_face_challenge(
     payload: WfhChallengePayload,
     authorization: str | None = Header(default=None),
 ):
-    if payload.purpose != "register":
+    if payload.purpose not in WFH_REGISTER_PURPOSES:
         _ensure_wfh_attendance_enabled()
     user = _require_wfh_employee(authorization)
     _assert_wfh_email_scope(authorization, payload.purpose)
+    with _tracked_wfh_attempt(user, payload.purpose, payload, record_success=False) as tracker:
+        return _create_wfh_face_challenge(user, payload, tracker)
+
+
+def _create_wfh_face_challenge(
+    user: dict[str, Any],
+    payload: WfhChallengePayload,
+    tracker: dict[str, Any],
+) -> dict[str, Any]:
     user_id = str(user["_id"])
     if payload.purpose == "register" and _face_is_registered(user_id):
         raise HTTPException(
             status.HTTP_409_CONFLICT,
             "Your face is already registered. Contact HR Admin if it must be reset.",
         )
-    if payload.purpose != "register":
+    if payload.purpose == "register_device" and not _face_is_registered(user_id):
+        raise HTTPException(status.HTTP_409_CONFLICT, "Register your face first.")
+    location_result: dict[str, Any] = {}
+    if payload.purpose not in WFH_REGISTER_PURPOSES:
         _assert_wfh_action_allowed(user, payload.purpose)
+        tracker["stage"] = "location"
         if (
             payload.latitude is None
             or payload.longitude is None
@@ -3357,24 +4009,38 @@ def create_wfh_face_challenge(
             location_timestamp=payload.location_timestamp,
             location_age_ms=payload.location_age_ms,
         )
-        _validate_wfh_location(user, location)
+        distance, radius, location_name, *_ = _validate_wfh_location(user, location)
+        # The same checks as /wfh/location/verify. Returning the result here
+        # lets the client skip that separate round trip before the camera step.
+        location_result = {
+            "distance_meters": round(distance, 1),
+            "allowed_radius": radius,
+            "approved_location_name": location_name,
+        }
+        tracker["stage"] = "eligibility"
         if not _face_is_registered(user_id):
             raise HTTPException(
                 status.HTTP_409_CONFLICT,
                 "Face registration is required before WFH attendance can be taken.",
             )
+    tracker["stage"] = "server"
 
-    # Registration establishes a richer template with all three movements.
-    # Attendance verification asks for only one quick, server-selected action.
+    # Registration requires both head turns; attendance verification asks
+    # for one quick action chosen by HR Admin's liveness setting.
     actions = (
-        ["blink", "turn_left", "turn_right"]
-        if payload.purpose == "register"
-        else [secrets.choice(("blink", "turn_left", "turn_right"))]
+        ["turn_left", "turn_right"]
+        if payload.purpose in WFH_REGISTER_PURPOSES
+        else _wfh_attendance_liveness_actions(user_id)
     )
     challenge_id = secrets.token_urlsafe(32)
     # Give employees enough time to position their face and complete the
-    # blink/head-turn instructions, especially on slower mobile devices.
+    # head-turn instructions, especially on slower mobile devices.
     expires_at = datetime.now(timezone.utc) + timedelta(minutes=5)
+    # One verification attempt at a time: a new challenge cancels any earlier
+    # unused one, so a second tab or a double tap cannot submit in parallel.
+    wfh_liveness_challenges_collection.delete_many(
+        {"user_id": user_id, "purpose": payload.purpose}
+    )
     wfh_liveness_challenges_collection.insert_one(
         {
             "challenge_id": challenge_id,
@@ -3389,6 +4055,7 @@ def create_wfh_face_challenge(
         "challenge_id": challenge_id,
         "actions": actions,
         "expires_at": expires_at,
+        **location_result,
     }
 
 
@@ -3435,14 +4102,13 @@ def _decode_and_verify_face(
     encoded_frames: list[str],
     actions: list[str],
     user_id: str,
+    tracker: dict[str, Any] | None = None,
+    device_class: str | None = None,
 ) -> list[float] | None:
     try:
         frames = decode_frames(encoded_frames)
-        valid_registration = actions == ["blink", "turn_left", "turn_right"]
-        valid_verification = (
-            (len(actions) == 1 and actions[0] in {"blink", "turn_left", "turn_right"})
-            or actions in (["blink", "turn_left"], ["blink", "turn_right"], ["turn_left", "blink"], ["turn_right", "blink"])
-        )
+        valid_registration = actions in (["turn_left", "turn_right"], ["turn_right", "turn_left"])
+        valid_verification = len(actions) == 1 and actions[0] in {"turn_left", "turn_right", "blink"}
         if not (valid_registration or valid_verification):
             raise RuntimeError("The camera liveness challenge is invalid.")
         if user_id:
@@ -3454,17 +4120,26 @@ def _decode_and_verify_face(
                 raise ValueError(
                     "Your face is not registered. Please contact HR Admin."
                 )
-            verify_face_template(
-                template["template_encrypted"],
-                frames,
-                actions,
-            )
+            # The main template, plus the approved template for this device
+            # type if the employee has one (app.wfh_face_devices).
+            templates = [("primary", template["template_encrypted"])]
+            device_template = active_device_template(user_id, device_class)
+            if device_template:
+                templates.insert(0, (f"device:{device_class}", device_template))
+            metrics = verify_face_templates(templates, frames, actions)
+            if tracker is not None and isinstance(metrics, dict):
+                tracker["metrics"] = metrics
             return None
         return create_face_template(frames, actions)
     except ValueError as exc:
-        raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, str(exc)) from exc
+        http_exc = HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, str(exc))
+        http_exc.wfh_stage = exc.stage if isinstance(exc, FaceCheckError) else "capture"
+        http_exc.wfh_metrics = exc.metrics if isinstance(exc, FaceCheckError) else None
+        raise http_exc from exc
     except RuntimeError as exc:
-        raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, str(exc)) from exc
+        http_exc = HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, str(exc))
+        http_exc.wfh_stage = "server"
+        raise http_exc from exc
 
 
 @router.post("/wfh/face/register")
@@ -3474,17 +4149,30 @@ def register_wfh_face(
 ):
     user = _require_wfh_employee(authorization)
     _assert_wfh_email_scope(authorization, "register")
+    with _tracked_wfh_attempt(user, "register", payload, record_success=True) as tracker:
+        result = _register_wfh_face(user, payload, tracker)
+    _consume_wfh_email_scope(authorization, "register")
+    return result
+
+
+def _register_wfh_face(
+    user: dict[str, Any],
+    payload: WfhFacePayload,
+    tracker: dict[str, Any],
+) -> dict[str, Any]:
     user_id = str(user["_id"])
     if _face_is_registered(user_id):
         raise HTTPException(
             status.HTTP_409_CONFLICT,
             "Your face is already registered. Contact HR Admin if it must be reset.",
         )
+    tracker["stage"] = "challenge_expired"
     challenge = _consume_wfh_face_challenge(
         user_id,
         payload.challenge_id,
         "register",
     )
+    tracker["stage"] = "server"
     template = _decode_and_verify_face(
         payload.frames,
         challenge["actions"],
@@ -3508,6 +4196,9 @@ def register_wfh_face(
                 "user_id": user_id,
                 "template_encrypted": encrypted_template,
                 "photo_encrypted": encrypted_photo,
+                # Which kind of device it was registered on, so the employee
+                # can add a template for the other kind.
+                "device_class": device_class_for(payload.client_platform),
                 "created_at": registered_at,
             }
         )
@@ -3518,7 +4209,6 @@ def register_wfh_face(
         ) from exc
     except RuntimeError as exc:
         raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, str(exc)) from exc
-    _consume_wfh_email_scope(authorization, "register")
     return {"face_registered": True}
 
 
@@ -3592,45 +4282,172 @@ def _validate_wfh_biometric_attendance(
     user: dict[str, Any],
     payload: WfhAttendancePayload,
     purpose: str,
+    record_success: bool = True,
 ) -> tuple[float, float, str, float, float, str, dict[str, Any]]:
+    """Location, challenge and face checks for a WFH punch.
+
+    Failures are recorded on the attempt. The check-in/out endpoints pass
+    ``record_success=False`` and record the success themselves once the punch
+    is saved (_save_tracked_wfh_punch), so a punch that passes verification
+    but cannot be saved is not reported as a success. The face match metrics
+    are returned on the challenge as ``_face_metrics``.
+    """
     user_id = str(user["_id"])
-    _assert_wfh_action_allowed(user, purpose)
-    distance, radius, location_name, approved_latitude, approved_longitude, location_id = _validate_wfh_location(user, payload)
-    challenge = _consume_wfh_face_challenge(
-        user_id,
-        payload.challenge_id,
-        purpose,
-    )
-    _decode_and_verify_face(
-        payload.frames,
-        challenge["actions"],
-        user_id,
-    )
+    with _tracked_wfh_attempt(user, purpose, payload, record_success=record_success) as tracker:
+        _assert_wfh_action_allowed(user, purpose)
+        tracker["stage"] = "location"
+        distance, radius, location_name, approved_latitude, approved_longitude, location_id = _validate_wfh_location(user, payload)
+        tracker["stage"] = "challenge_expired"
+        challenge = _consume_wfh_face_challenge(
+            user_id,
+            payload.challenge_id,
+            purpose,
+        )
+        tracker["stage"] = "server"
+        _decode_and_verify_face(
+            payload.frames,
+            challenge["actions"],
+            user_id,
+            tracker,
+            device_class_for(getattr(payload, "client_platform", None)),
+        )
+    challenge = {**challenge, "_face_metrics": tracker.get("metrics")}
     return distance, radius, location_name, approved_latitude, approved_longitude, location_id, challenge
 
 
-@router.post("/wfh/check-in")
-def wfh_check_in(
-    payload: WfhAttendancePayload,
-    request: Request,
+def _save_tracked_wfh_punch(user: dict[str, Any], purpose: str, payload: Any, challenge: dict[str, Any], save: Any) -> Any:
+    """Save a verified punch and record the attempt's real outcome."""
+    metrics = challenge.get("_face_metrics")
+    try:
+        result = save()
+    except HTTPException as exc:
+        _record_wfh_attempt(user, purpose, payload, result="failed", stage="save",
+                            reason=exc.detail if isinstance(exc.detail, str) else None, metrics=metrics)
+        raise
+    except Exception:
+        _record_wfh_attempt(user, purpose, payload, result="failed", stage="server",
+                            reason="The verified punch could not be saved.", metrics=metrics)
+        raise
+    _record_wfh_attempt(user, purpose, payload, result="success", stage="verified", metrics=metrics)
+    return result
+
+
+@router.post("/wfh/face-attempts/client-event", status_code=status.HTTP_202_ACCEPTED)
+def report_wfh_client_attempt_failure(
+    payload: WfhClientAttemptPayload,
     authorization: str | None = Header(default=None),
 ):
-    _ensure_wfh_attendance_enabled()
-    user = _require_wfh_employee(authorization)
-    _assert_wfh_email_scope(authorization, "check_in")
+    """Record a verification failure that happened on the device (GPS,
+    camera, network) and so never reached the server."""
+    user = _require_wfh_employee(authorization, require_wfh_enabled=False)
+    _assert_wfh_email_scope(authorization, payload.purpose)
     user_id = str(user["_id"])
-    assert_on_or_after_joining(user, company_today())
-    distance, radius, approved_location_name, approved_latitude, approved_longitude, approved_location_id, challenge = _validate_wfh_biometric_attendance(
-        user,
-        payload,
-        "check_in",
+    # A cap so a misbehaving client cannot fill the collection.
+    if wfh_attempt_client_events_today(user_id, company_today()) >= WFH_ATTEMPT_MAX_CLIENT_EVENTS_PER_DAY:
+        return {"recorded": False}
+    if payload.stage not in WFH_ATTEMPT_CLIENT_STAGES:
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, "Unknown verification step.")
+    _record_wfh_attempt(
+        user, payload.purpose, payload,
+        result="failed", stage=payload.stage, reason=payload.reason, source="client",
     )
-    now = _wfh_event_time(challenge)
+    return {"recorded": True}
+
+
+def _wfh_attempt_report_range(date_from: str | None, date_to: str | None) -> tuple[str, str]:
+    today = company_today()
+    try:
+        end = date.fromisoformat(date_to) if date_to else today
+        start = date.fromisoformat(date_from) if date_from else end
+    except ValueError as exc:
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, "Dates must be YYYY-MM-DD.") from exc
+    if start > end:
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, "The start date must be on or before the end date.")
+    if (end - start).days > 92:
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, "Choose a range of at most 93 days.")
+    return start.isoformat(), end.isoformat()
+
+
+@router.get("/wfh/admin/face-attempts")
+def get_wfh_face_attempt_report(
+    date_from: str | None = Query(default=None),
+    date_to: str | None = Query(default=None),
+    purpose: Literal["check_in", "check_out", "register", "register_device"] | None = Query(default=None),
+    authorization: str | None = Header(default=None),
+):
+    """Face verification attempts per employee, for HR Admin."""
+    _require_wfh_admin(authorization)
+    start, end = _wfh_attempt_report_range(date_from, date_to)
+    query: dict[str, Any] = {"attendance_date": {"$gte": start, "$lte": end}}
+    if purpose:
+        query["purpose"] = purpose
+    attempts = list(wfh_face_attempts_collection.find(query, {"events": 0}))
+    report = wfh_summarize_attempts(attempts)
+    ids = [ObjectId(row["user_id"]) for row in report["employees"] if ObjectId.is_valid(row["user_id"])]
+    names = {
+        str(item["_id"]): item
+        for item in users_collection.find({"_id": {"$in": ids}}, {"name": 1, "employee_id": 1})
+    }
+    for row in report["employees"]:
+        person = names.get(row["user_id"]) or {}
+        row["name"] = person.get("name", "")
+        row["employee_id"] = person.get("employee_id") or row.get("employee_id", "")
+    return {"date_from": start, "date_to": end, "purpose": purpose, **report}
+
+
+@router.get("/wfh/admin/face-attempts/{user_id}")
+def get_wfh_employee_face_attempts(
+    user_id: str,
+    date_from: str | None = Query(default=None),
+    date_to: str | None = Query(default=None),
+    authorization: str | None = Header(default=None),
+):
+    """Every attempt of one employee, newest first, for HR Admin."""
+    _require_wfh_admin(authorization)
+    if not ObjectId.is_valid(user_id):
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "Employee not found.")
+    start, end = _wfh_attempt_report_range(date_from, date_to)
+    person = users_collection.find_one({"_id": ObjectId(user_id)}, {"name": 1, "employee_id": 1}) or {}
+    attempts = wfh_face_attempts_collection.find(
+        {"user_id": user_id, "attendance_date": {"$gte": start, "$lte": end}}
+    ).sort("started_at", -1).limit(500)
+    return {
+        "employee": {"user_id": user_id, "name": person.get("name", ""), "employee_id": person.get("employee_id", "")},
+        "date_from": start,
+        "date_to": end,
+        "attempts": [wfh_attempt_detail(item) for item in attempts],
+    }
+
+
+def _apply_wfh_check_in(
+    user: dict[str, Any],
+    payload: WfhLocationPayload,
+    request: Request,
+    now: datetime,
+    location: tuple[float, float, str, float, float, str],
+    verification: dict[str, dict[str, Any]] | None = None,
+) -> tuple[dict[str, Any], str]:
+    """Save a WFH Check-In once the employee has been verified.
+
+    Shared by face verification and the manual check-in request. ``now`` is
+    the company-local check-in time; ``verification`` overrides how the
+    check-in was verified ("record" fields on a new record, "session" fields
+    on the session). Returns the saved record and the session id.
+    """
+    user_id = str(user["_id"])
+    distance, radius, approved_location_name, approved_latitude, approved_longitude, approved_location_id = location
     verified_at = now.astimezone(timezone.utc)
+    # GPS tracking starts when the punch is saved. The check-in time can be
+    # earlier (when verification started; for a manual check-in up to an hour
+    # earlier): counting the GPS-outage grace from it would send employees and
+    # managers "no GPS" alerts before the phone's first reading could arrive.
+    tracking_started_at = max(verified_at, datetime.now(timezone.utc))
     date_iso = now.date().isoformat()
     # Link the approved late permission that authorised this check-in (audit trail).
     late_permission = None
-    if now > _wfh_check_in_deadlines(user, now)[1]:
+    prior_record = _today_wfh_attendance(user_id)
+    is_resume_session = _is_wfh_resume_session(prior_record)
+    if now > _wfh_check_in_deadlines(user, now)[1] and not is_resume_session:
         late_permission = _wfh_late_check_in_request(user_id, date_iso)
     date_schedule = _wfh_effective_schedule(user, now.date())
     attendance_fields = {
@@ -3656,6 +4473,7 @@ def wfh_check_in(
         "check_in_location_verified": True,
         "check_in_face_verified": True,
         "check_in_liveness_verified": True,
+        **(verification or {}).get("record", {}),
         "check_in_approved_home_latitude": approved_latitude,
         "check_in_approved_home_longitude": approved_longitude,
         "check_in_approved_location_id": approved_location_id,
@@ -3674,6 +4492,118 @@ def wfh_check_in(
         "user_id": user_id,
         "attendance_date": date_iso,
     })
+    session_entry = {
+        "session_id": str(ObjectId()),
+        "check_in_at": verified_at,
+        "check_in_time": now.strftime("%H:%M:%S"),
+        "check_out_at": None,
+        "check_out_time": None,
+        "tracking_state": "active",
+        "tracking_started_at": tracking_started_at,
+        "last_location_update_at": tracking_started_at,
+        "check_in_latitude": payload.latitude,
+        "check_in_longitude": payload.longitude,
+        "check_in_distance": round(distance, 1),
+        "check_in_accuracy_meters": payload.accuracy_m,
+        "approved_radius_meters": radius,
+        "approved_location_id": approved_location_id,
+        "approved_home_latitude": approved_latitude,
+        "approved_home_longitude": approved_longitude,
+        **(verification or {}).get("session", {}),
+    }
+    if existing_record and existing_record.get("attendance_source") == "WFH_FACE_GPS":
+        # Older WFH records may have a valid top-level Check-Out but no
+        # wfh_sessions array. Do not index an empty array when resuming one of
+        # those legacy breaks.
+        previous_sessions = [
+            item for item in (existing_record.get("wfh_sessions") or [])
+            if isinstance(item, dict)
+        ]
+        last_session = previous_sessions[-1] if previous_sessions else None
+        previous_checkout = (
+            (last_session.get("check_out_at") or existing_record.get("check_out_at"))
+            if last_session
+            else existing_record.get("check_out_at")
+        )
+        previous_checkout_time = (
+            (last_session or {}).get("check_out_time")
+            or existing_record.get("check_out_time")
+        )
+        if previous_checkout is None and previous_checkout_time:
+            # Some legacy records persisted only the local Check-Out string.
+            # Reconstruct its instant using the attendance date and company TZ.
+            try:
+                previous_checkout_dt = datetime.combine(
+                    date.fromisoformat(date_iso),
+                    time.fromisoformat(str(previous_checkout_time)),
+                    tzinfo=COMPANY_TZ,
+                ).astimezone(timezone.utc)
+            except (TypeError, ValueError):
+                raise HTTPException(status.HTTP_409_CONFLICT, "The previous WFH break time could not be validated. Refresh and contact HR Admin if the issue continues.")
+        else:
+            previous_checkout_dt = previous_checkout
+        if previous_checkout_dt:
+            if not isinstance(previous_checkout_dt, datetime):
+                raise HTTPException(status.HTTP_409_CONFLICT, "The previous WFH break time could not be validated. Refresh and contact HR Admin if the issue continues.")
+            if previous_checkout_dt.tzinfo is None:
+                previous_checkout_dt = previous_checkout_dt.replace(tzinfo=timezone.utc)
+            gap_minutes = max(0, int((verified_at - previous_checkout_dt).total_seconds() // 60))
+            previous_checkout_time = (
+                previous_checkout_time
+                or (previous_checkout_dt.astimezone(COMPANY_TZ).strftime("%H:%M:%S"))
+            )
+            break_item = {
+                "started_at": previous_checkout_dt, "ended_at": verified_at,
+                "start_time": previous_checkout_time,
+                "end_time": now.strftime("%H:%M:%S"), "duration_minutes": gap_minutes,
+                "source": "automatic_session_gap",
+            }
+            resume_filter = {
+                "_id": existing_record["_id"],
+                "wfh_day_completed": {"$ne": True},
+            }
+            if last_session:
+                session_id = last_session.get("session_id")
+                if session_id:
+                    resume_filter["wfh_sessions"] = {
+                        "$elemMatch": {
+                            "session_id": session_id,
+                            "$or": [
+                                {"check_out_at": {"$ne": None}},
+                                {"check_out_time": {"$ne": None}},
+                            ],
+                        }
+                    }
+                else:
+                    # Match the exact observed array so a concurrent punch
+                    # cannot silently append against a changed session list.
+                    resume_filter["wfh_sessions"] = previous_sessions
+            else:
+                resume_filter["$or"] = [
+                    {"wfh_sessions": {"$exists": False}},
+                    {"wfh_sessions": []},
+                    {"wfh_sessions": None},
+                ]
+                if existing_record.get("check_out_at") is not None:
+                    resume_filter["check_out_at"] = existing_record["check_out_at"]
+                else:
+                    resume_filter["check_out_time"] = existing_record.get("check_out_time")
+            append_result = attendance_collection.update_one(
+                resume_filter,
+                {
+                    "$push": {"wfh_breaks": break_item, "wfh_sessions": session_entry},
+                    "$set": {"updated_at": verified_at, "wfh_attendance_state": "Working", "check_out_time": None, "check_out_at": None},
+                },
+            )
+            if append_result.modified_count != 1:
+                raise HTTPException(status.HTTP_409_CONFLICT, "The attendance session changed while checking in. Refresh and try again.")
+            record_id = existing_record["_id"]
+        else:
+            raise HTTPException(status.HTTP_409_CONFLICT, "The previous working session is still active or the day is completed.")
+    else:
+        attendance_fields["wfh_sessions"] = [session_entry]
+        attendance_fields["wfh_day_completed"] = False
+        attendance_fields["wfh_attendance_state"] = "Working"
     existing_status = str((existing_record or {}).get("status") or "").strip().casefold()
     can_promote_existing = bool(
         existing_record
@@ -3685,7 +4615,9 @@ def wfh_check_in(
             )
         )
     )
-    if can_promote_existing:
+    if existing_record and existing_record.get("attendance_source") == "WFH_FACE_GPS":
+        pass  # The new verified session was appended atomically above.
+    elif can_promote_existing:
         result = attendance_collection.update_one(
             {
                 "_id": existing_record["_id"],
@@ -3730,42 +4662,100 @@ def wfh_check_in(
             status.HTTP_500_INTERNAL_SERVER_ERROR,
             "WFH Check-In was saved but could not be loaded.",
         )
-    _consume_wfh_email_scope(authorization, "check_in")
-    return _to_response(record, user)
+    # Create a server-side tracking session immediately after a verified
+    # Check-In. If the browser never supplies its first GPS fix, the outage
+    # monitor can still escalate after the configured grace period. Employees
+    # without GPS Track send no location, so they get no tracking session.
+    if session_entry.get("session_id") and _wfh_gps_tracking_enabled(user):
+        tracking_key = {
+            "user_id": user_id,
+            "attendance_date": date_iso,
+            "session_id": session_entry["session_id"],
+        }
+        wfh_tracking_collection.update_one(
+            tracking_key,
+            {"$setOnInsert": {
+                **tracking_key,
+                "session_number": len(record.get("wfh_sessions") or [session_entry]),
+                "registered_latitude": approved_latitude,
+                "registered_longitude": approved_longitude,
+                "radius_m": radius,
+                "tracking_status": "gps_unavailable",
+                "gps_track_enabled": True,
+                "started_at": tracking_started_at,
+                "gps_unavailable_since": tracking_started_at,
+                "gps_outage_cycle": 1,
+                "gps_unavailable_notified_stages": [],
+                "gps_unavailable_notified_keys": [],
+                "gps_unavailable_recipients": {},
+            }},
+            upsert=True,
+        )
+    return record, session_entry["session_id"]
 
 
-@router.post("/wfh/check-out")
-def wfh_check_out(
+@router.post("/wfh/check-in")
+def wfh_check_in(
     payload: WfhAttendancePayload,
     request: Request,
     authorization: str | None = Header(default=None),
 ):
     _ensure_wfh_attendance_enabled()
     user = _require_wfh_employee(authorization)
-    _assert_wfh_email_scope(authorization, "check_out")
+    _assert_wfh_email_scope(authorization, "check_in")
     user_id = str(user["_id"])
     assert_on_or_after_joining(user, company_today())
     distance, radius, approved_location_name, approved_latitude, approved_longitude, approved_location_id, challenge = _validate_wfh_biometric_attendance(
         user,
         payload,
-        "check_out",
+        "check_in",
+        record_success=False,
     )
     now = _wfh_event_time(challenge)
+    record, _ = _save_tracked_wfh_punch(user, "check_in", payload, challenge, lambda: _apply_wfh_check_in(
+        user, payload, request, now,
+        (distance, radius, approved_location_name, approved_latitude, approved_longitude, approved_location_id),
+    ))
+    _consume_wfh_email_scope(authorization, "check_in")
+    return _to_response(record, user)
+
+
+def _apply_wfh_check_out(
+    user: dict[str, Any],
+    payload: WfhLocationPayload,
+    request: Request,
+    now: datetime,
+    location: tuple[float, float, str, float, float, str],
+    verification: dict[str, dict[str, Any]] | None = None,
+) -> tuple[dict[str, Any], str | None]:
+    """Save a WFH Check-Out once the employee has been verified.
+
+    Shared by face verification and the manual check-out request; see
+    _apply_wfh_check_in. ``payload.finish_day`` ends the workday. Returns
+    the saved record and the id of the session that was closed.
+    """
+    user_id = str(user["_id"])
+    distance, radius, approved_location_name, approved_latitude, approved_longitude, approved_location_id = location
     verified_at = now.astimezone(timezone.utc)
     date_iso = now.date().isoformat()
-    result = attendance_collection.update_one(
-        {
-            "user_id": user_id,
-            "attendance_date": date_iso,
-            "attendance_source": "WFH_FACE_GPS",
-            "check_in_time": {"$ne": None},
-            "check_out_time": None,
-            "wfh_breaks": {"$not": {"$elemMatch": {"ended_at": None}}},
-        },
-        {
-            "$set": {
+    active_record = attendance_collection.find_one({
+        "user_id": user_id, "attendance_date": date_iso,
+        "attendance_source": "WFH_FACE_GPS", "wfh_day_completed": {"$ne": True},
+    })
+    sessions = (active_record or {}).get("wfh_sessions") or []
+    if sessions and sessions[-1].get("check_out_at") is not None:
+        raise HTTPException(status.HTTP_409_CONFLICT, "There is no active WFH working session to check out.")
+    if sessions:
+        active_session_id = sessions[-1].get("session_id")
+        session_filter = {"wfh_sessions": {"$elemMatch": {"session_id": active_session_id, "check_out_at": None}}}
+    else:
+        active_session_id = None
+        session_filter = {"check_out_time": None}
+    update_fields = {
                 "check_out_time": now.strftime("%H:%M"),
                 "check_out_at": verified_at,
+                "wfh_attendance_state": "Completed" if payload.finish_day else "Break",
+                "wfh_day_completed": bool(payload.finish_day),
                 "attendance_type": "WFH",
                 "check_out_latitude": payload.latitude,
                 "check_out_longitude": payload.longitude,
@@ -3783,13 +4773,44 @@ def wfh_check_out(
                 "check_out_approved_location_name": approved_location_name,
                 "check_out_verified_at": verified_at,
                 "updated_at": verified_at,
+                **(verification or {}).get("record", {}),
             }
-        },
+    if sessions:
+        update_fields["wfh_sessions.$[active].check_out_at"] = verified_at
+        update_fields["wfh_sessions.$[active].check_out_time"] = now.strftime("%H:%M:%S")
+        update_fields["wfh_sessions.$[active].tracking_state"] = "stopped"
+        update_fields["wfh_sessions.$[active].tracking_stopped_at"] = verified_at
+        # Preserve the verified device GPS coordinate for this exact session.
+        update_fields["wfh_sessions.$[active].check_out_latitude"] = payload.latitude
+        update_fields["wfh_sessions.$[active].check_out_longitude"] = payload.longitude
+        update_fields["wfh_sessions.$[active].check_out_accuracy_meters"] = payload.accuracy_m
+        for key, value in (verification or {}).get("session", {}).items():
+            update_fields[f"wfh_sessions.$[active].{key}"] = value
+    result = attendance_collection.update_one(
+        {"user_id": user_id, "attendance_date": date_iso, "attendance_source": "WFH_FACE_GPS", "wfh_day_completed": {"$ne": True}, **session_filter},
+        {"$set": update_fields},
+        **({"array_filters": [{"active.session_id": active_session_id, "active.check_out_at": None}]} if sessions else {}),
     )
     if result.matched_count != 1:
         raise HTTPException(
             status.HTTP_409_CONFLICT,
             "A valid WFH Check-In is required before Check-Out, or you have already checked out.",
+        )
+    if active_session_id:
+        wfh_tracking_collection.update_one(
+            {"user_id": user_id, "attendance_date": date_iso, "session_id": active_session_id},
+            {"$set": {
+                "tracking_status": "stopped",
+                "stopped_at": verified_at,
+                "stop_reason": "break" if not payload.finish_day else "checkout",
+            }},
+        )
+        # Release the single-device GPS ownership lock at the same successful
+        # Check-Out boundary so the next Check-In can register its own device.
+        _release_wfh_tracking_device_lock(user_id, active_session_id, verified_at)
+        wfh_location_incidents_collection.update_many(
+            {"user_id": user_id, "session_id": active_session_id, "status": "active"},
+            {"$set": {"status": "ended_at_checkout", "ended_at": verified_at}},
         )
     security = _record_wfh_punch_security(
         user_id, "check_out", payload, distance, request, verified_at
@@ -3812,6 +4833,31 @@ def wfh_check_out(
             status.HTTP_500_INTERNAL_SERVER_ERROR,
             "WFH Check-Out was saved but could not be loaded.",
         )
+    return record, active_session_id
+
+
+@router.post("/wfh/check-out")
+def wfh_check_out(
+    payload: WfhAttendancePayload,
+    request: Request,
+    authorization: str | None = Header(default=None),
+):
+    _ensure_wfh_attendance_enabled()
+    user = _require_wfh_employee(authorization)
+    _assert_wfh_email_scope(authorization, "check_out")
+    user_id = str(user["_id"])
+    assert_on_or_after_joining(user, company_today())
+    distance, radius, approved_location_name, approved_latitude, approved_longitude, approved_location_id, challenge = _validate_wfh_biometric_attendance(
+        user,
+        payload,
+        "check_out",
+        record_success=False,
+    )
+    now = _wfh_event_time(challenge)
+    record, _ = _save_tracked_wfh_punch(user, "check_out", payload, challenge, lambda: _apply_wfh_check_out(
+        user, payload, request, now,
+        (distance, radius, approved_location_name, approved_latitude, approved_longitude, approved_location_id),
+    ))
     _consume_wfh_email_scope(authorization, "check_out")
     return _to_response(record, user)
 
@@ -4797,6 +5843,7 @@ def get_historical_attendance_month(
             "half_day_review_required": bool(half.get("half_day_review_required")),
             "actual_working_minutes": record.get("actual_working_minutes", details.get("working_minutes")),
             "attendance_source": record.get("attendance_source"),
+            "wfh_manual": wfh_manual_summary(record),
             "attendance_type": record.get("attendance_type"),
             "permission_start_time": _attendance_clock_hhmm(permission.get("start_time")),
             "permission_end_time": _attendance_clock_hhmm(permission.get("end_time")),
@@ -5873,11 +6920,13 @@ def list_attendance_departments(
     single department while employees carry others as free text. This merges
     both so the dropdown shows every department that really exists.
     """
-    _require_hr_admin(
+    _, allowed_ids = _attendance_view_scope(
         authorization,
-        "Only HR Admin or Administrator can view employee attendance",
+        "Only HR Admin, Administrator or HOD can view employee attendance",
     )
     departments, rows = _load_department_employees()
+    if allowed_ids is not None:
+        rows = [row for row in rows if row["user_id"] in allowed_ids]
     counts: dict[str, int] = {}
     for row in rows:
         counts[row["department_id"]] = counts.get(row["department_id"], 0) + 1
@@ -5890,6 +6939,8 @@ def list_attendance_departments(
             "employee_count": counts.get(department_id, 0),
         }
         for department_id, name in departments.items()
+        # An HOD sees only the departments of their allocated employees.
+        if allowed_ids is None or counts.get(department_id)
     ]
     result.sort(key=lambda item: (item["department_name"].casefold(), item["id"]))
     return result
@@ -5902,11 +6953,13 @@ def list_department_employees(
     authorization: str | None = Header(default=None),
 ):
     """Active employees, each resolved to a department id, optionally for one department."""
-    _require_hr_admin(
+    _, allowed_ids = _attendance_view_scope(
         authorization,
-        "Only HR Admin or Administrator can view employee attendance",
+        "Only HR Admin, Administrator or HOD can view employee attendance",
     )
     departments, rows = _load_department_employees()
+    if allowed_ids is not None:
+        rows = [row for row in rows if row["user_id"] in allowed_ids]
     wanted = (department_id or "all").strip()
     if wanted.lower() != "all" and wanted not in departments:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Department not found.")
@@ -6555,6 +7608,9 @@ def get_daily_attendance_breakdown(
                     or ""
                 )
                 depth += 1
+            if not authorized_descendant and role in HOD_ATTENDANCE_ROLES:
+                # HODs may also view employees allocated directly to them.
+                authorized_descendant = target_id in set(wfh_tracking_scope(requester)[0])
             if not authorized_descendant:
                 raise HTTPException(status.HTTP_403_FORBIDDEN, "You can view only your own attendance or authorized team members.")
 
@@ -6658,6 +7714,7 @@ def get_daily_attendance_breakdown(
         **daily,
         **half_day,
         **issue,
+        "wfh_manual": wfh_manual_summary(record),
         "permission_total_minutes": permission_minutes,
         "permission_additional_minutes": permission_additional_minutes,
         "effective_working_minutes": effective_minutes,
@@ -6873,11 +7930,18 @@ def _monthly_report_rows(user_id: str, employee: dict[str, Any], year: int, mont
     return rows
 
 
-def _report_employee(user_id: str, authorization: str | None) -> dict[str, Any]:
-    _require_hr_admin(
-        authorization,
-        "Only HR Admin or Administrator can view and export employee attendance.",
-    )
+def _report_employee(user_id: str, authorization: str | None, allow_hod: bool = False) -> dict[str, Any]:
+    if allow_hod:
+        # Read-only views: HODs may see employees allocated under their authority.
+        _require_attendance_viewer(
+            authorization, user_id,
+            "Only HR Admin, Administrator or HOD can view employee attendance.",
+        )
+    else:
+        _require_hr_admin(
+            authorization,
+            "Only HR Admin or Administrator can view and export employee attendance.",
+        )
     if not ObjectId.is_valid(user_id):
         raise HTTPException(status.HTTP_400_BAD_REQUEST, "Invalid employee ID.")
     employee = users_collection.find_one({"_id": ObjectId(user_id), "is_active": True})
@@ -6998,12 +8062,16 @@ def _union_minutes(intervals: list[tuple[int, int]]) -> int:
     return total
 
 
-def _permission_entry(source: str, start: Any, end: Any, reason: Any, status_text: str) -> dict[str, Any] | None:
+def _permission_entry(
+    source: str, start: Any, end: Any, reason: Any, status_text: str, late_permission: bool = False,
+) -> dict[str, Any] | None:
     start_minutes, end_minutes = _hhmm_minutes(start), _hhmm_minutes(end)
     if start_minutes is None or end_minutes is None or end_minutes <= start_minutes:
         return None
     duration = end_minutes - start_minutes
     return {
+        "permission_type": "late_permission" if late_permission else "permission",
+        "label": "Late Permission" if late_permission else "Permission",
         "start_time": str(start)[:5],
         "end_time": str(end)[:5],
         "start_text": _clock_text(start),
@@ -7045,8 +8113,13 @@ def _collect_permissions(user_id: str, start_iso: str, end_iso: str, records: di
         "permission_date": {"$gte": start_iso, "$lt": end_iso},
     }).sort("start_time", 1):
         request_ids.add(str(item["_id"]))
+        # Approved WFH Late Permissions keep their interval (calculations are
+        # unchanged) but are labelled distinctly from regular Permission.
+        is_late = item.get("request_type") == WFH_LATE_CHECK_IN_REQUEST_TYPE
         add(str(item["permission_date"])[:10], _permission_entry(
-            "Permission Request", item.get("start_time"), item.get("end_time"), item.get("reason"), "Approved"))
+            "WFH Late Permission" if is_late else "Permission Request",
+            item.get("start_time"), item.get("end_time"), item.get("reason"), "Approved",
+            late_permission=is_late))
     for day, record in records.items():
         permission = record.get("approved_permission")
         if not isinstance(permission, dict):
@@ -7141,12 +8214,13 @@ def _collect_requests(user_id: str, period: str, start_iso: str, end_iso: str) -
         seen.add(key)
         stage = item.get("approval_stage") or "reporting_manager"
         stage_label = leave_module.APPROVAL_STAGES.get(stage, (None, None, stage))[2]
+        is_late = item.get("request_type") == WFH_LATE_CHECK_IN_REQUEST_TYPE
         pending.setdefault(day, []).append({
-            "request_type": "Permission Request",
+            "request_type": "WFH Late Permission Request" if is_late else "Permission Request",
             "request_number": "",
             "request_date": _company_date_text(item.get("created_at")),
             "attendance_date": day,
-            "requested_status": "Permission",
+            "requested_status": "Late Permission" if is_late else "Permission",
             "requested_check_in": "",
             "requested_check_out": "",
             "permission_start": _clock_text(item.get("start_time")),
@@ -7438,6 +8512,7 @@ def _complete_monthly_report(user_id: str, employee: dict[str, Any], year: int, 
             "check_out_text": _clock_text(check_out),
             "attendance_category": day.get("attendance_category") or "—",
             "attendance_source_label": SOURCE_LABELS.get(str(source), str(source)),
+            "wfh_manual": wfh_manual_summary(record),
             "holiday_name": day.get("holiday_name") or "",
             "permissions": [{k: v for k, v in entry.items() if not k.startswith("_")} for entry in entries],
             "permission_total_minutes": day_permission_minutes,
@@ -7476,7 +8551,6 @@ def _complete_monthly_report(user_id: str, employee: dict[str, Any], year: int, 
             "absent_days": half_status_counts["Absent"],
             "attendance_issue_days": half_status_counts[ATTENDANCE_ISSUE_STATUS],
             "leave_days": half_status_counts["Leave"],
-            "medical_leave_days": half_status_counts["Medical Leave"],
             "holiday_days": half_status_counts["Holiday"],
             "weekly_off_days": half_status_counts["Weekly Off"],
             "half_day_present_days": half_day_present_days,
@@ -7495,6 +8569,11 @@ def _complete_monthly_report(user_id: str, employee: dict[str, Any], year: int, 
             "total_compensatory_time_settled_minutes": sum(int(item.get("compensatory_time_settled_minutes") or 0) for item in rows),
             "total_compensatory_time_pending_minutes": sum(int(item.get("compensatory_time_pending_minutes") or 0) for item in rows),
             "permission_count": permission_count,
+            # Approved WFH Late Permissions (already included in permission_count).
+            "late_permission_count": sum(
+                1 for item in rows for entry in (item.get("permissions") or [])
+                if entry.get("permission_type") == "late_permission"
+            ),
             "permission_total_minutes": all_permission_intervals,
             "permission_total_text": _permission_duration_text(all_permission_intervals),
             "medical_leave_days": medical_days,
@@ -7514,7 +8593,7 @@ def get_user_monthly_attendance_details(
     authorization: str | None = Header(default=None),
 ):
     """Monthly table data including shared working-time and break calculations."""
-    employee = _report_employee(user_id, authorization)
+    employee = _report_employee(user_id, authorization, allow_hod=True)
     rows = _monthly_report_rows(user_id, employee, year, month)
     complete = _complete_monthly_report(user_id, employee, year, month, rows)
     return {
@@ -7671,7 +8750,8 @@ def export_user_monthly_attendance(
         [("Half-Day Present", report_summary["half_day_present_days"]),
          ("First Half Present", report_summary["first_half_present_days"]),
          ("Second Half Present", report_summary["second_half_present_days"]),
-         ("Attendance Issue", report_summary["attendance_issue_days"])],
+         ("Attendance Issue", report_summary["attendance_issue_days"]),
+         ("Manual WFH Punch Days", manual_punch_days(all_rows))],
     ]
     for group_index, group in enumerate(summary_groups):
         group_col = 4 + group_index * 2
@@ -7689,9 +8769,13 @@ def export_user_monthly_attendance(
     summary.row_dimensions[9].height = 26
     summary.row_dimensions[10].height = 26
     summary.row_dimensions[11].height = 26
+    summary.row_dimensions[12].height = 26
     edited_dates = report_summary.get("hr_admin_edited_dates", [])
+    # Below the metrics list (it used to start at a fixed row 22 and covered
+    # the last metrics once the list grew past it).
+    edited_header_row = max(22, 8 + len(metrics) + 1)
     for col, text in ((1, "HR Admin Edited Attendance Summary"), (2, "Value")):
-        cell = summary.cell(22, col, text)
+        cell = summary.cell(edited_header_row, col, text)
         cell.font = Font(bold=True, color=white)
         cell.fill = PatternFill("solid", fgColor=navy)
         cell.alignment = Alignment(horizontal="center")
@@ -7699,7 +8783,7 @@ def export_user_monthly_attendance(
         ("Total HR Admin Edited Attendance", len(edited_dates)),
         ("HR Admin Edited Dates", ", ".join(date_text[8:10] for date_text in edited_dates) if edited_dates else "No HR Admin edited attendance dates"),
     ]
-    for row_number, (label, value) in enumerate(edited_summary_rows, start=23):
+    for row_number, (label, value) in enumerate(edited_summary_rows, start=edited_header_row + 1):
         summary.cell(row_number, 1, label)
         summary.cell(row_number, 2, value)
         summary.cell(row_number, 1).font = Font(bold=True, color=navy)
@@ -7726,7 +8810,7 @@ def export_user_monthly_attendance(
     summary.page_setup.orientation = "portrait"
     summary.page_setup.fitToWidth = 1
     summary.sheet_properties.pageSetUpPr.fitToPage = True
-    summary.print_area = f"A1:K{max(24, 7 + len(metrics))}"
+    summary.print_area = f"A1:K{edited_header_row + len(edited_summary_rows)}"
 
     headers = [
         "Attendance Date", "Day", "Status", "First Check-In", "Last Check-Out",
@@ -7735,8 +8819,10 @@ def export_user_monthly_attendance(
         "Permission Start Time", "Permission End Time", "Permission Duration", "Permission Reason",
         "Leave Details", "Request Status", "Pending Request Details", "HR Admin Edited",
         "OT Duration", "OT Reason", "Compensatory Time Due", "Compensatory Time Earned",
-        "Compensatory Time Settled", "Compensatory Time Pending",
+        "Compensatory Time Settled", "Compensatory Time Pending", "Manual WFH Punch",
     ]
+    manual_col = len(headers)
+    last_letter = get_column_letter(len(headers))
     detail.merge_cells(start_row=1, start_column=1, end_row=1, end_column=len(headers))
     title_cell = detail.cell(1, 1, f"{employee_name} — Daily Attendance — {month_name} {year}")
     title_cell.font = Font(size=14, bold=True, color=white)
@@ -7811,13 +8897,14 @@ def export_user_monthly_attendance(
             _format_duration(row.get("compensatory_time_earned_minutes") or 0),
             _format_duration(row.get("compensatory_time_settled_minutes") or 0),
             _format_duration(row.get("compensatory_time_pending_minutes") or 0),
+            manual_punch_text(row.get("wfh_manual")),
         ]
         for col, value in enumerate(values, start=1):
             cell = detail.cell(idx, col, value)
             cell.alignment = Alignment(
                 vertical="top",
-                wrap_text=col in (7, 8, 15, 18, 19, 20, 22, 25),
-                horizontal="left" if col in (7, 8, 15, 19, 20, 22, 25) else "center",
+                wrap_text=col in (7, 8, 15, 18, 19, 20, 22, 25, manual_col),
+                horizontal="left" if col in (7, 8, 15, 19, 20, 22, 25, manual_col) else "center",
             )
             cell.border = Border(bottom=thin_grey)
             if idx % 2 == 0:
@@ -7844,6 +8931,8 @@ def export_user_monthly_attendance(
                     cell.fill = PatternFill("solid", fgColor="FFF2CC")
             if col == 21 and str(value).casefold() in {"pending", "under review"}:
                 cell.fill = PatternFill("solid", fgColor="FFF2CC")
+            if col == manual_col and manual_punch_fill(row.get("wfh_manual")):
+                cell.fill = PatternFill("solid", fgColor=manual_punch_fill(row.get("wfh_manual")))
         # Size each row for BOTH the break list and the complete remark.
         # Excel does not always auto-fit row heights in generated workbooks,
         # so estimate wrapped lines using the configured column widths.
@@ -7869,21 +8958,22 @@ def export_user_monthly_attendance(
         detail.row_dimensions[idx].height = min(300, max(24, 15 * estimated_lines + 6))
 
     if all_rows:
-        table = Table(displayName="MonthlyAttendance", ref=f"A3:W{3 + len(all_rows)}")
+        table = Table(displayName="MonthlyAttendance", ref=f"A3:{last_letter}{3 + len(all_rows)}")
         table.tableStyleInfo = TableStyleInfo(name="TableStyleMedium2", showFirstColumn=False, showLastColumn=False, showRowStripes=True, showColumnStripes=False)
         detail.add_table(table)
     else:
         detail.cell(4, 1, "No attendance records were found for this employee and month.")
-        detail.merge_cells("A4:W4")
+        detail.merge_cells(f"A4:{last_letter}4")
         detail["A4"].font = Font(italic=True, color="666666")
 
     # A wider Remarks column plus wrapped text and dynamic row heights keeps
     # long employee remarks readable without truncating the exported value.
-    widths = [17, 15, 18, 18, 18, 18, 38, 22, 32, 17, 17, 22, 20, 22, 45, 20, 20, 26, 30, 30, 16, 60, 18]
+    widths = [17, 15, 18, 18, 18, 18, 38, 22, 32, 17, 17, 22, 20, 22, 45, 20, 20, 26, 30, 30, 16, 60, 18,
+              16, 30, 22, 22, 22, 22, 36]
     for idx, width in enumerate(widths, start=1):
         detail.column_dimensions[get_column_letter(idx)].width = width
     detail.freeze_panes = "A4"
-    detail.auto_filter.ref = f"A3:W{max(3, 3 + len(all_rows))}"
+    detail.auto_filter.ref = f"A3:{last_letter}{max(3, 3 + len(all_rows))}"
     detail.sheet_view.showGridLines = False
     detail.page_setup.orientation = "landscape"
     detail.page_setup.fitToWidth = 1
@@ -7895,7 +8985,7 @@ def export_user_monthly_attendance(
     detail.page_margins.right = 0.25
     detail.page_margins.top = 0.5
     detail.page_margins.bottom = 0.5
-    detail.print_area = f"A1:W{max(4, 3 + len(all_rows))}"
+    detail.print_area = f"A1:{last_letter}{max(4, 3 + len(all_rows))}"
 
     output = BytesIO()
     workbook.save(output)
@@ -8086,3 +9176,1914 @@ def export_multiple_employee_attendance(
         media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
         headers={"Content-Disposition": f'attachment; filename="{filename}"'},
     )
+
+
+# ---------------------------------------------------------------------------
+# WFH live GPS tracking and location-compliance monitoring
+# ---------------------------------------------------------------------------
+
+wfh_tracking_collection = db["wfh_gps_tracking_sessions"]
+wfh_tracking_device_locks_collection = db["wfh_gps_tracking_device_locks"]
+wfh_location_incidents_collection = db["wfh_location_violations"]
+wfh_gps_points_collection = db["wfh_gps_tracking_points"]
+wfh_tracking_settings_collection = db["wfh_gps_tracking_settings"]
+
+
+def _wfh_gps_tracking_globally_enabled() -> bool:
+    config = wfh_tracking_settings_collection.find_one({"_id": "organization"}) or {}
+    return config.get("gps_track_enabled") is True
+
+
+def _wfh_gps_tracking_enabled(user: dict[str, Any]) -> bool:
+    return _wfh_gps_tracking_globally_enabled() and user.get("gps_track_enabled") is True
+
+
+def _wfh_gps_tracked_user_check() -> Callable[[str], bool]:
+    """Return a check of whether GPS Track is on for a user id.
+
+    GPS alerts are only for employees HR Admin has GPS Track switched on for.
+    The organization switch and each employee are read once per returned check,
+    so one background sweep stays cheap.
+    """
+    globally_enabled = _wfh_gps_tracking_globally_enabled()
+    known: dict[str, bool] = {}
+
+    def is_tracked(user_id: str) -> bool:
+        if not globally_enabled:
+            return False
+        if user_id not in known:
+            user = users_collection.find_one(
+                {"_id": ObjectId(user_id)}, {"gps_track_enabled": 1},
+            ) if ObjectId.is_valid(user_id) else None
+            known[user_id] = (user or {}).get("gps_track_enabled") is True
+        return known[user_id]
+
+    return is_tracked
+
+
+def _end_incident_gps_track_off(incident: dict[str, Any], ended_at: datetime) -> None:
+    """Close an open incident because GPS Track was switched off.
+
+    Left open, it would alert the whole chain at once if tracking came back on.
+    """
+    wfh_location_incidents_collection.update_one(
+        {"_id": incident["_id"], "status": "active"},
+        {"$set": {"status": "ended_gps_track_off", "ended_at": ended_at}},
+    )
+
+
+# Liveness check for WFH check-in/out, chosen by HR Admin:
+# "head_turn" (default) - turn the head to one side and back;
+# "blink" - look straight and blink once. Registration always uses both
+# head turns. In blink mode an employee with a location tamper incident
+# today (mock location, location off, permission revoked) gets the head turn.
+WFH_LIVENESS_MODES = ("head_turn", "blink")
+WFH_TAMPER_INCIDENT_TYPES = ("mock_location", "location_disabled", "permission_revoked")
+
+
+def _wfh_liveness_mode() -> str:
+    config = wfh_tracking_settings_collection.find_one({"_id": "organization"}, {"liveness_mode": 1}) or {}
+    mode = config.get("liveness_mode")
+    return mode if mode in WFH_LIVENESS_MODES else "head_turn"
+
+
+def _wfh_has_tamper_incident_today(user_id: str) -> bool:
+    return wfh_location_incidents_collection.count_documents({
+        "user_id": user_id,
+        "attendance_date": company_today().isoformat(),
+        "incident_type": {"$in": list(WFH_TAMPER_INCIDENT_TYPES)},
+    }, limit=1) > 0
+
+
+def _wfh_attendance_liveness_actions(user_id: str) -> list[str]:
+    if _wfh_liveness_mode() == "blink" and not _wfh_has_tamper_incident_today(user_id):
+        return ["blink"]
+    return [secrets.choice(("turn_left", "turn_right"))]
+
+
+@router.get("/wfh/liveness/settings")
+def get_wfh_liveness_settings(authorization: str | None = Header(default=None)):
+    _require_wfh_admin(authorization)
+    return {"liveness_mode": _wfh_liveness_mode()}
+
+
+class WfhLivenessSettingsPayload(BaseModel):
+    liveness_mode: Literal["head_turn", "blink"]
+
+
+@router.put("/wfh/liveness/settings")
+def update_wfh_liveness_settings(payload: WfhLivenessSettingsPayload, authorization: str | None = Header(default=None)):
+    admin = _require_wfh_admin(authorization)
+    now = datetime.now(timezone.utc)
+    previous = _wfh_liveness_mode()
+    wfh_tracking_settings_collection.update_one(
+        {"_id": "organization"},
+        {"$set": {"liveness_mode": payload.liveness_mode, "liveness_mode_updated_at": now,
+                  "liveness_mode_updated_by": str(admin["_id"])}},
+        upsert=True,
+    )
+    if previous != payload.liveness_mode:
+        try:
+            audit_logs_collection.insert_one({
+                "user_id": str(admin["_id"]), "action": "WFH_LIVENESS_MODE_CHANGED",
+                "details": {"from": previous, "to": payload.liveness_mode}, "timestamp": now,
+            })
+        except Exception:  # noqa: BLE001 - the setting itself is saved
+            logger.exception("Could not audit the WFH liveness mode change")
+    return {"liveness_mode": payload.liveness_mode}
+
+
+@router.get("/wfh/tracking/settings")
+def get_wfh_tracking_settings(authorization: str | None = Header(default=None)):
+    _require_wfh_admin(authorization)
+    return {"gps_track_enabled": _wfh_gps_tracking_globally_enabled()}
+
+
+@router.put("/wfh/tracking/settings")
+def update_wfh_tracking_settings(payload: dict[str, Any], authorization: str | None = Header(default=None)):
+    admin = _require_wfh_admin(authorization)
+    enabled = payload.get("gps_track_enabled") is True
+    now = datetime.now(timezone.utc)
+    wfh_tracking_settings_collection.update_one(
+        {"_id": "organization"},
+        {"$set": {"gps_track_enabled": enabled, "updated_at": now, "updated_by": str(admin["_id"])}},
+        upsert=True,
+    )
+    return {"gps_track_enabled": enabled}
+
+
+class WfhTrackingUpdatePayload(WfhLocationPayload):
+    session_id: str = Field(min_length=8, max_length=100)
+    device_id: str | None = Field(default=None, min_length=16, max_length=128)
+    device_token: str | None = Field(default=None, min_length=32, max_length=256)
+    client_event_id: str | None = Field(default=None, min_length=8, max_length=100)
+    offline_sync: bool = False
+    attendance_date: str | None = None
+    device_source: str | None = Field(default=None, max_length=40)
+
+
+class WfhTrackingSessionPayload(BaseModel):
+    session_id: str = Field(min_length=8, max_length=100)
+    device_id: str | None = Field(default=None, min_length=16, max_length=128)
+    device_token: str | None = Field(default=None, min_length=32, max_length=256)
+    device_name: str | None = Field(default=None, max_length=120)
+    device_type: str | None = Field(default=None, max_length=40)
+
+
+def ensure_wfh_tracking_indexes() -> None:
+    wfh_tracking_collection.create_index([("user_id", 1), ("attendance_date", 1), ("session_id", 1)], unique=True)
+    wfh_tracking_collection.create_index([("tracking_status", 1), ("last_update_at", 1)])
+    wfh_tracking_device_locks_collection.create_index("user_id", unique=True, name="uq_wfh_tracking_device_user")
+    wfh_tracking_device_locks_collection.create_index("last_seen_at", expireAfterSeconds=60 * 60 * 24, name="ttl_wfh_tracking_device_lock")
+    wfh_location_incidents_collection.create_index([("incident_id", 1)], unique=True)
+    wfh_location_incidents_collection.create_index([("status", 1), ("started_at", 1)])
+    # One active incident per session *and type*: a fake-GPS or location-off
+    # incident can be open while an outside-area incident is open.
+    try:
+        wfh_location_incidents_collection.drop_index("one_active_wfh_location_incident_per_session")
+    except Exception:
+        pass
+    wfh_location_incidents_collection.create_index(
+        [("user_id", 1), ("session_id", 1), ("incident_type", 1)], unique=True,
+        partialFilterExpression={"status": "active"},
+        name="one_active_wfh_incident_per_session_type",
+    )
+    wfh_location_incidents_collection.create_index([("attendance_date", -1), ("user_id", 1)])
+    wfh_gps_points_collection.create_index([("user_id", 1), ("attendance_date", 1), ("session_id", 1), ("captured_at", -1)])
+    wfh_gps_points_collection.create_index(
+        [("user_id", 1), ("session_id", 1), ("client_event_id", 1)],
+        unique=True,
+        partialFilterExpression={"client_event_id": {"$type": "string"}},
+        name="uq_wfh_gps_points_client_event",
+    )
+    wfh_gps_points_collection.create_index("expire_at", expireAfterSeconds=0)
+
+
+
+def _wfh_aware(value: Any) -> datetime | None:
+    if not isinstance(value, datetime):
+        return None
+    return value.replace(tzinfo=timezone.utc) if value.tzinfo is None else value.astimezone(timezone.utc)
+
+
+def compute_wfh_compliance(*args: Any, **kwargs: Any) -> dict[str, Any] | None:
+    from app.wfh_incidents import compute_compliance
+    return compute_compliance(*args, **kwargs)
+
+
+def _wfh_utc_iso(value: Any) -> Any:
+    if not isinstance(value, datetime):
+        return value
+    normalized = value.replace(tzinfo=timezone.utc) if value.tzinfo is None else value
+    return normalized.astimezone(timezone.utc).isoformat()
+
+
+def _wfh_distance_m(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
+    radius = 6371000.0
+    p1, p2 = math.radians(lat1), math.radians(lat2)
+    dp, dl = math.radians(lat2-lat1), math.radians(lon2-lon1)
+    a = math.sin(dp/2)**2 + math.cos(p1)*math.cos(p2)*math.sin(dl/2)**2
+    return radius * 2 * math.atan2(math.sqrt(a), math.sqrt(max(0.0, 1-a)))
+
+
+def _release_wfh_tracking_device_lock(user_id: str, session_id: str, released_at: datetime | None = None) -> None:
+    wfh_tracking_device_locks_collection.update_one(
+        {"user_id": str(user_id), "session_id": str(session_id)},
+        {"$set": {"released_at": released_at or datetime.now(timezone.utc)}},
+    )
+
+
+def _stop_wfh_tracking_session(user_id: str, attendance_date: str, session_id: str, reason: str) -> None:
+    now = datetime.now(timezone.utc)
+    tracking_key = {
+        "user_id": user_id,
+        "attendance_date": attendance_date,
+        "session_id": session_id,
+    }
+    wfh_tracking_collection.update_one(
+        tracking_key,
+        {"$set": {"tracking_status": "stopped", "stopped_at": now, "stop_reason": reason}},
+    )
+    _release_wfh_tracking_device_lock(user_id, session_id, now)
+    wfh_location_incidents_collection.update_many(
+        {"user_id": user_id, "session_id": session_id, "status": "active"},
+        {"$set": {"status": f"ended_{reason}", "ended_at": now}},
+    )
+
+
+def stop_active_wfh_tracking_for_user(user_id: str) -> None:
+    today = company_today().isoformat()
+    attendance = attendance_collection.find(
+        {
+            "user_id": str(user_id),
+            "attendance_date": today,
+            "attendance_source": "WFH_FACE_GPS",
+            "wfh_day_completed": {"$ne": True},
+        },
+        {"_id": 0, "attendance_date": 1, "wfh_sessions": 1},
+    )
+    for record in attendance:
+        for session in record.get("wfh_sessions") or []:
+            if not session.get("check_out_at") and session.get("session_id"):
+                _stop_wfh_tracking_session(
+                    str(user_id), str(record.get("attendance_date")), str(session["session_id"]), "logout"
+                )
+
+
+
+def _wfh_escalation_recipients(employee_id: str) -> dict[int, list[str]]:
+    """Return only this employee's active, explicitly assigned GPS authorities.
+
+    Stage 0 is the employee; subsequent stages are the explicitly assigned
+    Reporting Manager, Line Manager, HOD and HR Admin.
+    """
+    employee = (
+        users_collection.find_one({"_id": ObjectId(employee_id)})
+        if ObjectId.is_valid(employee_id) else None
+    ) or {}
+    details = employee_details_collection.find_one({"user_id": employee_id}) or {}
+
+    def _assignment(field: str) -> str:
+        return str(employee.get(field) or details.get(field) or "")
+
+    reporting_manager = _assignment("reporting_manager_id")
+    line_manager = _assignment("line_manager_id")
+    hod_id = _assignment("hod_id")
+    assigned_hr_admin = _assignment("hr_admin_id")
+
+    def _active_user_with_role(user_id: str, role_pattern: str | None = None) -> bool:
+        if not ObjectId.is_valid(user_id):
+            return False
+        query: dict[str, Any] = {"_id": ObjectId(user_id), "is_active": {"$ne": False}}
+        if role_pattern:
+            query["role"] = {"$regex": role_pattern, "$options": "i"}
+        return users_collection.find_one(query, {"_id": 1}) is not None
+
+    assignments = (
+        (1, reporting_manager, None),
+        (2, line_manager, None),
+        # HRMS stores the HOD approver role as "HR Manager".
+        (3, hod_id, r"^(hr[ _-]?manager|hod|head[ _-]?of[ _-]?department)$"),
+        (4, assigned_hr_admin, r"^(hr[ _-]?admin|administrator)$"),
+    )
+    result: dict[int, list[str]] = {0: [str(employee_id)] if _active_user_with_role(str(employee_id)) else []}
+    used: set[str] = {str(employee_id)}
+    for stage, user_id, role_pattern in assignments:
+        recipient = str(user_id or "")
+        if recipient and recipient not in used and _active_user_with_role(recipient, role_pattern):
+            result[stage] = [recipient]
+            used.add(recipient)
+        else:
+            result[stage] = []
+    return result
+
+
+def _wfh_gps_outage_thresholds(employee_id: str) -> dict[int, int]:
+    """GPS-unavailable alerts, in seconds after the outage starts (which is
+    already WFH_GPS_STALE_AFTER_SECONDS = 5 minutes after the last contact):
+    the employee at once, assigned authorities from 10 minutes of silence,
+    one minute apart. Geofence alerts keep _wfh_gps_escalation_thresholds."""
+    recipients = _wfh_escalation_recipients(employee_id)
+    thresholds = {0: 0}
+    next_threshold = 300
+    for stage in (1, 2, 3, 4):
+        if recipients.get(stage):
+            thresholds[stage] = next_threshold
+            next_threshold += 60
+    return thresholds
+
+
+def _wfh_gps_escalation_thresholds(employee_id: str) -> dict[int, int]:
+    """Employee alert at 2 minutes, then one minute per assigned authority."""
+    recipients = _wfh_escalation_recipients(employee_id)
+    thresholds = {0: 120}
+    next_threshold = 180
+    for stage in (1, 2, 3, 4):
+        if recipients.get(stage):
+            thresholds[stage] = next_threshold
+            next_threshold += 60
+    return thresholds
+
+
+def _wfh_ist_timestamp(value: Any) -> str:
+    """Format persisted GPS event timestamps in Indian Standard Time (UTC+05:30)."""
+    if not value:
+        return "Unavailable"
+    parsed = value if isinstance(value, datetime) else None
+    if parsed is None and isinstance(value, str):
+        try:
+            parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        except ValueError:
+            return str(value)
+    if parsed is None:
+        return str(value)
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    ist = timezone(timedelta(hours=5, minutes=30))
+    return parsed.astimezone(ist).strftime("%d %b %Y, %I:%M:%S %p IST")
+
+
+def _notify_wfh_location_stage(incident: dict[str, Any], stage: int) -> bool:
+    from app.notifications import create_system_notification
+    recipients = _wfh_escalation_recipients(str(incident.get("user_id") or "")).get(stage, [])
+    recipients = list(dict.fromkeys(value for value in recipients if value))
+    if not recipients:
+        return False
+    employee_id = str(incident.get("user_id") or "")
+    employee = users_collection.find_one({"_id": ObjectId(employee_id)}) if ObjectId.is_valid(employee_id) else None
+    name = (employee or {}).get("name") or (employee or {}).get("full_name") or "Employee"
+    employee_details = employee_details_collection.find_one({"user_id": employee_id}) or {}
+    employee_code = employee_details.get("employee_id") or (employee or {}).get("employee_id") or "N/A"
+    labels = {0: "Employee", 1: "Reporting Manager", 2: "Line Manager", 3: "HOD", 4: "HR Admin"}
+    event_key = f"wfh-geofence:{incident['incident_id']}:outside:{stage}"
+    create_system_notification(
+        title="Employee Outside Approved Location",
+        message=(f"Verified WFH location alert for {name} (Employee ID: {employee_code}). "
+                 f"The latest confirmed phone GPS reading is outside the approved WFH area. "
+                 f"Attendance date: {incident.get('attendance_date')}; session: {incident.get('session_number')}; "
+                 f"first confirmed outside reading: {_wfh_ist_timestamp(incident.get('started_at'))}; "
+                 f"latest confirmed reading: {_wfh_ist_timestamp(incident.get('last_verified_location_at') or incident.get('started_at'))}; "
+                 f"distance from registered location: {round(float(incident.get('distance_m') or 0))} m; "
+                 f"approved radius: {round(float(incident.get('radius_m') or 0))} m; "
+                 f"notification stage: {labels[stage]}."),
+        validity=timedelta(days=30), event_key=event_key, user_ids=recipients,
+        notification_kind="leave",
+    )
+    # Atomic addToSet makes retries and multi-worker sweeps idempotent.
+    wfh_location_incidents_collection.update_one(
+        {"incident_id": incident["incident_id"], "notified_stages": {"$ne": stage}},
+        {"$addToSet": {"notified_stages": stage}, "$set": {"last_escalation_at": datetime.now(timezone.utc), f"notified_recipients.{stage}": recipients}},
+    )
+    return True
+
+
+def _notify_wfh_geofence_recovery(incident: dict[str, Any]) -> int:
+    from app.notifications import create_system_notification
+    employee_id = str(incident.get("user_id") or "")
+    recipients_by_stage = _wfh_escalation_recipients(employee_id)
+    saved_recipients = incident.get("notified_recipients") or {}
+    employee = users_collection.find_one({"_id": ObjectId(employee_id)}) if ObjectId.is_valid(employee_id) else None
+    employee_detail = employee_details_collection.find_one({"user_id": employee_id}) or {}
+    employee_name = (employee or {}).get("name") or (employee or {}).get("full_name") or "Employee"
+    employee_code = employee_detail.get("employee_id") or (employee or {}).get("employee_id") or "N/A"
+    sent = 0
+    for stage in sorted(set(incident.get("notified_stages") or [])):
+        current_assignees = set(recipients_by_stage.get(int(stage), []))
+        saved = saved_recipients.get(str(stage))
+        recipients = [value for value in (saved if saved is not None else current_assignees)
+                      if value in current_assignees]
+        if not recipients:
+            continue
+        create_system_notification(
+            title="Employee Returned to Approved Location",
+            message=(f"{employee_name} (Employee ID: {employee_code}) has returned inside the approved WFH area. "
+                     f"Attendance date: {incident.get('attendance_date')}; session: {incident.get('session_number')}; "
+                     f"violation started: {_wfh_ist_timestamp(incident.get('started_at'))}; returned: {_wfh_ist_timestamp(incident.get('recovered_at'))}."),
+            validity=timedelta(days=30),
+            event_key=f"wfh-geofence:{incident['incident_id']}:recovered:{stage}",
+            user_ids=recipients, notification_kind="leave",
+        )
+        sent += 1
+    return sent
+
+
+def _notify_wfh_gps_unavailable(tracking: dict[str, Any], stage: int, cycle: int) -> bool:
+    from app.notifications import create_system_notification
+    recipients = _wfh_escalation_recipients(str(tracking.get("user_id") or "")).get(stage, [])
+    recipients = list(dict.fromkeys(value for value in recipients if value))
+    if not recipients:
+        return False
+    labels = {0: "Employee", 1: "Reporting Manager", 2: "Line Manager", 3: "HOD", 4: "HR Admin"}
+    user_id = str(tracking.get("user_id") or "")
+    user = users_collection.find_one({"_id": ObjectId(user_id)}) if ObjectId.is_valid(user_id) else None
+    name = (user or {}).get("name") or (user or {}).get("full_name") or "Employee"
+    employee_detail = employee_details_collection.find_one({"user_id": user_id}) or {}
+    employee_code = employee_detail.get("employee_id") or (user or {}).get("employee_id") or "N/A"
+    event_key = f"wfh-gps-unavailable:{tracking['session_id']}:{cycle}:{stage}"
+    create_system_notification(
+        title="Employee GPS Unavailable",
+        message=(f"HRMS has not received a valid phone GPS update for {name} (Employee ID: {employee_code}) "
+                 f"during the active WFH working session. Attendance date: {tracking.get('attendance_date')}; "
+                 f"session: {tracking.get('session_number')}; last verified GPS update: "
+                 f"{_wfh_ist_timestamp(tracking.get('last_update_at'))}; GPS unavailable since: "
+                 f"{_wfh_ist_timestamp(tracking.get('gps_unavailable_since'))}; notification stage: {labels[stage]}. "
+                 f"This alert indicates missing or unusable GPS data, not that the employee is outside the approved area."),
+        validity=timedelta(days=30), event_key=event_key, user_ids=recipients,
+        notification_kind="leave",
+    )
+    wfh_tracking_collection.update_one(
+        {"user_id": tracking.get("user_id"), "attendance_date": tracking.get("attendance_date"), "session_id": tracking["session_id"]},
+        {"$set": {f"gps_unavailable_recipients.{stage}": recipients}},
+    )
+    return True
+
+
+def _notify_wfh_gps_recovered(tracking: dict[str, Any]) -> int:
+    from app.notifications import create_system_notification
+    recipients_by_stage = _wfh_escalation_recipients(str(tracking.get("user_id") or ""))
+    saved_recipients = tracking.get("gps_unavailable_recipients") or {}
+    employee_id = str(tracking.get("user_id") or "")
+    employee = users_collection.find_one({"_id": ObjectId(employee_id)}) if ObjectId.is_valid(employee_id) else None
+    employee_detail = employee_details_collection.find_one({"user_id": employee_id}) or {}
+    employee_name = (employee or {}).get("name") or (employee or {}).get("full_name") or "Employee"
+    employee_code = employee_detail.get("employee_id") or (employee or {}).get("employee_id") or "N/A"
+    sent = 0
+    for stage in sorted(set(tracking.get("gps_unavailable_notified_stages") or [])):
+        current_assignees = set(recipients_by_stage.get(int(stage), []))
+        saved = saved_recipients.get(str(stage))
+        recipients = [value for value in (saved if saved is not None else current_assignees)
+                      if value in current_assignees]
+        if not recipients:
+            continue
+        create_system_notification(
+            title="GPS Tracking Restored",
+            message=(f"GPS tracking is restored for {employee_name} (Employee ID: {employee_code}). Attendance date: "
+                     f"{tracking.get('attendance_date')}; session: {tracking.get('session_number')}; "
+                     f"restored at: {_wfh_ist_timestamp(tracking.get('gps_recovered_at'))}."),
+            validity=timedelta(days=30),
+            event_key=f"wfh-gps-recovered:{tracking['session_id']}:{tracking.get('gps_outage_cycle', 1)}:{stage}",
+            user_ids=recipients, notification_kind="leave",
+        )
+        sent += 1
+    return sent
+
+
+def process_wfh_location_escalations() -> dict[str, int]:
+    """Backend sweep for confirmed geofence violations and GPS outages."""
+    now = datetime.now(timezone.utc)
+    sent = 0
+    recovered = 0
+    is_gps_tracked = _wfh_gps_tracked_user_check()
+
+    # Detect an active WFH session even when the browser never succeeds in
+    # sending its first GPS packet (for example, location permission disabled).
+    # Check-In already creates the tracking session for tracked employees, so a
+    # missing one means GPS Track was switched on mid-session: the outage starts
+    # now, not at Check-In. Do not create a coordinate or infer a location.
+    today = company_today().isoformat()
+    active_wfh_records = attendance_collection.find(
+        {"attendance_date": today, "attendance_source": "WFH_FACE_GPS", "wfh_day_completed": {"$ne": True}},
+        {"_id": 0, "user_id": 1, "wfh_sessions": 1},
+    )
+    for record in active_wfh_records:
+        user_id = str(record.get("user_id") or "")
+        if not is_gps_tracked(user_id):
+            continue
+        for index, session in enumerate(record.get("wfh_sessions") or [], 1):
+            if session.get("check_out_at") or not session.get("session_id"):
+                continue
+            session_id = str(session.get("session_id"))
+            if wfh_tracking_collection.find_one({"user_id": user_id, "attendance_date": today, "session_id": session_id}, {"_id": 1}):
+                continue
+            checked_in_at = session.get("check_in_at") or session.get("check_in_time")
+            if not isinstance(checked_in_at, datetime):
+                continue
+            if checked_in_at.tzinfo is None:
+                checked_in_at = checked_in_at.replace(tzinfo=timezone.utc)
+            if (now - checked_in_at).total_seconds() < WFH_GPS_STALE_AFTER_SECONDS:
+                continue
+            wfh_tracking_collection.update_one(
+                {"user_id": user_id, "attendance_date": today, "session_id": session_id},
+                {"$setOnInsert": {
+                    "user_id": user_id, "attendance_date": today, "session_id": session_id,
+                    "session_number": index, "tracking_status": "gps_unavailable",
+                    "gps_track_enabled": True,
+                    "gps_unavailable_since": now,
+                    "tracking_status_since": now,
+                    "gps_unavailable_notified_stages": [],
+                    "gps_unavailable_recipients": {}, "gps_unavailable_notified_keys": [],
+                    "gps_outage_cycle": 1, "started_at": checked_in_at,
+                }},
+                upsert=True,
+            )
+
+    # Only consider sessions that are still open in the attendance record.
+    stale_before = now - timedelta(seconds=WFH_GPS_STALE_AFTER_SECONDS)
+    stale_sessions = list(wfh_tracking_collection.find(
+        {"tracking_status": {"$in": ["within_radius", "outside"]},
+         "last_update_at": {"$lt": stale_before},
+         "$or": [
+             {"last_heartbeat_at": {"$lt": stale_before}},
+             {"last_heartbeat_at": {"$exists": False}},
+         ]},
+    ))
+    for tracking in stale_sessions:
+        attendance = attendance_collection.find_one({
+            "user_id": tracking.get("user_id"),
+            "attendance_date": tracking.get("attendance_date"),
+            "wfh_sessions.session_id": tracking.get("session_id"),
+            "wfh_sessions.check_out_at": None,
+        }, {"_id": 0, "wfh_sessions.$": 1})
+        if not attendance:
+            continue
+        last_verified_at = tracking.get("last_update_at") or now
+        started = last_verified_at + timedelta(seconds=WFH_GPS_STALE_AFTER_SECONDS)
+        wfh_tracking_collection.update_one(
+            {"_id": tracking["_id"], "tracking_status": {"$in": ["within_radius", "outside"]}},
+            {"$set": {
+                "tracking_status": "gps_unavailable",
+                "gps_unavailable_since": started,
+                "tracking_status_since": started,
+                "gps_last_verified_at": last_verified_at,
+                "gps_unavailable_notified_stages": [],
+                "gps_unavailable_recipients": {},
+                "gps_unavailable_notified_keys": [],
+                "gps_outage_cycle": int(tracking.get("gps_outage_cycle") or 0) + 1,
+                "gps_last_escalation_at": None,
+            }},
+        )
+
+    # Geofence alerts go to the employee after two confirmed minutes, then
+    # assigned authorities at one-minute intervals; missing approvers are skipped.
+    for incident in wfh_location_incidents_collection.find({"status": "active", "incident_type": {"$in": [None, "geofence"]}}):
+        if not is_gps_tracked(str(incident.get("user_id") or "")):
+            _end_incident_gps_track_off(incident, now)
+            continue
+        current_track = wfh_tracking_collection.find_one(
+            {"user_id": incident.get("user_id"), "attendance_date": incident.get("attendance_date"),
+             "session_id": incident.get("session_id")},
+            {"tracking_status": 1},
+        ) or {}
+        if current_track.get("tracking_status") == "gps_unavailable":
+            continue
+        started = incident.get("started_at")
+        if not isinstance(started, datetime):
+            continue
+        if started.tzinfo is None:
+            started = started.replace(tzinfo=timezone.utc)
+        elapsed = (now - started).total_seconds()
+        stages = set(incident.get("notified_stages") or [])
+        thresholds = _wfh_gps_escalation_thresholds(str(incident.get("user_id") or ""))
+        for stage, threshold in thresholds.items():
+            if elapsed >= threshold and stage not in stages:
+                if _notify_wfh_location_stage(incident, stage):
+                    sent += 1
+
+    # Location switched off / permission revoked: employee at once, then one
+    # authority a minute until location is restored.
+    from app.wfh_incidents import has_active_location_off_incident, process_tamper_escalations
+    sent += process_tamper_escalations(now)
+
+    # GPS outage alerts use the same employee-first, one-minute authority
+    # escalation. Each recipient is notified once per outage cycle.
+    for tracking in wfh_tracking_collection.find({"tracking_status": "gps_unavailable"}):
+        # The location-off incident already alerts this chain; don't send a
+        # second "GPS unavailable" alert for the same cause.
+        if has_active_location_off_incident(str(tracking.get("user_id") or ""), str(tracking.get("session_id") or "")):
+            continue
+        attendance = attendance_collection.find_one({
+            "user_id": tracking.get("user_id"),
+            "attendance_date": tracking.get("attendance_date"),
+            "wfh_sessions.session_id": tracking.get("session_id"),
+            "wfh_sessions.check_out_at": None,
+        }, {"_id": 1})
+        if not attendance:
+            continue
+        if not is_gps_tracked(str(tracking.get("user_id") or "")):
+            # GPS Track is off: no alert. Keep the outage clock at "now" so
+            # switching it back on does not alert everyone for the time it was off,
+            # and forget who was already told so a later outage alerts them again.
+            changes: dict[str, Any] = {"$set": {"gps_unavailable_since": now}}
+            if tracking.get("gps_unavailable_notified_stages"):
+                changes["$set"].update({
+                    "gps_unavailable_notified_stages": [], "gps_unavailable_recipients": {},
+                    "gps_outage_cycle": int(tracking.get("gps_outage_cycle") or 1) + 1,
+                })
+            wfh_tracking_collection.update_one(
+                {"_id": tracking["_id"], "tracking_status": "gps_unavailable"}, changes,
+            )
+            continue
+        heartbeat_at = tracking.get("last_heartbeat_at")
+        if isinstance(heartbeat_at, datetime):
+            heartbeat_at = heartbeat_at.replace(tzinfo=timezone.utc) if heartbeat_at.tzinfo is None else heartbeat_at
+            if (now - heartbeat_at).total_seconds() <= WFH_GPS_STALE_AFTER_SECONDS:
+                continue
+        unavailable_since = tracking.get("gps_unavailable_since")
+        if not isinstance(unavailable_since, datetime):
+            continue
+        if unavailable_since.tzinfo is None:
+            unavailable_since = unavailable_since.replace(tzinfo=timezone.utc)
+        elapsed_seconds = max(0, int((now - unavailable_since).total_seconds()))
+        notified = set(tracking.get("gps_unavailable_notified_stages") or [])
+        thresholds = _wfh_gps_outage_thresholds(str(tracking.get("user_id") or ""))
+        for stage, threshold in thresholds.items():
+            if elapsed_seconds >= threshold and stage not in notified:
+                cycle = max(1, int(tracking.get("gps_outage_cycle") or 1))
+                if _notify_wfh_gps_unavailable(tracking, stage, cycle):
+                    wfh_tracking_collection.update_one(
+                        {"_id": tracking["_id"], "gps_unavailable_notified_stages": {"$ne": stage}},
+                        {"$addToSet": {"gps_unavailable_notified_stages": stage},
+                         "$set": {"gps_last_escalation_at": now}},
+                    )
+                    notified.add(stage)
+                    sent += 1
+
+    return {"notifications_sent": sent, "recovery_notifications_sent": recovered}
+
+
+def _device_secret_hash(secret: str) -> str:
+    return hashlib.sha256(secret.encode("utf-8")).hexdigest()
+
+
+def _validate_tracking_device(user_id: str, payload: WfhTrackingUpdatePayload, tracking: dict) -> None:
+    device_id = payload.device_id
+    device_token = payload.device_token
+    expected_hash = str(tracking.get("device_token_hash") or "")
+    if not device_id or not device_token:
+        raise HTTPException(
+            status.HTTP_403_FORBIDDEN,
+            "GPS update rejected because this request has no registered device credentials.",
+        )
+
+    # Location updates are accepted only after /tracking/start has registered
+    # the device for this active session. A page opened on a second device can
+    # discover the attendance session before it has claimed tracking ownership;
+    # that is a session conflict, not a GPS permission failure.
+    if not expected_hash or not tracking.get("device_id"):
+        active_lock = wfh_tracking_device_locks_collection.find_one({
+            "user_id": user_id, "revoked_at": None, "released_at": None,
+        })
+        if active_lock and str(active_lock.get("device_id") or "") != device_id:
+            raise HTTPException(
+                status.HTTP_409_CONFLICT,
+                f"GPS Tracking is active on another device: {active_lock.get('device_name') or 'authorized device'}. Use that device for GPS tracking.",
+            )
+        raise HTTPException(
+            status.HTTP_409_CONFLICT,
+            "This device has not registered the active WFH tracking session. GPS updates will start only after device authorization succeeds.",
+        )
+
+    supplied_hash = _device_secret_hash(device_token)
+    active_lock = wfh_tracking_device_locks_collection.find_one({
+        "user_id": user_id, "revoked_at": None, "released_at": None,
+    })
+    if str(tracking.get("device_id") or "") != device_id:
+        owner_name = (active_lock or {}).get("device_name") or "registered device"
+        raise HTTPException(
+            status.HTTP_409_CONFLICT,
+            f"GPS Tracking is active on another device: {owner_name}. Use that device for GPS tracking.",
+        )
+    lock = wfh_tracking_device_locks_collection.find_one({
+        "user_id": user_id, "device_id": device_id, "revoked_at": None,
+    })
+    if (
+        not lock
+        or str(tracking.get("device_id") or "") != device_id
+        or not hmac.compare_digest(expected_hash, supplied_hash)
+        or not hmac.compare_digest(str(lock.get("device_token_hash") or ""), supplied_hash)
+    ):
+        raise HTTPException(
+            status.HTTP_403_FORBIDDEN,
+            "GPS update rejected: this device credential is not authorized for the active tracking session.",
+        )
+    now = datetime.now(timezone.utc)
+    wfh_tracking_device_locks_collection.update_one(
+        {"_id": lock["_id"]}, {"$set": {"last_seen_at": now}}
+    )
+
+
+@router.post("/wfh/tracking/device/revoke")
+def revoke_wfh_tracking_device(
+    payload: dict,
+    authorization: str | None = Header(default=None),
+):
+    _require_hr_admin(authorization, "Only HR Admin can revoke an employee GPS tracking device.")
+    user_id = str(payload.get("user_id") or "").strip()
+    if not user_id:
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, "user_id is required.")
+    lock = wfh_tracking_device_locks_collection.find_one({"user_id": user_id})
+    if not lock:
+        return {"revoked": False, "message": "No registered GPS tracking device was found."}
+    now = datetime.now(timezone.utc)
+    wfh_tracking_device_locks_collection.update_one(
+        {"_id": lock["_id"]},
+        {"$set": {"revoked_at": now, "released_at": now}},
+    )
+    session_key = {"user_id": user_id, "session_id": lock.get("session_id")}
+    # Stop the session only if it is still running. A session that was already
+    # checked out keeps its real stop time: that time bounds which queued
+    # readings are accepted, so overwriting it would move the cut-off later.
+    wfh_tracking_collection.update_one(
+        {**session_key, "tracking_status": {"$ne": "stopped"}},
+        {"$set": {"tracking_status": "stopped", "stopped_at": now, "stop_reason": "admin_device_revoked"}},
+    )
+    wfh_tracking_collection.update_one(
+        session_key, {"$set": {"device_revoked": True, "revoked_at": now}},
+    )
+    return {"revoked": True, "device_name": lock.get("device_name"), "message": "The device was revoked. The employee can register a replacement device by starting GPS tracking again."}
+
+
+@router.post("/wfh/tracking/start")
+def start_wfh_tracking(
+    payload: WfhTrackingSessionPayload,
+    authorization: str | None = Header(default=None),
+):
+    user = _require_wfh_employee(authorization)
+    _assert_wfh_email_scope(authorization)
+    if not _wfh_gps_tracking_enabled(user):
+        raise HTTPException(status.HTTP_403_FORBIDDEN, "GPS Tracking is not enabled for this employee by HR Admin.")
+    user_id = str(user["_id"])
+    today = company_today().isoformat()
+    attendance = attendance_collection.find_one({
+        "user_id": user_id,
+        "attendance_date": today,
+        "attendance_source": "WFH_FACE_GPS",
+        "wfh_day_completed": {"$ne": True},
+    }) or {}
+    sessions = attendance.get("wfh_sessions") or []
+    active = next((
+        item for item in reversed(sessions)
+        if item.get("session_id") == payload.session_id and not item.get("check_out_at")
+    ), None)
+    if not active:
+        raise HTTPException(status.HTTP_409_CONFLICT, "This WFH working session is not active.")
+    if not payload.device_id or not payload.device_token or not payload.device_name:
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, "A registered device identity and secure device credential are required to start GPS tracking.")
+    now = datetime.now(timezone.utc)
+    supplied_hash = _device_secret_hash(payload.device_token)
+    existing_lock = wfh_tracking_device_locks_collection.find_one({"user_id": user_id})
+    # A verified Check-Out releases ownership immediately. Do not make a new
+    # Check-In wait for the old device's 12-hour stale-lock recovery window.
+    if existing_lock and (existing_lock.get("revoked_at") or existing_lock.get("released_at")):
+        wfh_tracking_device_locks_collection.delete_one({"_id": existing_lock["_id"]})
+        existing_lock = None
+    if existing_lock and existing_lock.get("session_id") != payload.session_id:
+        previous_session_tracking = wfh_tracking_collection.find_one({
+            "user_id": user_id,
+            "session_id": existing_lock.get("session_id"),
+            "tracking_status": {"$ne": "stopped"},
+        })
+        last_seen = existing_lock.get("last_seen_at")
+        if isinstance(last_seen, datetime):
+            last_seen = last_seen.replace(tzinfo=timezone.utc) if last_seen.tzinfo is None else last_seen
+        stale_previous_lock = not isinstance(last_seen, datetime) or (now - last_seen).total_seconds() > 12 * 60 * 60
+        if previous_session_tracking and not stale_previous_lock:
+            raise HTTPException(status.HTTP_409_CONFLICT, f"GPS Tracking is already active on {existing_lock.get('device_name') or 'the authorized device'} for another WFH session.")
+        if previous_session_tracking:
+            wfh_tracking_collection.update_one(
+                {"_id": previous_session_tracking["_id"]},
+                {"$set": {"tracking_status": "stopped", "stopped_at": now, "stop_reason": "stale_device_lock_recovered"}},
+            )
+    if existing_lock and existing_lock.get("device_id") != payload.device_id:
+        last_seen = existing_lock.get("last_seen_at")
+        if isinstance(last_seen, datetime):
+            last_seen = last_seen.replace(tzinfo=timezone.utc) if last_seen.tzinfo is None else last_seen
+        lock_expired = not isinstance(last_seen, datetime) or (now - last_seen).total_seconds() > 12 * 60 * 60
+        lock_session = wfh_tracking_collection.find_one({
+            "user_id": user_id, "session_id": existing_lock.get("session_id"),
+            "tracking_status": {"$ne": "stopped"},
+        })
+        if not lock_expired and lock_session:
+            raise HTTPException(status.HTTP_409_CONFLICT, f"GPS Tracking is active on another device: {existing_lock.get('device_name') or 'Authorized device'}. Please use your authorized tracking device.")
+        wfh_tracking_device_locks_collection.delete_one({"_id": existing_lock["_id"]})
+    elif existing_lock and existing_lock.get("device_id") == payload.device_id:
+        if not hmac.compare_digest(str(existing_lock.get("device_token_hash") or ""), supplied_hash):
+            raise HTTPException(status.HTTP_403_FORBIDDEN, "This device credential is invalid. Contact an authorized administrator for device recovery.")
+        wfh_tracking_device_locks_collection.update_one(
+            {"_id": existing_lock["_id"]},
+            {"$set": {"session_id": payload.session_id, "last_seen_at": now, "device_name": payload.device_name[:120], "device_type": (payload.device_type or "unknown")[:40]}},
+        )
+    else:
+        try:
+            wfh_tracking_device_locks_collection.insert_one({
+                "user_id": user_id, "device_id": payload.device_id,
+                "device_token_hash": supplied_hash,
+                "device_name": payload.device_name[:120],
+                "device_type": (payload.device_type or "unknown")[:40],
+                "session_id": payload.session_id, "registered_at": now,
+                "last_seen_at": now, "revoked_at": None,
+            })
+        except DuplicateKeyError:
+            raise HTTPException(status.HTTP_409_CONFLICT, "Another device registered for GPS tracking at the same time. Refresh and use the authorized device.")
+
+    tracking_key = {
+        "user_id": user_id,
+        "attendance_date": today,
+        "session_id": payload.session_id,
+    }
+    now = datetime.now(timezone.utc)
+    tracking = {
+        **tracking_key,
+        "session_number": next((index + 1 for index, item in enumerate(sessions) if item.get("session_id") == payload.session_id), 1),
+        "registered_latitude": active.get("approved_home_latitude"),
+        "registered_longitude": active.get("approved_home_longitude"),
+        "radius_m": active.get("approved_radius_meters", 100),
+        "tracking_status": "gps_unavailable",
+        "device_id": payload.device_id,
+        "device_token_hash": supplied_hash,
+        "device_name": payload.device_name[:120],
+        "device_type": (payload.device_type or "unknown")[:40],
+        "started_at": active.get("check_in_at") or now,
+        "gps_unavailable_since": now,
+        "gps_outage_cycle": 1,
+        "gps_unavailable_notified_stages": [],
+        "gps_unavailable_notified_keys": [],
+        "gps_unavailable_recipients": {},
+    }
+    wfh_tracking_collection.update_one(tracking_key, {"$setOnInsert": tracking}, upsert=True)
+    wfh_tracking_collection.update_one(
+        tracking_key,
+        {"$set": {
+            "device_id": payload.device_id,
+            "device_token_hash": supplied_hash,
+            "device_name": payload.device_name[:120],
+            "device_type": (payload.device_type or "unknown")[:40],
+        }},
+    )
+    wfh_tracking_collection.update_one(
+        {**tracking_key, "tracking_status": "stopped"},
+        {"$set": {
+            "tracking_status": "gps_unavailable",
+            "device_id": payload.device_id,
+            "device_token_hash": supplied_hash,
+            "device_name": payload.device_name[:120],
+            "device_type": (payload.device_type or "unknown")[:40],
+            "gps_unavailable_since": now,
+            "gps_unavailable_notified_stages": [],
+            "gps_unavailable_recipients": {},
+            "gps_outage_cycle": 1,
+            "restarted_at": now,
+        }, "$unset": {"stopped_at": "", "stop_reason": ""}},
+    )
+    current = wfh_tracking_collection.find_one(tracking_key, {"_id": 0}) or tracking
+    return {
+        "session_id": payload.session_id,
+        "tracking_status": current.get("tracking_status", "gps_unavailable"),
+        "started_at": _wfh_utc_iso(current.get("started_at")),
+        "last_update_at": _wfh_utc_iso(current.get("last_update_at")),
+        "device_name": current.get("device_name") or payload.device_name,
+        "device_type": current.get("device_type") or payload.device_type,
+        "device_id": payload.device_id,
+    }
+
+
+@router.post("/wfh/tracking/stop")
+def stop_wfh_tracking(
+    payload: WfhTrackingSessionPayload,
+    authorization: str | None = Header(default=None),
+):
+    user = _require_wfh_employee(authorization, require_wfh_enabled=False)
+    _assert_wfh_email_scope(authorization)
+    user_id = str(user["_id"])
+    today = company_today().isoformat()
+    tracking = wfh_tracking_collection.find_one({
+        "user_id": user_id,
+        "attendance_date": today,
+        "session_id": payload.session_id,
+    }, {"_id": 1})
+    if not tracking:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "WFH tracking session was not found.")
+    _stop_wfh_tracking_session(user_id, today, payload.session_id, "logout")
+    return {"session_id": payload.session_id, "tracking_status": "stopped"}
+
+
+@router.get("/wfh/tracking/status/{session_id}")
+def get_wfh_tracking_status(
+    session_id: str,
+    authorization: str | None = Header(default=None),
+):
+    user = _require_wfh_employee(authorization, require_wfh_enabled=False)
+    user_id = str(user["_id"])
+    tracking = wfh_tracking_collection.find_one(
+        {"user_id": user_id, "session_id": session_id},
+        {"_id": 0, "user_id": 0, "registered_latitude": 0, "registered_longitude": 0,
+         "current_latitude": 0, "current_longitude": 0, "device_token_hash": 0},
+    )
+    if not tracking:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "WFH tracking session was not found.")
+    for key in ("started_at", "stopped_at", "last_update_at", "gps_unavailable_since", "gps_recovered_at"):
+        if isinstance(tracking.get(key), datetime):
+            tracking[key] = _wfh_utc_iso(tracking[key])
+    return tracking
+
+
+@router.post("/wfh/tracking/update")
+def update_wfh_tracking(payload: WfhTrackingUpdatePayload, authorization: str | None = Header(default=None)):
+    user = _require_wfh_employee(authorization)
+    _assert_wfh_email_scope(authorization)
+    if not _wfh_gps_tracking_enabled(user):
+        raise HTTPException(status.HTTP_403_FORBIDDEN, "GPS Tracking is not enabled for this employee by HR Admin.")
+    user_id = str(user["_id"])
+    today = company_today().isoformat()
+    attendance_date = (
+        _validate_date(payload.attendance_date).isoformat()
+        if payload.attendance_date
+        else today
+    )
+    tracking_key = {
+        "user_id": user_id,
+        "attendance_date": attendance_date,
+        "session_id": payload.session_id,
+    }
+    existing_tracking = wfh_tracking_collection.find_one(tracking_key) or {}
+    _validate_tracking_device(user_id, payload, existing_tracking)
+    attendance = attendance_collection.find_one({
+        "user_id": user_id,
+        "attendance_date": attendance_date,
+        "attendance_source": "WFH_FACE_GPS",
+        "wfh_sessions.session_id": payload.session_id,
+    }) or {}
+    sessions = attendance.get("wfh_sessions") or []
+    matching_session = next(
+        (item for item in reversed(sessions) if item.get("session_id") == payload.session_id),
+        None,
+    )
+    active = matching_session if matching_session and not matching_session.get("check_out_at") else None
+    completed = matching_session if matching_session and matching_session.get("check_out_at") else None
+    if not active and (not payload.offline_sync or not completed or not payload.client_event_id):
+        raise HTTPException(status.HTTP_409_CONFLICT, "This WFH working session is not active. GPS tracking has stopped.")
+    if payload.accuracy_m > WFH_MAX_LOCATION_ACCURACY_METERS:
+        return {"tracking_status": "gps_inaccurate", "message": "GPS accuracy is insufficient; location compliance cannot be verified."}
+    now = datetime.now(timezone.utc)
+    capture_seconds = float(payload.location_timestamp) / 1000
+    capture_age_seconds = now.timestamp() - capture_seconds
+    if payload.offline_sync:
+        try:
+            max_offline_age = float(os.getenv(
+                "WFH_MAX_OFFLINE_LOCATION_AGE_SECONDS",
+                str(WFH_MAX_OFFLINE_LOCATION_AGE_SECONDS),
+            ))
+        except (TypeError, ValueError) as exc:
+            raise RuntimeError("WFH_MAX_OFFLINE_LOCATION_AGE_SECONDS must be a positive number.") from exc
+        if not math.isfinite(max_offline_age) or max_offline_age <= 0:
+            raise RuntimeError("WFH_MAX_OFFLINE_LOCATION_AGE_SECONDS must be a positive number.")
+        max_offline_age = min(max_offline_age, 7 * 24 * 60 * 60)
+        if capture_age_seconds > max_offline_age or capture_age_seconds < -WFH_MAX_LOCATION_FUTURE_SKEW_SECONDS:
+            raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, "Offline GPS reading is outside the permitted synchronization window.")
+        if payload.location_age_ms is not None and payload.location_age_ms > WFH_MAX_LOCATION_AGE_SECONDS * 1000:
+            raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, "GPS reading was already outdated when captured.")
+    else:
+        _validate_wfh_location_timestamp(payload.location_timestamp, payload.location_age_ms)
+        if abs((unix_time() * 1000) - float(payload.location_timestamp)) > WFH_MAX_LOCATION_AGE_SECONDS * 1000:
+            raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, "GPS reading timestamp is stale or invalid.")
+    session_record = active or completed
+    captured_at = datetime.fromtimestamp(capture_seconds, tz=timezone.utc)
+    check_in_at = session_record.get("check_in_at")
+    if isinstance(check_in_at, datetime):
+        check_in_at = check_in_at.replace(tzinfo=timezone.utc) if check_in_at.tzinfo is None else check_in_at.astimezone(timezone.utc)
+        if captured_at < check_in_at:
+            raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, "GPS reading predates the WFH session.")
+    if completed:
+        check_out_at = completed.get("check_out_at")
+        if not isinstance(check_out_at, datetime):
+            raise HTTPException(status.HTTP_409_CONFLICT, "The completed WFH session has no verified check-out time.")
+        check_out_at = check_out_at.replace(tzinfo=timezone.utc) if check_out_at.tzinfo is None else check_out_at.astimezone(timezone.utc)
+        if captured_at > check_out_at:
+            raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, "GPS reading occurred after the WFH session ended.")
+    # Tracking stopped while the attendance session is still open (sign-out on
+    # the tracking device). Readings queued before the stop are kept as history
+    # but must not revive the live status; /wfh/tracking/start restarts it.
+    tracking_stopped_while_open = bool(active) and existing_tracking.get("tracking_status") == "stopped"
+    if tracking_stopped_while_open:
+        tracking_stopped_at = _wfh_aware(existing_tracking.get("stopped_at"))
+        if not payload.client_event_id:
+            raise HTTPException(status.HTTP_409_CONFLICT, "GPS tracking has stopped for this WFH session.")
+        if tracking_stopped_at and captured_at > tracking_stopped_at:
+            raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, "GPS reading occurred after GPS tracking stopped.")
+    approved_lat = session_record.get("approved_home_latitude")
+    if approved_lat is None:
+        approved_lat = attendance.get("check_in_approved_home_latitude")
+    approved_lon = session_record.get("approved_home_longitude")
+    if approved_lon is None:
+        approved_lon = attendance.get("check_in_approved_home_longitude")
+    # Session records created by older versions may not duplicate approved coordinates.
+    approved_lat = approved_lat if approved_lat is not None else attendance.get("check_in_approved_home_latitude")
+    approved_lon = approved_lon if approved_lon is not None else attendance.get("check_in_approved_home_longitude")
+    radius_value = session_record.get("approved_radius_meters")
+    if radius_value is None:
+        radius_value = attendance.get("check_in_approved_radius_meters")
+    radius = float(radius_value if radius_value is not None else 100)
+    if approved_lat is None or approved_lon is None:
+        raise HTTPException(status.HTTP_409_CONFLICT, "The approved WFH location is unavailable for this session.")
+    distance = _wfh_distance_m(float(approved_lat), float(approved_lon), payload.latitude, payload.longitude)
+    decision = _wfh_location_decision(distance, radius, payload.accuracy_m)
+    if _wfh_is_implausible_jump(existing_tracking, payload.latitude, payload.longitude, payload.accuracy_m, captured_at):
+        decision = "implausible_jump"
+    confident = decision in WFH_CONFIDENT_DECISIONS
+    previous_status = existing_tracking.get("tracking_status")
+    if confident:
+        point_status = decision
+    elif previous_status in WFH_CONFIDENT_DECISIONS:
+        # Not certain enough to change anything: keep the current status.
+        point_status = previous_status
+    else:
+        point_status = "outside" if distance > radius else "within_radius"
+    point = {
+        "user_id": user_id,
+        "attendance_date": attendance_date,
+        "session_id": payload.session_id,
+        "captured_at": captured_at,
+        "received_at": now,
+        "latitude": payload.latitude,
+        "longitude": payload.longitude,
+        "accuracy_m": payload.accuracy_m,
+        "distance_m": round(distance, 1),
+        "status": point_status,
+        "decision": decision,
+        "movement_status": "moving" if payload.speed is not None and payload.speed > 0.5 else "stationary_or_unknown",
+        "network_status": "offline_sync" if payload.offline_sync else "online",
+        "device_source": payload.device_source or "web_browser",
+        "offline_sync": payload.offline_sync,
+        "expire_at": now + timedelta(days=90),
+    }
+    client_event_id = payload.client_event_id
+    point_key = {
+        "user_id": user_id,
+        "session_id": payload.session_id,
+        "client_event_id": client_event_id,
+    } if client_event_id else None
+    if point_key is not None:
+        point["client_event_id"] = client_event_id
+        point["processed"] = False
+        try:
+            point_result = wfh_gps_points_collection.update_one(
+                point_key, {"$setOnInsert": point}, upsert=True
+            )
+        except DuplicateKeyError:
+            point_result = None
+        if point_result is None or point_result.upserted_id is None:
+            saved_point = wfh_gps_points_collection.find_one(point_key, {"_id": 0}) or point
+            if saved_point.get("processed"):
+                return {
+                    "tracking_status": "stopped" if completed else saved_point.get("status", point_status),
+                    "distance_m": saved_point.get("distance_m", round(distance, 1)),
+                    "radius_m": radius,
+                    "last_update_at": _wfh_utc_iso(saved_point.get("received_at")),
+                    "duplicate": True,
+                    **({"historical_sync": True} if completed else {}),
+                }
+            if any(saved_point.get(key) != point.get(key) for key in ("latitude", "longitude", "accuracy_m", "captured_at")):
+                raise HTTPException(status.HTTP_409_CONFLICT, "The GPS event identifier was already used for a different location.")
+            point = saved_point
+            captured_at = point["captured_at"]
+            if isinstance(captured_at, datetime) and captured_at.tzinfo is None:
+                captured_at = captured_at.replace(tzinfo=timezone.utc)
+            distance = float(point["distance_m"])
+            point_status = str(point["status"])
+            decision = str(point.get("decision") or point_status)
+            confident = decision in WFH_CONFIDENT_DECISIONS
+    else:
+        wfh_gps_points_collection.insert_one(point)
+
+    previous_tracking = wfh_tracking_collection.find_one(tracking_key) or {}
+    if completed or tracking_stopped_while_open:
+        if point_key is None:
+            raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, "Historical GPS synchronization requires a client event identifier.")
+        wfh_gps_points_collection.update_one(point_key, {"$set": {"processed": True}})
+        return {
+            "tracking_status": "stopped",
+            "distance_m": round(distance, 1),
+            "radius_m": radius,
+            "last_update_at": _wfh_utc_iso(previous_tracking.get("stopped_at")),
+            "historical_sync": True,
+        }
+    previous_capture = previous_tracking.get("last_capture_at")
+    if isinstance(previous_capture, datetime):
+        if previous_capture.tzinfo is None:
+            previous_capture = previous_capture.replace(tzinfo=timezone.utc)
+        if captured_at < previous_capture:
+            if point_key is not None:
+                wfh_gps_points_collection.update_one(
+                    point_key, {"$set": {"processed": True, "out_of_order": True}}
+                )
+            return {
+                "tracking_status": previous_tracking.get("tracking_status", point_status),
+                "distance_m": previous_tracking.get("distance_m", round(distance, 1)),
+                "radius_m": radius,
+                "last_update_at": _wfh_utc_iso(previous_tracking.get("last_update_at")),
+                "stored_out_of_order": True,
+            }
+    session_filter = {"user_id": user_id, "attendance_date": attendance_date, "wfh_sessions.session_id": payload.session_id, "wfh_sessions.check_out_at": None}
+    attendance_collection.update_one(session_filter, {"$set": {"wfh_sessions.$.last_location_update_at": captured_at, "wfh_sessions.$.last_location_latitude": payload.latitude, "wfh_sessions.$.last_location_longitude": payload.longitude, "wfh_sessions.$.last_location_accuracy_m": payload.accuracy_m}})
+    tracking_doc = {**tracking_key, "session_number": next((i+1 for i,x in enumerate(sessions) if x.get("session_id")==payload.session_id), 1), "registered_latitude": float(approved_lat), "registered_longitude": float(approved_lon), "radius_m": radius, "current_latitude": payload.latitude, "current_longitude": payload.longitude, "accuracy_m": payload.accuracy_m, "distance_m": round(distance, 1), "tracking_status": point_status, "last_update_at": now, "last_capture_at": captured_at, "network_status": "online", "last_decision": decision, "rejected_jump_count": 0}
+    if decision == "implausible_jump":
+        # A GPS spike: the phone is alive (heartbeat), but the position and
+        # distance stay at the last plausible reading.
+        for key in ("current_latitude", "current_longitude", "accuracy_m", "distance_m"):
+            if previous_tracking.get(key) is not None:
+                tracking_doc[key] = previous_tracking[key]
+        tracking_doc["rejected_jump_count"] = int(previous_tracking.get("rejected_jump_count") or 0) + 1
+    # Persist the beginning of the current geofence state separately from the
+    # heartbeat timestamp. last_update_at changes on every GPS packet and must
+    # never be used as the status interval's From time.
+    previous_status_since = previous_tracking.get("tracking_status_since")
+    if isinstance(previous_status_since, datetime) and previous_status_since.tzinfo is None:
+        previous_status_since = previous_status_since.replace(tzinfo=timezone.utc)
+    tracking_doc["tracking_status_since"] = (
+        previous_status_since
+        if previous_tracking.get("tracking_status") == point_status and previous_status_since
+        else captured_at
+    )
+    was_gps_unavailable = previous_tracking.get("tracking_status") == "gps_unavailable"
+    previous_update = previous_tracking.get("last_update_at")
+    if isinstance(previous_update, datetime) and previous_update.tzinfo is None:
+        previous_update = previous_update.replace(tzinfo=timezone.utc)
+    previous_outside_since = previous_tracking.get("outside_since")
+    if isinstance(previous_outside_since, datetime) and previous_outside_since.tzinfo is None:
+        previous_outside_since = previous_outside_since.replace(tzinfo=timezone.utc)
+    # Consecutive readings are judged by when they were taken, not when they
+    # arrived: with the screen off, readings arrive in delayed batches.
+    recent_previous = bool(
+        isinstance(previous_capture, datetime)
+        and 0 <= (captured_at - previous_capture).total_seconds() <= WFH_GPS_STALE_AFTER_SECONDS
+    )
+    if point_status == "outside":
+        outside_since = previous_outside_since if previous_tracking.get("tracking_status") == "outside" and previous_outside_since else captured_at
+        tracking_doc["outside_since"] = outside_since
+        tracking_doc["inside_since"] = None
+        tracking_doc["inside_reading_count"] = 0
+        previous_outside_count = int(previous_tracking.get("outside_reading_count") or 0) if previous_tracking.get("tracking_status") == "outside" else 0
+        if confident:
+            outside_count = previous_outside_count + 1 if previous_outside_count and recent_previous else 1
+        else:
+            # Borderline / inaccurate / spike: hold the count, never add to it.
+            outside_count = previous_outside_count
+    else:
+        outside_since = None
+        tracking_doc["outside_since"] = None
+        previous_inside_since = previous_tracking.get("inside_since")
+        if isinstance(previous_inside_since, datetime) and previous_inside_since.tzinfo is None:
+            previous_inside_since = previous_inside_since.replace(tzinfo=timezone.utc)
+        inside_since = previous_inside_since if previous_tracking.get("tracking_status") == "within_radius" and previous_inside_since else captured_at
+        tracking_doc["inside_since"] = inside_since
+        previous_inside_count = int(previous_tracking.get("inside_reading_count") or 0) if previous_tracking.get("tracking_status") == "within_radius" else 0
+        if confident:
+            tracking_doc["inside_reading_count"] = previous_inside_count + 1 if previous_inside_count and recent_previous else 1
+        else:
+            tracking_doc["inside_reading_count"] = previous_inside_count
+        outside_count = 0
+    tracking_doc["outside_reading_count"] = outside_count
+    if was_gps_unavailable:
+        tracking_doc["gps_recovered_at"] = now
+        tracking_doc["gps_last_unavailable_since"] = previous_tracking.get("gps_unavailable_since")
+    wfh_tracking_collection.update_one(tracking_key, {"$set": tracking_doc, "$setOnInsert": {"started_at": active.get("check_in_at") or now}}, upsert=True)
+    if was_gps_unavailable:
+        _notify_wfh_gps_recovered({**previous_tracking, **tracking_doc})
+        wfh_tracking_collection.update_one(tracking_key, {"$set": {"gps_unavailable_notified_stages": []}, "$unset": {"gps_unavailable_since": "", "gps_unavailable_notified_keys": ""}})
+    if active:
+        from app.wfh_incidents import LOCATION_DISABLED, PERMISSION_REVOKED, resolve_tamper_incidents
+        resolve_tamper_incidents(user_id, payload.session_id, (LOCATION_DISABLED, PERMISSION_REVOKED), captured_at)
+    active_incident = wfh_location_incidents_collection.find_one({"user_id": user_id, "session_id": payload.session_id, "incident_type": {"$in": [None, "geofence"]}, "status": "active"})
+    if point_status == "outside":
+        if not active_incident and confident and outside_count >= 2 and isinstance(outside_since, datetime) and (captured_at - outside_since).total_seconds() >= 120:
+            active_incident = {"incident_id": str(ObjectId()), "incident_type": "geofence", "user_id": user_id, "attendance_date": attendance_date, "session_id": payload.session_id, "session_number": tracking_doc["session_number"], "started_at": outside_since, "tracking_started_at": active.get("tracking_started_at") or active.get("check_in_at"), "last_verified_location_at": captured_at, "status": "active", "notified_stages": [], "notified_recipients": {}, "distance_m": round(distance, 1), "radius_m": radius}
+            try:
+                wfh_location_incidents_collection.insert_one(active_incident)
+            except DuplicateKeyError:
+                active_incident = wfh_location_incidents_collection.find_one({"user_id": user_id, "session_id": payload.session_id, "incident_type": {"$in": [None, "geofence"]}, "status": "active"})
+        elif active_incident and confident:
+            wfh_location_incidents_collection.update_one({"incident_id": active_incident["incident_id"], "status": "active"}, {"$set": {"distance_m": round(distance, 1), "last_confirmed_at": captured_at, "last_verified_location_at": captured_at}})
+    elif active_incident:
+        inside_since = tracking_doc.get("inside_since")
+        inside_confirmed = (
+            int(tracking_doc.get("inside_reading_count") or 0) >= 2
+            and isinstance(inside_since, datetime)
+            and (captured_at - inside_since).total_seconds() >= 120
+        )
+        if inside_confirmed:
+            wfh_location_incidents_collection.update_one(
+                {"incident_id": active_incident["incident_id"], "status": "active"},
+                {"$set": {"status": "recovered", "recovered_at": captured_at, "recovery_distance_m": round(distance, 1)}},
+            )
+            _notify_wfh_geofence_recovery({**active_incident, "recovered_at": captured_at})
+    if payload.client_event_id:
+        wfh_gps_points_collection.update_one(point_key, {"$set": {"processed": True}})
+    return {"tracking_status": tracking_doc["tracking_status"], "distance_m": round(distance, 1), "radius_m": radius, "last_update_at": now.isoformat(), "violation_started_at": active_incident.get("started_at").isoformat() if active_incident and active_incident.get("status") == "active" else None, "violation_confirmation_pending": bool(point_status == "outside" and outside_count < 2), "location_decision": decision}
+
+
+@router.get("/wfh/tracking/summary")
+def get_my_wfh_tracking_summary(
+    attendance_date: str | None = Query(default=None),
+    authorization: str | None = Header(default=None),
+):
+    """Return only verified first-in/final-out coordinates and recorded distance for the signed-in employee."""
+    user = _require_wfh_employee(authorization, require_wfh_enabled=False)
+    _assert_wfh_email_scope(authorization)
+    selected_date = _validate_date(attendance_date) if attendance_date else company_today()
+    date_iso = selected_date.isoformat()
+    user_id = str(user["_id"])
+    attendance = attendance_collection.find_one(
+        {"user_id": user_id, "attendance_date": date_iso, "attendance_source": "WFH_FACE_GPS"},
+        {"_id": 0, "wfh_sessions": 1, "check_in_latitude": 1, "check_in_longitude": 1,
+         "check_in_time": 1, "check_out_latitude": 1, "check_out_longitude": 1,
+         "check_out_time": 1},
+    ) or {}
+    sessions = attendance.get("wfh_sessions") or []
+    first_session = next((item for item in sessions if item.get("check_in_latitude") is not None and item.get("check_in_longitude") is not None), None)
+    last_session = sessions[-1] if sessions else None
+    final_session = last_session if last_session and last_session.get("check_out_latitude") is not None and last_session.get("check_out_longitude") is not None and (last_session.get("check_out_at") or last_session.get("check_out_time")) else None
+
+    check_in = None
+    if first_session:
+        check_in = {"latitude": first_session.get("check_in_latitude"), "longitude": first_session.get("check_in_longitude"), "time": first_session.get("check_in_at") or first_session.get("check_in_time"), "allowed_radius_m": first_session.get("approved_radius_meters"), "approved_latitude": first_session.get("approved_home_latitude"), "approved_longitude": first_session.get("approved_home_longitude")}
+    elif attendance.get("check_in_latitude") is not None and attendance.get("check_in_longitude") is not None:
+        legacy_in_time = attendance.get("check_in_time")
+        try:
+            if legacy_in_time and not isinstance(legacy_in_time, datetime):
+                legacy_in_time = datetime.combine(selected_date, time.fromisoformat(str(legacy_in_time)), tzinfo=COMPANY_TZ).isoformat()
+        except (TypeError, ValueError):
+            legacy_in_time = None
+        check_in = {"latitude": attendance.get("check_in_latitude"), "longitude": attendance.get("check_in_longitude"), "time": legacy_in_time, "allowed_radius_m": attendance.get("check_in_approved_radius_meters"), "approved_latitude": attendance.get("check_in_approved_home_latitude"), "approved_longitude": attendance.get("check_in_approved_home_longitude")}
+
+    check_out = None
+    if final_session:
+        check_out = {"latitude": final_session.get("check_out_latitude"), "longitude": final_session.get("check_out_longitude"), "time": final_session.get("check_out_at") or final_session.get("check_out_time")}
+    elif attendance.get("check_out_latitude") is not None and attendance.get("check_out_longitude") is not None:
+        legacy_out_time = attendance.get("check_out_time")
+        try:
+            if legacy_out_time and not isinstance(legacy_out_time, datetime):
+                legacy_out_time = datetime.combine(selected_date, time.fromisoformat(str(legacy_out_time)), tzinfo=COMPANY_TZ).isoformat()
+        except (TypeError, ValueError):
+            legacy_out_time = None
+        check_out = {"latitude": attendance.get("check_out_latitude"), "longitude": attendance.get("check_out_longitude"), "time": legacy_out_time}
+
+    points = list(wfh_gps_points_collection.find(
+        {"user_id": user_id, "attendance_date": date_iso},
+        {"_id": 0, "session_id": 1, "latitude": 1, "longitude": 1, "accuracy_m": 1, "captured_at": 1, "status": 1, "decision": 1, "device_source": 1},
+    ).sort("captured_at", 1).limit(10000))
+    by_session: dict[str, list[dict[str, Any]]] = {}
+    for point in points:
+        try:
+            lat, lon, accuracy = float(point["latitude"]), float(point["longitude"]), float(point.get("accuracy_m") or 0)
+            if not (-90 <= lat <= 90 and -180 <= lon <= 180) or accuracy <= 0 or accuracy > WFH_MAX_LOCATION_ACCURACY_METERS:
+                continue
+            by_session.setdefault(str(point.get("session_id") or ""), []).append(point)
+        except (KeyError, TypeError, ValueError):
+            continue
+    total_distance_m = 0.0
+    for session_points in by_session.values():
+        for previous, current in zip(session_points, session_points[1:]):
+            total_distance_m += _wfh_distance_m(
+                float(previous["latitude"]), float(previous["longitude"]),
+                float(current["latitude"]), float(current["longitude"]),
+            )
+    if check_in:
+        check_in["time"] = _wfh_utc_iso(check_in.get("time"))
+    if check_out:
+        check_out["time"] = _wfh_utc_iso(check_out.get("time"))
+    verified_map_points = []
+    for point in points:
+        try:
+            latitude = float(point.get("latitude"))
+            longitude = float(point.get("longitude"))
+            accuracy = float(point.get("accuracy_m") or 0)
+            if -90 <= latitude <= 90 and -180 <= longitude <= 180 and 0 < accuracy <= WFH_MAX_LOCATION_ACCURACY_METERS:
+                verified_map_points.append({
+                    "latitude": latitude, "longitude": longitude,
+                    "accuracy_m": accuracy,
+                    "captured_at": _wfh_utc_iso(point.get("captured_at")),
+                    "session_id": str(point.get("session_id") or ""),
+                    "status": point.get("status") or "gps_unavailable",
+                    "device_source": point.get("device_source") or "unknown",
+                })
+        except (TypeError, ValueError):
+            continue
+    tracking_rows = list(wfh_tracking_collection.find(
+        {"user_id": user_id, "attendance_date": date_iso,
+         "session_id": {"$in": [str(item.get("session_id") or "") for item in sessions if item.get("session_id")]}},
+        {"_id": 0, "session_id": 1, "tracking_status": 1, "last_update_at": 1,
+         "distance_m": 1, "inside_since": 1, "outside_since": 1,
+         "gps_unavailable_since": 1, "started_at": 1},
+    ))
+    tracking_by_session = {str(item.get("session_id")): item for item in tracking_rows}
+    latest_point_by_session: dict[str, dict[str, Any]] = {}
+    for point in points:
+        session_key = str(point.get("session_id") or "")
+        previous_point = latest_point_by_session.get(session_key)
+        if previous_point is None or (point.get("captured_at") and (
+            not previous_point.get("captured_at") or point.get("captured_at") > previous_point.get("captured_at")
+        )):
+            latest_point_by_session[session_key] = point
+    session_details = []
+    for index, item in enumerate(sessions, 1):
+        session_id = str(item.get("session_id") or "")
+        track = tracking_by_session.get(session_id, {})
+        latest_point = latest_point_by_session.get(session_id)
+        status = "stopped" if (item.get("check_out_at") or item.get("check_out_time")) else (track.get("tracking_status") or "waiting_for_gps")
+        if latest_point and status in {"gps_unavailable", "waiting_for_gps"}:
+            point_time = latest_point.get("captured_at")
+            if isinstance(point_time, datetime):
+                point_time = point_time.replace(tzinfo=timezone.utc) if point_time.tzinfo is None else point_time.astimezone(timezone.utc)
+                if (datetime.now(timezone.utc) - point_time).total_seconds() <= WFH_GPS_STALE_AFTER_SECONDS and latest_point.get("status") in {"within_radius", "outside"}:
+                    status = latest_point.get("status")
+        session_details.append({
+            "session_id": session_id,
+            "session_number": item.get("session_number") or index,
+            "check_in_at": _wfh_utc_iso(item.get("check_in_at") or item.get("check_in_time")),
+            "check_out_at": _wfh_utc_iso(item.get("check_out_at") or item.get("check_out_time")),
+            "tracking_status": status,
+            "last_update_at": _wfh_utc_iso(track.get("last_update_at") or item.get("last_location_update_at")),
+            "distance_m": track.get("distance_m"),
+        })
+    return {
+        "attendance_date": date_iso,
+        "sessions": session_details,
+        "check_in": check_in,
+        "check_out": check_out,
+        "total_distance_m": round(total_distance_m, 1),
+        "session_count": len(sessions),
+        "has_recorded_gps": bool(points),
+        # Only fresh-quality, persisted GPS samples belonging to this signed-in
+        # employee and attendance date are returned for the attendance map.
+        "items": verified_map_points,
+    }
+
+
+@router.get("/wfh/tracking/me")
+def get_my_wfh_tracking(authorization: str | None = Header(default=None)):
+    user = _require_wfh_employee(authorization, require_wfh_enabled=False)
+    today = company_today().isoformat()
+    docs = list(wfh_tracking_collection.find({"user_id": str(user["_id"]), "attendance_date": today}, {"_id": 0, "session_id": 1, "session_number": 1, "tracking_status": 1, "distance_m": 1, "radius_m": 1, "last_update_at": 1, "started_at": 1, "stopped_at": 1, "network_status": 1, "gps_unavailable_since": 1, "gps_recovered_at": 1, "device_name": 1, "device_type": 1}).sort("last_update_at", -1))
+    for item in docs:
+        for key in ("last_update_at", "started_at", "stopped_at", "gps_unavailable_since", "gps_recovered_at"):
+            if isinstance(item.get(key), datetime): item[key] = _wfh_utc_iso(item[key])
+    return {"items": docs}
+
+
+@router.get("/wfh/tracking/history/{employee_id}")
+def get_wfh_tracking_history(employee_id: str, attendance_date: str | None = Query(default=None), session_id: str | None = Query(default=None), summary_only: bool = Query(default=False), authorization: str | None = Header(default=None)):
+    actor = _current_user(authorization)
+    actor_id = str(actor["_id"])
+    role = str(actor.get("role") or "").strip().lower()
+    authorized = role in {"hr admin", "hr_admin", "administrator", "admin"} or employee_id == actor_id
+    if not authorized:
+        actor_detail = employee_details_collection.find_one({"user_id": actor_id}) or {}
+        manager_keys = {actor_id}
+        for key in ("employee_id", "staff_id", "employee_code"):
+            value = actor_detail.get(key) or actor.get(key)
+            if value is not None and str(value).strip():
+                manager_keys.add(str(value).strip())
+        manager_values = list(manager_keys)
+        manager_values.extend(ObjectId(value) for value in manager_keys if ObjectId.is_valid(value))
+        direct_query = {"$or": [
+            {"reporting_manager_id": {"$in": manager_values}},
+            {"line_manager_id": {"$in": manager_values}},
+            {"hod_id": {"$in": manager_values}},
+        ]}
+        direct_ids = {
+            str(row.get("user_id")) for row in employee_details_collection.find(direct_query, {"user_id": 1})
+            if row.get("user_id")
+        }
+        direct_ids.discard(actor_id)
+        second_values = list(direct_ids)
+        second_values.extend(ObjectId(value) for value in direct_ids if ObjectId.is_valid(value))
+        second_query = {"$or": [
+            {"reporting_manager_id": {"$in": second_values}},
+            {"line_manager_id": {"$in": second_values}},
+        ]} if second_values else {"user_id": {"$in": []}}
+        second_ids = {
+            str(row.get("user_id")) for row in employee_details_collection.find(second_query, {"user_id": 1})
+            if row.get("user_id")
+        }
+        authorized = employee_id in direct_ids or employee_id in second_ids
+    if not authorized:
+        raise HTTPException(status.HTTP_403_FORBIDDEN, "You are not authorized to view this employee's WFH location history.")
+    # Always scope history to one organization-timezone attendance date (today
+    # when omitted) so records from other dates never appear.
+    selected_date = _validate_date(attendance_date) if attendance_date else company_today()
+    attendance_date = selected_date.isoformat()
+    query = {"user_id": employee_id, "attendance_date": attendance_date}
+    if session_id:
+        query["session_id"] = session_id
+    # Fetch in chronological order so route lines and direction arrows follow
+    # the actual capture sequence. The date filter prevents cross-day mixing.
+    raw_rows = list(wfh_gps_points_collection.find(query, {"_id": 0, "expire_at": 0}).sort("captured_at", 1).limit(5000))
+    rows = []
+    seen_points: set[tuple[str, str]] = set()
+    for row in raw_rows:
+        if isinstance(row.get("captured_at"), datetime):
+            captured = row["captured_at"]
+            captured = captured.replace(tzinfo=timezone.utc) if captured.tzinfo is None else captured
+            row["captured_at"] = captured.isoformat()
+        # The same physical reading may have been stored once per upload path
+        # (native background service and in-app queue); show it once.
+        point_key = (str(row.get("session_id") or ""), str(row.get("captured_at") or "")[:19])
+        if point_key in seen_points:
+            continue
+        seen_points.add(point_key)
+        rows.append(row)
+    total_distance_m = 0.0
+    if summary_only:
+        grouped: dict[str, list[dict[str, Any]]] = {}
+        for point in rows:
+            try:
+                lat, lon, accuracy = float(point["latitude"]), float(point["longitude"]), float(point.get("accuracy_m") or 0)
+                if -90 <= lat <= 90 and -180 <= lon <= 180 and 0 < accuracy <= WFH_MAX_LOCATION_ACCURACY_METERS:
+                    grouped.setdefault(str(point.get("session_id") or ""), []).append(point)
+            except (KeyError, TypeError, ValueError):
+                continue
+        for group in grouped.values():
+            for previous, current in zip(group, group[1:]):
+                total_distance_m += _wfh_distance_m(float(previous["latitude"]), float(previous["longitude"]), float(current["latitude"]), float(current["longitude"]))
+    attendance_query = {"user_id": employee_id, "attendance_date": attendance_date}
+    attendance = attendance_collection.find_one(attendance_query, {
+        "_id": 0, "wfh_sessions": 1,
+        "check_in_latitude": 1, "check_in_longitude": 1, "check_in_time": 1,
+        "check_in_approved_radius_meters": 1,
+        "check_in_approved_home_latitude": 1, "check_in_approved_home_longitude": 1,
+        "check_out_latitude": 1, "check_out_longitude": 1, "check_out_time": 1,
+    }) or {}
+    sessions = attendance.get("wfh_sessions") or []
+    if not sessions and (attendance.get("check_in_latitude") is not None or attendance.get("check_out_latitude") is not None):
+        sessions = [{
+            "session_id": "legacy", "check_in_time": attendance.get("check_in_time"),
+            "check_out_time": attendance.get("check_out_time"),
+            "check_in_latitude": attendance.get("check_in_latitude"),
+            "check_in_longitude": attendance.get("check_in_longitude"),
+            "check_out_latitude": attendance.get("check_out_latitude"),
+            "check_out_longitude": attendance.get("check_out_longitude"),
+            "approved_radius_meters": attendance.get("check_in_approved_radius_meters"),
+            "approved_home_latitude": attendance.get("check_in_approved_home_latitude"),
+            "approved_home_longitude": attendance.get("check_in_approved_home_longitude"),
+        }]
+    if session_id:
+        sessions = [item for item in sessions if item.get("session_id") == session_id]
+    # Expose only the coordinates and timing required for the authorized map;
+    # never serialize unrelated employee profile/address fields from a session.
+    allowed_fields = {"session_id", "session_number", "session_name", "session_label", "name", "check_in_at", "check_in_time", "check_out_at", "check_out_time", "check_in_latitude", "check_in_longitude", "check_out_latitude", "check_out_longitude", "approved_radius_meters", "approved_home_latitude", "approved_home_longitude"}
+    safe_sessions = [{key: value for key, value in item.items() if key in allowed_fields} for item in sessions]
+    history_session_ids = [str(item.get("session_id") or "") for item in safe_sessions if item.get("session_id")]
+    history_tracks = list(wfh_tracking_collection.find(
+        {"user_id": employee_id, "session_id": {"$in": history_session_ids}},
+        {"_id": 0, "session_id": 1, "tracking_status": 1, "last_update_at": 1,
+         "tracking_status_since": 1, "inside_since": 1, "outside_since": 1,
+         "gps_unavailable_since": 1, "stopped_at": 1, "stop_reason": 1},
+    )) if history_session_ids else []
+    history_track_by_session = {str(item.get("session_id")): item for item in history_tracks}
+    # Only points that belong to this date's attendance sessions are returned.
+    if history_session_ids and "legacy" not in history_session_ids:
+        allowed_session_ids = set(history_session_ids)
+        rows = [row for row in rows if str(row.get("session_id") or "") in allowed_session_ids]
+    for index, item in enumerate(safe_sessions, start=1):
+        # Preserve the WFH attendance session sequence in the history API.
+        # Older attendance rows may not have stored session_number explicitly.
+        item["session_number"] = item.get("session_number") or index
+        track = history_track_by_session.get(str(item.get("session_id") or ""), {})
+        item["tracking_status"] = track.get("tracking_status") or ("stopped" if item.get("check_out_at") or item.get("check_out_time") else "waiting_for_gps")
+        item["tracking_stop_reason"] = track.get("stop_reason")
+        item["last_update_at"] = _wfh_utc_iso(track.get("last_update_at"))
+        status_since = track.get("tracking_status_since")
+        if track.get("tracking_status") == "gps_unavailable":
+            status_since = status_since or track.get("gps_unavailable_since")
+        item["tracking_status_since"] = _wfh_utc_iso(
+            status_since or track.get("inside_since") or track.get("outside_since")
+        )
+        item["inside_since"] = _wfh_utc_iso(track.get("inside_since"))
+        item["outside_since"] = _wfh_utc_iso(track.get("outside_since"))
+        item["tracking_stopped_at"] = _wfh_utc_iso(track.get("stopped_at"))
+        for key in ("check_in_at", "check_out_at"):
+            if key in item:
+                item[key] = _wfh_utc_iso(item[key])
+    if summary_only:
+        return {"items": [], "sessions": safe_sessions, "attendance_date": attendance_date, "total_distance_m": round(total_distance_m, 1)}
+    # Movement points are returned only to the authorized employee / manager
+    # for route rendering; each point is a real persisted GPS reading.
+    return {"items": rows, "sessions": safe_sessions, "attendance_date": attendance_date}
+
+
+def wfh_tracking_scope(actor: dict[str, Any]) -> tuple[list[str], bool]:
+    """Return (employee user IDs the actor may monitor, actor is HR Admin).
+
+    HR Admin sees every active employee; Reporting/Line Managers see their
+    assigned descendants; HODs also see directly assigned employees. Raises 403
+    for anyone who is none of these.
+    """
+    actor_id = str(actor["_id"])
+    role_values = {
+        str(actor.get(key) or "").strip().lower().replace("-", "_").replace(" ", "_")
+        for key in ("role", "role_id", "user_role", "designation", "access_role")
+    }
+    role_values.discard("")
+    role_values |= {value.replace("_", " ") for value in tuple(role_values)}
+    is_hr_admin = bool(role_values & {"hr_admin", "hr admin", "administrator", "admin"})
+    is_hod = bool(role_values & {"hod", "head_of_department", "head of department", "hr_manager", "hr manager"})
+    is_manager_role = bool(role_values & {
+        "reporting_manager", "reporting manager", "line_manager", "line manager"
+    })
+
+    # Manager assignments are stored inconsistently across HRMS versions:
+    # some records use Mongo user IDs, others use employee/staff codes, and
+    # assignments may live on users or employee_details. Resolve all forms.
+    actor_detail = employee_details_collection.find_one({"user_id": actor_id}) or {}
+    manager_keys = {actor_id}
+    for key in ("employee_id", "staff_id", "employee_code"):
+        value = actor_detail.get(key) or actor.get(key)
+        if value is not None and str(value).strip():
+            manager_keys.add(str(value).strip())
+
+    def _assigned_employee_rows(frontier: set[str]) -> list[dict[str, Any]]:
+        values: list[Any] = list(frontier)
+        object_ids = [ObjectId(value) for value in frontier if ObjectId.is_valid(value)]
+        values.extend(object_ids)
+        query = {"$or": [
+            {"reporting_manager_id": {"$in": values}},
+            {"line_manager_id": {"$in": values}},
+            {"hod_id": {"$in": values}},
+        ]}
+        rows = list(employee_details_collection.find(
+            query, {"user_id": 1, "employee_id": 1, "staff_id": 1, "employee_code": 1}
+        ))
+        user_rows = list(users_collection.find(
+            query, {"_id": 1, "employee_id": 1, "staff_id": 1, "employee_code": 1, "is_active": 1}
+        ))
+        # Convert user collection rows to the same small shape used below.
+        for row in user_rows:
+            row["user_id"] = str(row.get("_id") or "")
+            rows.append(row)
+        return rows
+
+    assigned_direct = _assigned_employee_rows(manager_keys)
+    is_assigned_manager = any(
+        str(row.get("user_id") or "") and str(row.get("user_id")) != actor_id
+        for row in assigned_direct
+    )
+    if not (is_hr_admin or is_hod or is_manager_role or is_assigned_manager):
+        raise HTTPException(status.HTTP_403_FORBIDDEN, "You are not authorized to view WFH team locations.")
+
+    if is_hr_admin:
+        allowed_ids = [str(x["_id"]) for x in users_collection.find({"is_active": True}, {"_id": 1})]
+    else:
+        allowed_set: set[str] = set()
+        frontier = set(manager_keys)
+        seen_keys = set(manager_keys)
+        # Walk both user and employee-details assignment records so that
+        # Reporting Manager and Line Manager see their assigned descendants.
+        while frontier:
+            child_rows = _assigned_employee_rows(frontier)
+            next_frontier: set[str] = set()
+            for row in child_rows:
+                child_id = str(row.get("user_id") or row.get("_id") or "")
+                if not child_id or child_id == actor_id:
+                    continue
+                user_doc = None
+                if ObjectId.is_valid(child_id):
+                    user_doc = users_collection.find_one(
+                        {"_id": ObjectId(child_id), "is_active": True}, {"_id": 1}
+                    )
+                if user_doc is None:
+                    # Ignore inactive/deleted user records and malformed IDs.
+                    continue
+                if child_id not in allowed_set:
+                    allowed_set.add(child_id)
+                    next_frontier.add(child_id)
+                for key in ("employee_id", "staff_id", "employee_code"):
+                    value = row.get(key)
+                    if value is not None and str(value).strip():
+                        next_frontier.add(str(value).strip())
+            next_frontier -= seen_keys
+            seen_keys.update(next_frontier)
+            frontier = next_frontier
+
+        # HOD assignments are often direct and not part of the manager chain.
+        hod_rows = _assigned_employee_rows(manager_keys) if is_hod else []
+        for row in hod_rows:
+            child_id = str(row.get("user_id") or row.get("_id") or "")
+            if child_id and child_id != actor_id and ObjectId.is_valid(child_id):
+                if users_collection.find_one({"_id": ObjectId(child_id), "is_active": True}, {"_id": 1}):
+                    allowed_set.add(child_id)
+        allowed_ids = sorted(allowed_set)
+    return allowed_ids, is_hr_admin
+
+
+@router.get("/wfh/tracking/team")
+def get_team_wfh_tracking(
+    attendance_date: str | None = Query(default=None),
+    authorization: str | None = Header(default=None),
+):
+    actor = _current_user(authorization)
+    selected_day = _validate_date(attendance_date) if attendance_date else company_today()
+    selected_date = selected_day.isoformat()
+    is_selected_today = selected_day == company_today()
+    allowed_ids, _ = wfh_tracking_scope(actor)
+
+    # A valid manager/HOD with no currently assigned employees receives an
+    # empty list, not an authorization failure.
+    today = selected_date
+    attendance_rows = list(attendance_collection.find(
+        {"user_id": {"$in": allowed_ids}, "attendance_date": today,
+         "attendance_source": "WFH_FACE_GPS"},
+        {"_id": 0, "user_id": 1, "attendance_date": 1, "wfh_sessions": 1,
+         "check_in_time": 1, "check_out_time": 1,
+         "check_out_latitude": 1, "check_out_longitude": 1, "wfh_day_completed": 1},
+    ))
+    live_by_user: dict[str, dict[str, Any]] = {}
+    attendance_rows_by_user = {str(row.get("user_id") or ""): row for row in attendance_rows}
+    for record in attendance_rows:
+        user_id = str(record.get("user_id") or "")
+        all_sessions = list(record.get("wfh_sessions") or [])
+        if not all_sessions:
+            continue
+        session_ids = [str(item.get("session_id") or "") for item in all_sessions if item.get("session_id")]
+        tracking_rows = list(wfh_tracking_collection.find(
+            {"user_id": user_id, "attendance_date": today, "session_id": {"$in": session_ids}},
+            {"_id": 0, "session_id": 1, "tracking_status": 1, "last_update_at": 1,
+             "current_latitude": 1, "current_longitude": 1, "accuracy_m": 1,
+             "distance_m": 1, "radius_m": 1, "registered_latitude": 1,
+             "registered_longitude": 1, "device_name": 1, "device_type": 1,
+             "stop_reason": 1, "stopped_at": 1, "tracking_status_since": 1,
+             "inside_since": 1, "outside_since": 1, "gps_unavailable_since": 1, "started_at": 1,
+             "last_heartbeat_at": 1, "last_battery_pct": 1, "last_battery_at": 1, "last_is_moving": 1},
+        ))
+        tracking_by_session = {str(item.get("session_id")): item for item in tracking_rows}
+        user = users_collection.find_one({"_id": ObjectId(user_id)}, {"name": 1, "full_name": 1, "employee_id": 1}) if ObjectId.is_valid(user_id) else {}
+        detail = employee_details_collection.find_one({"user_id": user_id}) or {}
+        sessions = []
+        open_tracks = []
+        final_checkout = None
+        for index, session in enumerate(all_sessions, 1):
+            session_id = str(session.get("session_id") or "")
+            checkout_at = session.get("check_out_at") or session.get("check_out_time")
+            is_open = not bool(checkout_at) and is_selected_today
+            track = tracking_by_session.get(session_id, {})
+            session_status = (track.get("tracking_status") or "waiting_for_gps") if is_open else "stopped"
+            checkout_lat = session.get("check_out_latitude")
+            checkout_lon = session.get("check_out_longitude")
+            # Older sessions may contain the latest verified GPS reading only
+            # on the attendance document rather than in the tracking collection.
+            approved_lat = session.get("approved_home_latitude")
+            approved_lon = session.get("approved_home_longitude")
+            radius = session.get("approved_radius_meters")
+            sessions.append({
+                "session_id": session_id,
+                "session_number": session.get("session_number") or index,
+                "session_name": session.get("session_name") or session.get("session_label") or session.get("name"),
+                "check_in_at": _wfh_utc_iso(session.get("check_in_at") or session.get("check_in_time")),
+                "check_out_at": _wfh_utc_iso(checkout_at),
+                "check_out_latitude": checkout_lat,
+                "check_out_longitude": checkout_lon,
+                "approved_latitude": approved_lat if approved_lat is not None else track.get("registered_latitude"),
+                "approved_longitude": approved_lon if approved_lon is not None else track.get("registered_longitude"),
+                "radius_m": radius if radius is not None else track.get("radius_m"),
+                "tracking_status": session_status,
+                "tracking_status_since": _wfh_utc_iso(
+                    track.get("tracking_status_since") or
+                    (track.get("inside_since") if session_status == "within_radius" else
+                     track.get("outside_since") if session_status == "outside" else
+                     track.get("gps_unavailable_since") if session_status == "gps_unavailable" else
+                     track.get("started_at"))
+                ),
+                "tracking_stop_reason": (
+                    "break" if checkout_at and (
+                        index < len(all_sessions) - 1 or not attendance_rows_by_user.get(user_id, {}).get("wfh_day_completed", False)
+                    ) else (track.get("stop_reason") or ("checkout" if checkout_at else None))
+                ),
+                "tracking_stopped_at": _wfh_utc_iso(track.get("stopped_at") or session.get("tracking_stopped_at") or checkout_at),
+                "last_update_at": _wfh_utc_iso(track.get("last_update_at")),
+                "distance_m": track.get("distance_m"),
+            })
+            if is_open:
+                open_tracks.append(track)
+            elif checkout_lat is not None and checkout_lon is not None:
+                final_checkout = {
+                    "latitude": checkout_lat, "longitude": checkout_lon,
+                    "time": _wfh_utc_iso(checkout_at),
+                    "approved_latitude": approved_lat if approved_lat is not None else track.get("registered_latitude"),
+                    "approved_longitude": approved_lon if approved_lon is not None else track.get("registered_longitude"),
+                    "radius_m": radius if radius is not None else track.get("radius_m"),
+                }
+
+        latest = max(
+            (item for item in open_tracks if item),
+            key=lambda item: item.get("last_update_at") or datetime.min.replace(tzinfo=timezone.utc),
+            default=None,
+        )
+        is_checked_in = bool(open_tracks)
+        # Sum only validated, persisted GPS points, in capture order and within
+        # each session. No straight-line estimate is substituted for missing data.
+        gps_points = list(wfh_gps_points_collection.find(
+            {"user_id": user_id, "attendance_date": today},
+            {"_id": 0, "session_id": 1, "latitude": 1, "longitude": 1, "accuracy_m": 1, "captured_at": 1, "status": 1, "decision": 1, "device_source": 1},
+        ).sort("captured_at", 1).limit(10000))
+        point_groups: dict[str, list[dict[str, Any]]] = {}
+        for point in gps_points:
+            try:
+                lat, lon = float(point["latitude"]), float(point["longitude"])
+                accuracy = float(point.get("accuracy_m") or 0)
+                if -90 <= lat <= 90 and -180 <= lon <= 180 and 0 < accuracy <= WFH_MAX_LOCATION_ACCURACY_METERS:
+                    point_groups.setdefault(str(point.get("session_id") or ""), []).append(point)
+            except (KeyError, TypeError, ValueError):
+                continue
+        latest_point_by_session: dict[str, dict[str, Any]] = {}
+        for point in gps_points:
+            try:
+                lat = float(point["latitude"])
+                lon = float(point["longitude"])
+                accuracy = float(point.get("accuracy_m") or 0)
+                if -90 <= lat <= 90 and -180 <= lon <= 180 and 0 < accuracy <= WFH_MAX_LOCATION_ACCURACY_METERS:
+                    session_key = str(point.get("session_id") or "")
+                    previous_point = latest_point_by_session.get(session_key)
+                    captured = point.get("captured_at")
+                    previous_captured = previous_point.get("captured_at") if previous_point else None
+                    if previous_point is None or (captured and (not previous_captured or captured > previous_captured)):
+                        latest_point_by_session[session_key] = point
+            except (KeyError, TypeError, ValueError):
+                continue
+        latest_open_point = max(
+            (latest_point_by_session.get(str(item.get("session_id") or "")) for item in all_sessions if not (item.get("check_out_at") or item.get("check_out_time"))),
+            key=lambda point: (
+                point.get("captured_at").replace(tzinfo=timezone.utc).timestamp()
+                if point and isinstance(point.get("captured_at"), datetime) and point.get("captured_at").tzinfo is None
+                else point.get("captured_at").timestamp()
+                if point and isinstance(point.get("captured_at"), datetime)
+                else float("-inf")
+            ),
+            default=None,
+        )
+        latest_open_point_is_fresh = False
+        latest_open_point_status = ""
+        if latest_open_point:
+            point_time = latest_open_point.get("captured_at")
+            if isinstance(point_time, datetime):
+                point_time = point_time.replace(tzinfo=timezone.utc) if point_time.tzinfo is None else point_time.astimezone(timezone.utc)
+                latest_open_point_is_fresh = (datetime.now(timezone.utc) - point_time).total_seconds() <= WFH_GPS_STALE_AFTER_SECONDS
+            latest_open_point_status = str(latest_open_point.get("status") or "").lower()
+        # A recent persisted mobile GPS point is authoritative if the tracking
+        # heartbeat has not yet updated its summary document. Older points are
+        # still shown as last-known coordinates but do not make tracking appear live.
+        if latest_open_point_is_fresh and latest_open_point_status in {"within_radius", "outside"}:
+            for session_row in sessions:
+                point = latest_point_by_session.get(str(session_row.get("session_id") or ""))
+                if point is latest_open_point:
+                    session_row["tracking_status"] = latest_open_point_status
+                    session_row["last_update_at"] = _wfh_utc_iso(point.get("captured_at"))
+        effective_tracking_status = ((latest or {}).get("tracking_status") or "waiting_for_gps") if is_checked_in else "stopped"
+        if is_checked_in and latest_open_point_is_fresh and latest_open_point_status in {"within_radius", "outside"}:
+            effective_tracking_status = latest_open_point_status
+        total_distance = 0.0
+        for points_for_session in point_groups.values():
+            for previous, current in zip(points_for_session, points_for_session[1:]):
+                total_distance += _wfh_distance_m(float(previous["latitude"]), float(previous["longitude"]), float(current["latitude"]), float(current["longitude"]))
+        # A missing/expired point history is unknown, not zero and not a
+        # straight-line estimate. The UI will label it unavailable.
+        total_distance_value = round(total_distance, 1) if point_groups else None
+        movement_paths = []
+        for session_points in point_groups.values():
+            path = []
+            for point in session_points:
+                path.append({
+                    "latitude": float(point["latitude"]),
+                    "longitude": float(point["longitude"]),
+                    "captured_at": _wfh_utc_iso(point.get("captured_at")),
+                    # The map drops jittery low-accuracy points and colours
+                    # the route by the server's inside/outside decision.
+                    "accuracy_m": point.get("accuracy_m"),
+                    "status": point.get("status"),
+                    "decision": point.get("decision"),
+                })
+            if len(path) > 1:
+                movement_paths.append(path[-500:])
+        live_by_user[user_id] = {
+            "user_id": user_id,
+            "employee_name": (user or {}).get("name") or (user or {}).get("full_name") or "Employee",
+            "employee_id": detail.get("employee_id") or (user or {}).get("employee_id") or "",
+            "department": detail.get("department") or detail.get("department_name") or "",
+            "working_mode": detail.get("working_mode") or detail.get("work_mode") or detail.get("employment_mode") or "WFH",
+            "attendance_date": today,
+            "tracking_status": effective_tracking_status,
+            "tracking_stop_reason": next((item.get("tracking_stop_reason") for item in reversed(sessions) if item.get("tracking_stop_reason")), None),
+            "tracking_stopped_at": next((item.get("tracking_stopped_at") for item in reversed(sessions) if item.get("tracking_stopped_at")), None),
+            "last_update_at": _wfh_utc_iso((latest or {}).get("last_update_at")) or _wfh_utc_iso((latest_open_point or {}).get("captured_at")) or (final_checkout or {}).get("time"),
+            "last_gps_device": (latest_open_point or {}).get("device_source") or "unknown",
+            "latitude": ((latest or {}).get("current_latitude") if (latest or {}).get("current_latitude") is not None else
+                         ((latest_open_point or {}).get("latitude") if latest_open_point else
+                          next((x.get("last_location_latitude") for x in reversed(all_sessions) if x.get("last_location_latitude") is not None), None))) if is_checked_in else None,
+            "longitude": ((latest or {}).get("current_longitude") if (latest or {}).get("current_longitude") is not None else
+                          ((latest_open_point or {}).get("longitude") if latest_open_point else
+                           next((x.get("last_location_longitude") for x in reversed(all_sessions) if x.get("last_location_longitude") is not None), None))) if is_checked_in else None,
+            "accuracy_m": (latest or {}).get("accuracy_m") if is_checked_in else (latest_open_point or {}).get("accuracy_m") if latest_open_point else next((x.get("last_location_accuracy_m") for x in reversed(all_sessions) if x.get("last_location_accuracy_m") is not None), None),
+            "distance_m": (latest or {}).get("distance_m") if is_checked_in else None,
+            "radius_m": (latest or {}).get("radius_m") if is_checked_in else None,
+            "approved_latitude": ((latest or {}).get("registered_latitude") if (latest or {}).get("registered_latitude") is not None else next((x.get("approved_home_latitude") for x in reversed(all_sessions) if x.get("approved_home_latitude") is not None), None)) if is_checked_in else None,
+            "approved_longitude": ((latest or {}).get("registered_longitude") if (latest or {}).get("registered_longitude") is not None else next((x.get("approved_home_longitude") for x in reversed(all_sessions) if x.get("approved_home_longitude") is not None), None)) if is_checked_in else None,
+            "final_check_out": final_checkout,
+            "movement_paths": movement_paths,
+            "total_distance_m": total_distance_value,
+            "sessions": sessions,
+            "is_checked_in": is_checked_in,
+            # Phone health, so a flat battery or a silent phone is not read as
+            # a breach. Battery comes only from the Android background service.
+            "battery_pct": (latest or {}).get("last_battery_pct") if is_checked_in else None,
+            "battery_at": _wfh_utc_iso((latest or {}).get("last_battery_at")) if is_checked_in else None,
+            "is_moving": (latest or {}).get("last_is_moving") if is_checked_in else None,
+            # When the phone last delivered a usable GPS fix. With
+            # last_contact_at it tells "phone silent" from "GPS weak".
+            "last_gps_fix_at": _wfh_utc_iso(_wfh_aware((latest or {}).get("last_capture_at"))) if is_checked_in else None,
+            "last_contact_at": _wfh_utc_iso(max(
+                (value for value in (
+                    _wfh_aware((latest or {}).get("last_heartbeat_at")),
+                    _wfh_aware((latest or {}).get("last_update_at")),
+                ) if value),
+                default=None,
+            )) if is_checked_in else None,
+            # Information only: never feeds attendance or payroll.
+            "compliance": compute_wfh_compliance(
+                all_sessions, gps_points, now=datetime.now(timezone.utc), is_today=is_selected_today,
+            ),
+        }
+
+    # Include GPS-authorized team members even before they create today's
+    # attendance session. This lets the UI decide whether the Live Tracking
+    # page should be available based on permission, not on today's punch.
+    for allowed_user_id in allowed_ids:
+        if allowed_user_id in live_by_user or not ObjectId.is_valid(allowed_user_id):
+            continue
+        user_doc = users_collection.find_one(
+            {"_id": ObjectId(allowed_user_id), "is_active": True},
+            {"name": 1, "full_name": 1, "employee_id": 1, "is_wfh_enabled": 1, "gps_track_enabled": 1},
+        ) or {}
+        if not _wfh_gps_tracking_enabled(user_doc):
+            continue
+        detail_doc = employee_details_collection.find_one({"user_id": allowed_user_id}) or {}
+        category = detail_doc.get("working_category") or (
+            "Work From Home" if user_doc.get("is_wfh_enabled") is True else "Work From Office"
+        )
+        if category not in {"Work From Home", "Hybrid"}:
+            continue
+        live_by_user[allowed_user_id] = {
+            "user_id": allowed_user_id,
+            "employee_name": user_doc.get("name") or user_doc.get("full_name") or "Employee",
+            "employee_id": detail_doc.get("employee_id") or user_doc.get("employee_id") or "",
+            "department": detail_doc.get("department") or detail_doc.get("department_name") or "",
+            "working_mode": category,
+            "attendance_date": today,
+            "tracking_status": "stopped",
+            "tracking_stop_reason": None,
+            "tracking_stopped_at": None,
+            "last_update_at": None,
+            "last_gps_device": "unknown",
+            "latitude": None,
+            "longitude": None,
+            "accuracy_m": None,
+            "distance_m": None,
+            "radius_m": None,
+            "approved_latitude": None,
+            "approved_longitude": None,
+            "final_check_out": None,
+            "movement_paths": [],
+            "total_distance_m": 0,
+            "sessions": [],
+            "is_checked_in": False,
+        }
+
+    eligible_items = []
+    for item in live_by_user.values():
+        user_doc = users_collection.find_one(
+            {"_id": ObjectId(item["user_id"])} if ObjectId.is_valid(item["user_id"]) else {"_id": None},
+            {"is_wfh_enabled": 1, "gps_track_enabled": 1},
+        ) or {}
+        detail_doc = employee_details_collection.find_one({"user_id": item["user_id"]}) or {}
+        category = detail_doc.get("working_category") or (
+            "Work From Home" if user_doc.get("is_wfh_enabled") is True else "Work From Office"
+        )
+        if category in {"Work From Home", "Hybrid"} and _wfh_gps_tracking_enabled(user_doc):
+            eligible_items.append(item)
+
+    return {
+        "items": eligible_items,
+        "has_gps_track_team_members": bool(eligible_items),
+        "attendance_date": today,
+        "organization_timezone": ORG_TIMEZONE_NAME,
+        "refresh_interval_seconds": 30,
+    }
+
+

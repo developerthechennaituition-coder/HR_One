@@ -7,6 +7,7 @@ import {
   useState,
 } from "react";
 import AttendanceDayBreakdown from "../components/AttendanceDayBreakdown";
+import WfhManualBadge from "../components/WfhManualBadge";
 import MyAttendanceCalendar from "../components/MyAttendanceCalendar";
 import { getTeamMemberAttendanceCalendar } from "../services/attendanceRequestApi";
 import { isWeeklyOff, useCompanyWeeklyOffs } from "../services/weeklyOff";
@@ -1756,6 +1757,20 @@ function TeamMemberDetails({
           <div className="col-12 col-md-6 col-xl-4">
             <div className="team-info-field">
               <span>
+                District
+              </span>
+
+              <strong>
+                {displayValue(
+                  member.district
+                )}
+              </strong>
+            </div>
+          </div>
+
+          <div className="col-12 col-md-6 col-xl-4">
+            <div className="team-info-field">
+              <span>
                 State
               </span>
 
@@ -2139,6 +2154,7 @@ function TeamMemberDetails({
                     <strong>
                       {displayValue(attendanceSourceLabel(selectedRecord.attendance_source))}
                     </strong>
+                    <WfhManualBadge summary={selectedRecord.wfh_manual} detailed className="d-block mt-1" />
 
                   </div>
 

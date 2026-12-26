@@ -34,12 +34,16 @@ class Step15ChecklistTests(unittest.TestCase):
         )
 
     def test_m01_t01_user_management_api_is_registered(self):
-        routes = {(route.path, method) for route in app.routes for method in (route.methods or set())}
+        routes = {
+            (path, method)
+            for path, operations in app.openapi()["paths"].items()
+            for method in operations
+        }
         self.assertIn(("/api/users", "POST"), routes)
         self.assertIn(("/api/users/{user_id}", "GET"), routes)
 
-    @patch("app.main.send_activation_email", return_value="development_console")
-    @patch("app.main.users_collection")
+    @patch("app.core_routes.send_activation_email", return_value="development_console")
+    @patch("app.core_routes.users_collection")
     def test_m01_t02_create_valid_user_is_saved(self, collection, send_email):
         collection.find_one.return_value = None
         collection.insert_one.return_value.inserted_id = self.user_id
@@ -51,7 +55,7 @@ class Step15ChecklistTests(unittest.TestCase):
         self.assertFalse(inserted["is_active"])
         send_email.assert_called_once()
 
-    @patch("app.main.users_collection")
+    @patch("app.core_routes.users_collection")
     def test_m01_t03_duplicate_email_returns_clear_error(self, collection):
         collection.find_one.return_value = {"work_email": self.payload.work_email, "mobile": "other"}
 
@@ -62,7 +66,7 @@ class Step15ChecklistTests(unittest.TestCase):
         self.assertEqual(context.exception.detail, "Work email already exists")
         collection.insert_one.assert_not_called()
 
-    @patch("app.main.users_collection")
+    @patch("app.core_routes.users_collection")
     def test_m01_t04_duplicate_mobile_returns_clear_error(self, collection):
         collection.find_one.return_value = {"work_email": "other@example.com", "mobile": self.payload.mobile}
 
@@ -73,7 +77,7 @@ class Step15ChecklistTests(unittest.TestCase):
         self.assertEqual(context.exception.detail, "Mobile number already exists")
         collection.insert_one.assert_not_called()
 
-    @patch("app.main.users_collection")
+    @patch("app.core_routes.users_collection")
     def test_m01_t05_edit_name_is_saved(self, collection):
         collection.find_one.side_effect = [None, {"_id": self.user_id, **self.payload.model_dump(), "name": "Updated Name", "is_active": True}]
         collection.update_one.return_value.matched_count = 1
@@ -84,7 +88,7 @@ class Step15ChecklistTests(unittest.TestCase):
         self.assertEqual(result["name"], "Updated Name")
         self.assertEqual(collection.update_one.call_args.args[0], {"_id": self.user_id})
 
-    @patch("app.main.users_collection")
+    @patch("app.core_routes.users_collection")
     def test_m01_t06_edit_role_is_saved(self, collection):
         collection.find_one.side_effect = [None, {"_id": self.user_id, **self.payload.model_dump(), "role": "HR Admin", "is_active": True}]
         collection.update_one.return_value.matched_count = 1
@@ -96,7 +100,7 @@ class Step15ChecklistTests(unittest.TestCase):
         self.assertEqual(update["role_id"], "hr_admin")
         self.assertEqual(result["role"], "HR Admin")
 
-    @patch("app.main.users_collection")
+    @patch("app.core_routes.users_collection")
     def test_m01_t07_deactivate_user_is_soft_status_change(self, collection):
         collection.update_one.return_value.matched_count = 1
         collection.find_one.return_value = {"_id": self.user_id, **self.payload.model_dump(), "is_active": False}
@@ -106,7 +110,7 @@ class Step15ChecklistTests(unittest.TestCase):
         self.assertFalse(result["is_active"])
         collection.delete_one.assert_not_called()
 
-    @patch("app.main.users_collection")
+    @patch("app.core_routes.users_collection")
     def test_m01_t08_inactive_user_login_is_denied_generically(self, collection):
         collection.find_one.return_value = {"_id": self.user_id, "is_active": False}
 
@@ -116,7 +120,7 @@ class Step15ChecklistTests(unittest.TestCase):
         self.assertEqual(context.exception.status_code, 401)
         self.assertEqual(context.exception.detail["code"], "INVALID_CREDENTIALS")
 
-    @patch("app.main.users_collection")
+    @patch("app.core_routes.users_collection")
     def test_m01_t09_valid_user_login_returns_protected_session(self, collection):
         collection.find_one.return_value = {"_id": self.user_id, **self.payload.model_dump(), "is_active": True, "password_hash": hash_password("secret")}
         collection.update_one.return_value.matched_count = 1
@@ -126,7 +130,7 @@ class Step15ChecklistTests(unittest.TestCase):
         self.assertTrue(result["token"])
         self.assertEqual(result["user"]["id"], str(self.user_id))
 
-    @patch("app.main.users_collection")
+    @patch("app.core_routes.users_collection")
     def test_m01_t10_wrong_password_is_generic_error(self, collection):
         collection.find_one.return_value = {"_id": self.user_id, "is_active": True, "password_hash": hash_password("secret")}
 
@@ -135,7 +139,7 @@ class Step15ChecklistTests(unittest.TestCase):
 
         self.assertEqual(context.exception.detail["code"], "INVALID_CREDENTIALS")
 
-    @patch("app.main.users_collection")
+    @patch("app.core_routes.users_collection")
     def test_m01_t11_five_failures_lock_for_five_minutes(self, collection):
         collection.find_one.return_value = {"_id": self.user_id, "is_active": True, "failed_attempts": 4, "password_hash": hash_password("secret")}
 
@@ -153,9 +157,9 @@ class Step15ChecklistTests(unittest.TestCase):
         self.assertNotIn("password_hash", response)
 
     def test_m01_t13_unknown_user_path_returns_accessible_not_found(self):
-        self.assertTrue(any(route.path == "/api/users/{user_id}" for route in app.routes))
+        self.assertIn("/api/users/{user_id}", app.openapi()["paths"])
 
-    @patch("app.main.users_collection")
+    @patch("app.core_routes.users_collection")
     def test_m01_t14_activation_creates_password_for_next_session(self, collection):
         token = "first-login-token"
         collection.find_one.return_value = {

@@ -14,7 +14,7 @@ const configuredBase = (import.meta.env.VITE_API_BASE_URL || "").trim();
 
 export const HRONE_API_BASE = (
   configuredBase ||
-  (import.meta.env.DEV ? "" : "https://hrms-api.lmsdesk.in")
+  (import.meta.env.DEV ? "" : "https://hrms-api.lmsdesk.in") // Default production API base URL
 ).replace(/\/+$/, "");
 
 export default HRONE_API_BASE;

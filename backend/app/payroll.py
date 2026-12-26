@@ -126,8 +126,8 @@ def _company_snapshot(employee_id: str | None = None) -> dict:
     # Payslip header shows location first; branch is shown only if location is blank.
     display_location = location or branch
     return {
-        "name": company.get("legal_entity") or company.get("company") or "HR One",
-        "company_name": company.get("company") or company.get("legal_entity") or "HR One",
+        "name": company.get("legal_entity") or company.get("company") or "THE CHENNAI TUITION LLC",
+        "company_name": company.get("company") or company.get("legal_entity") or "THE CHENNAI TUITION LLC",
         "legal_entity": company.get("legal_entity") or "",
         "branch": branch,
         "branch_code": str(company.get("branch_code") or "").strip(),

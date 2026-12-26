@@ -122,7 +122,9 @@ function HolidayCalendarSetup({ currentUser }) {
   const [selectedCalendarId, setSelectedCalendarId] = useState("");
   const [calendarSearch, setCalendarSearch] = useState("");
   const [calendarForm, setCalendarForm] = useState(emptyCalendar);
+  const [originalCalendarForm, setOriginalCalendarForm] = useState(emptyCalendar);
   const [holidayForm, setHolidayForm] = useState(emptyHoliday);
+  const [originalHolidayForm, setOriginalHolidayForm] = useState(emptyHoliday);
   const [editingCalendarId, setEditingCalendarId] = useState(null);
   const [editingHolidayId, setEditingHolidayId] = useState(null);
   const [isCalendarFormOpen, setIsCalendarFormOpen] = useState(false);
@@ -493,6 +495,14 @@ function HolidayCalendarSetup({ currentUser }) {
             calendar_year: options.allowed_years[0] || new Date().getFullYear(),
           },
     );
+    setOriginalCalendarForm(calendar
+      ? { ...calendar, religion: calendar.religion || "", description: calendar.description || "" }
+      : {
+          ...emptyCalendar,
+          company_id: companies[0]?.id || "",
+          location: companies[0]?.location || "",
+          calendar_year: options.allowed_years[0] || new Date().getFullYear(),
+        });
     setIsCalendarFormOpen(true);
     setFeedback({ type: "", message: "" });
   };
@@ -510,6 +520,15 @@ function HolidayCalendarSetup({ currentUser }) {
           }
         : emptyHoliday,
     );
+    setOriginalHolidayForm(holiday
+      ? {
+          ...holiday,
+          holiday_date: holiday.holiday_date.slice(0, 10),
+          applicable_religions: holiday.applicable_religions || [],
+          applicable_employee_groups: holiday.applicable_employee_groups || [],
+          applicable_employee_groups_text: (holiday.applicable_employee_groups || []).join(", "),
+        }
+      : emptyHoliday);
     setIsHolidayFormOpen(true);
     setFeedback({ type: "", message: "" });
   };
@@ -599,6 +618,9 @@ function HolidayCalendarSetup({ currentUser }) {
       setIsSaving(false);
     }
   };
+
+  const calendarFormDirty = JSON.stringify(calendarForm) !== JSON.stringify(originalCalendarForm);
+  const holidayFormDirty = JSON.stringify(holidayForm) !== JSON.stringify(originalHolidayForm);
 
   const saveHoliday = async (event) => {
     event.preventDefault();
@@ -1141,10 +1163,17 @@ function HolidayCalendarSetup({ currentUser }) {
                     </div>
                   )}
                   {isHolidayFormOpen && (
-                    <form
-                      className="holiday-inline-form p-4"
-                      onSubmit={saveHoliday}
-                    >
+                    <div className="modal d-block holiday-entry-modal" tabIndex="-1" role="dialog"
+                      aria-modal="true" aria-labelledby="holiday-entry-modal-title"
+                      style={{ backgroundColor: "rgba(0, 0, 0, 0.5)", zIndex: 1060 }}>
+                      <div className="modal-dialog modal-lg modal-dialog-centered modal-dialog-scrollable">
+                        <div className="modal-content">
+                          <div className="modal-header">
+                            <h5 className="modal-title" id="holiday-entry-modal-title">{editingHolidayId ? "Edit Holiday" : "Add Holiday"}</h5>
+                            <button type="button" className="btn-close" onClick={() => setIsHolidayFormOpen(false)} aria-label="Close" disabled={isSaving} />
+                          </div>
+                          <form onSubmit={saveHoliday}>
+                            <div className="modal-body">
                       <div className="row g-3">
                         <div className="col-md-4">
                           <label className="form-label" htmlFor="holiday-date">
@@ -1286,23 +1315,15 @@ function HolidayCalendarSetup({ currentUser }) {
                           </label>
                         </div>
                       </div>
-                      <div className="d-flex justify-content-end gap-2 mt-3">
-                        <button
-                          type="button"
-                          className="btn btn-outline-secondary btn-sm"
-                          onClick={() => setIsHolidayFormOpen(false)}
-                        >
-                          Cancel
-                        </button>
-                        <button
-                          type="submit"
-                          className="btn btn-primary btn-sm"
-                          disabled={isSaving}
-                        >
-                          {isSaving ? "Saving..." : "Save holiday"}
-                        </button>
+                            </div>
+                            <div className="modal-footer">
+                              <button type="button" className="btn btn-outline-secondary" onClick={() => setIsHolidayFormOpen(false)} disabled={isSaving}>Cancel</button>
+                              <button type="submit" className="btn btn-primary" disabled={isSaving || !holidayFormDirty}>{isSaving ? "Saving..." : "Save holiday"}</button>
+                            </div>
+                          </form>
+                        </div>
                       </div>
-                    </form>
+                    </div>
                   )}
                   <div className="table-responsive holiday-entries-scroll">
                     <table className="holiday-table table align-middle mb-0">
@@ -1691,7 +1712,7 @@ function HolidayCalendarSetup({ currentUser }) {
                 <button type="button" className="btn btn-outline-secondary" onClick={() => setIsCalendarFormOpen(false)} disabled={isSaving}>
                   Cancel
                 </button>
-                <button type="submit" className="btn btn-primary" disabled={isSaving || Boolean(duplicateCalendar)}>
+                <button type="submit" className="btn btn-primary" disabled={isSaving || Boolean(duplicateCalendar) || !calendarFormDirty}>
                   {isSaving ? "Saving..." : editingCalendarId ? "Save changes" : "Create calendar"}
                 </button>
               </div>

@@ -20,6 +20,7 @@ const pageTitles = {
   profile: "My Profile",
   attendance: "Attendance",
   "wfh-attendance": "WFH Attendance",
+  "wfh-live-tracking": "WFH Live Employee Tracking",
   "wfh-settings": "WFH Settings",
   "user-attendance": "Employee Attendance",
   "my-attendance": "My Attendance",
@@ -38,6 +39,18 @@ const pageTitles = {
   "employee-salary-setup": "Employee Salary Setup",
   "monthly-payroll": "Monthly Payroll",
   "payslip-management": "Payslip Management",
+  "mobile-releases": "Mobile App Releases",
+  "mobile-app-download": "Mobile App Download",
+  "recruitment-dashboard": "Recruitment",
+  "recruitment-jobs": "Recruitment · Jobs & Pipeline",
+  "recruitment-candidates": "Recruitment · Candidates",
+  "recruitment-followups": "Recruitment · Follow-ups",
+  "recruitment-interviews": "Recruitment · Interviews",
+  "my-interviews": "My Interviews",
+  "recruitment-requisitions": "Recruitment · Manpower Requests",
+  "recruitment-reports": "Recruitment · Reports",
+  "manpower-requests": "Manpower Requests",
+  "referrals": "Refer a Candidate"
 };
 
 function getSession() {
@@ -60,6 +73,7 @@ function Header({
   activeLeaveTab = "dashboard",
   onUnreadCountChange,
   onApprovalIndicatorsChange,
+  onOpenEmployeeDetails,
 }) {
   const [isProfileOpen, setIsProfileOpen] =
     useState(false);
@@ -68,6 +82,8 @@ function Header({
   const [clockNow, setClockNow] = useState(() => Date.now());
   const [clockOffset, setClockOffset] = useState(0);
   const [clockTimezone, setClockTimezone] = useState(getOrganizationTimezone());
+  const [masterReminder, setMasterReminder] = useState(false);
+  const [masterReminderModal, setMasterReminderModal] = useState(false);
 
   const [isReportingManager, setIsReportingManager] =
     useState(false);
@@ -132,6 +148,39 @@ function Header({
       window.clearInterval(tickTimer);
     };
   }, []);
+
+  useEffect(() => {
+    let cancelled = false;
+    let delayTimer = null;
+    const checkMasterCompletion = async () => {
+      const session = getSession();
+      const token = session?.token || session?.access_token || session?.user?.token;
+      if (!token || !(user?.id || user?._id || user?.user_id)) return;
+      try {
+        const response = await fetch(`${HRONE_API_BASE}/api/employee-details/me/master-completion`, {
+          headers: { Authorization: `Bearer ${token}`, Accept: "application/json" },
+          cache: "no-store",
+        });
+        if (!response.ok) return;
+        const result = await response.json();
+        if (cancelled || result?.complete || !(result?.missing_fields || []).length) return;
+        delayTimer = window.setTimeout(() => {
+          if (!cancelled) setMasterReminderModal(true);
+        }, 5000);
+      } catch (error) {
+        console.warn("Employee Master completion reminder unavailable:", error);
+      }
+    };
+    checkMasterCompletion();
+    return () => { cancelled = true; if (delayTimer) window.clearTimeout(delayTimer); };
+  }, [user?.id, user?._id, user?.user_id]);
+
+  const openMasterCompletion = () => {
+    setMasterReminderModal(false);
+    setMasterReminder(false);
+    onOpenEmployeeDetails?.(user?.id || user?._id || user?.user_id);
+    window.setTimeout(() => document.getElementById("employee-master-information")?.scrollIntoView({ behavior: "smooth", block: "start" }), 700);
+  };
 
   const organizationNow = new Date(clockNow + clockOffset);
   const clockDate = new Intl.DateTimeFormat("en-IN", {
@@ -273,7 +322,27 @@ function Header({
         <h5>{pageTitle}</h5>
       </div>
 
+      {masterReminderModal && (
+        <div role="dialog" aria-modal="true" aria-labelledby="master-completion-title" style={{ position: "fixed", inset: 0, zIndex: 3000, background: "rgba(15,23,42,.55)", display: "grid", placeItems: "center", padding: 16 }}>
+          <section style={{ width: "min(480px, 100%)", background: "#fff", borderRadius: 16, padding: 24, boxShadow: "0 20px 60px rgba(0,0,0,.25)" }}>
+            <h3 id="master-completion-title" style={{ fontSize: 20, fontWeight: 700, marginBottom: 10 }}>Complete Your Employee Master Information</h3>
+            <p style={{ color: "#475569", marginBottom: 20 }}>Some personal information is not yet registered. Please complete the blank fields in Employee Details. Once you save a value, only HR Admin can change it.</p>
+            <div className="d-flex flex-wrap justify-content-end gap-2">
+              <button type="button" className="btn btn-outline-secondary" onClick={() => { setMasterReminderModal(false); setMasterReminder(true); }}>Skip for now</button>
+              <button type="button" className="btn btn-primary" onClick={openMasterCompletion}>Go to Employee Details</button>
+            </div>
+          </section>
+        </div>
+      )}
+
       <div className="header-right">
+
+        {masterReminder && (
+          <button type="button" className="btn btn-sm btn-warning header-complete-profile" onClick={() => { setMasterReminder(false); setMasterReminderModal(true); }} title="Complete Profile – open Employee Master completion reminder" aria-label="Complete Profile">
+            <i className="bi bi-exclamation-circle" aria-hidden="true" />
+            <span className="header-complete-profile-label">Complete Profile</span>
+          </button>
+        )}
 
         <ProjectGuidance role={user?.role} onNavigate={onNavigate} />
 

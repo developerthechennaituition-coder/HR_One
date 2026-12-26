@@ -16,7 +16,10 @@ const Attendance = lazy(() => import("../pages/Attendance"));
 const AttendanceRequestsPage = lazy(() => import("./AttendanceRequestsPage"));
 const EmployeeAttendance = lazy(() => import("../pages/EmployeeAttendance"));
 const WfhAttendance = lazy(() => import("../pages/WfhAttendance"));
+const WfhLiveTracking = lazy(() => import("../pages/WfhLiveTracking"));
 const WfhAdminSettings = lazy(() => import("../pages/WfhAdminSettings"));
+const MobileReleaseManagement = lazy(() => import("../pages/MobileReleaseManagement.jsx"));
+const MobileAppDownload = lazy(() => import("../pages/MobileAppDownload.jsx"));
 const UserAttendance = lazy(() => import("../pages/UserAttendance"));
 const EsslSetup = lazy(() => import("../pages/EsslSetup"));
 const AccessDenied = lazy(() => import("../pages/AccessDenied"));
@@ -25,11 +28,17 @@ const ChangePassword = lazy(() => import("../pages/ChangePassword"));
 const Leave = lazy(() => import("../pages/Leave"));
 const NotificationManagement = lazy(() => import("../pages/NotificationManagement"));
 const Dashboard = lazy(() => import("../pages/Dashboard"));
+const Recruitment = lazy(() => import("../pages/Recruitment"));
+const MyInterviews = lazy(() => import("../pages/MyInterviews"));
+const Referrals = lazy(() => import("../pages/Referrals"));
+const ManpowerRequests = lazy(() => import("../pages/ManpowerRequests"));
+import { getMyInterviewSummary, getRequisitionEligibility } from "../services/recruitmentApi.js";
 
 const TeamMembers = lazy(() => import("../pages/TeamMembers"));
 const TeamMemberDetails = lazy(() => import("../pages/TeamMemberDetails"));
 const PerformancePlans = lazy(() => import("../pages/PerformancePlans"));
 const MyDocuments = lazy(() => import("../pages/MyDocuments"));
+const ApprovalInbox = lazy(() => import("../pages/ApprovalInbox"));
 
 import { canManageUsers } from "../auth";
 
@@ -66,12 +75,25 @@ const PAGE_PATHS = {
   "employees": "/employees", "employee-salary-setup": "/employee-salary-setup", "payroll-dashboard": "/payroll-dashboard",
   "monthly-payroll": "/monthly-payroll", "payslip-management": "/payslips", "employee-details": "/employees/details",
   "users": "/users",
-  "my-attendance": "/attendance/my-attendance", "wfh-attendance": "/attendance/wfh-attendance", "wfh-settings": "/attendance/wfh-settings",
+  "my-attendance": "/attendance/my-attendance", "wfh-attendance": "/attendance/wfh-attendance", "wfh-live-tracking": "/attendance/wfh-live-tracking", "wfh-settings": "/attendance/wfh-settings",
   "user-attendance": "/attendance/employee-attendance", "essl-setup": "/attendance/essl-setup", "attendance": "/attendance/daily-attendance", "attendance-requests": "/attendance/attendance-requests", "leave": "/leave",
   "notifications": "/notifications", "profile": "/profile", "change-password": "/change-password",
+  "mobile-releases": "/mobile-releases", "mobile-app-download": "/mobile-app-download", "mobile-app-download": "/mobile-app-download",
   "team-members": "/team-members", "team-member-details": "/team-member-details", "403": "/403",
   "performance-plans": "/performance-plans",
   "documents": "/documents",
+  "approval-inbox": "/approvals",
+  "recruitment-dashboard": "/recruitment/dashboard", "recruitment-jobs": "/recruitment/jobs",
+  "recruitment-candidates": "/recruitment/candidates", "recruitment-followups": "/recruitment/follow-ups",
+  "recruitment-interviews": "/recruitment/interviews", "my-interviews": "/my-interviews",
+  "recruitment-requisitions": "/recruitment/requests", "recruitment-reports": "/recruitment/reports",
+  "referrals": "/refer", "manpower-requests": "/manpower-requests",
+};
+const RECRUITMENT_PAGE_TABS = {
+  "recruitment-dashboard": "dashboard", "recruitment-jobs": "jobs",
+  "recruitment-candidates": "candidates", "recruitment-followups": "follow-ups",
+  "recruitment-interviews": "interviews",
+  "recruitment-requisitions": "requests", "recruitment-reports": "reports",
 };
 
 const LEAVE_TABS = new Set(["dashboard", "my-leave", "permissions", "weekly-off", "approvals", "history", "reports", "setup"]);
@@ -83,12 +105,12 @@ const LEAVE_TAB_PATHS = {
 const PATH_PAGES = Object.fromEntries(Object.entries(PAGE_PATHS).map(([page, path]) => [path, page]));
 const ATTENDANCE_LEGACY_PATHS = {
   "/attendance": "attendance", "/attendance-requests": "attendance-requests",
-  "/my-attendance": "my-attendance", "/wfh-attendance": "wfh-attendance",
+  "/my-attendance": "my-attendance", "/wfh-attendance": "wfh-attendance", "/wfh-live-tracking": "wfh-live-tracking",
   "/wfh-settings": "wfh-settings", "/employee-attendance": "user-attendance",
   "/essl-setup": "essl-setup",
 };
 const ATTENDANCE_ROUTE_PAGES = new Set([
-  "attendance", "attendance-requests", "my-attendance", "wfh-attendance",
+  "attendance", "attendance-requests", "my-attendance", "wfh-attendance", "wfh-live-tracking",
   "wfh-settings", "user-attendance", "essl-setup",
 ]);
 
@@ -134,6 +156,7 @@ function getInitialPage() {
     }
   }
   if (path === "/") return "dashboard";
+  if (path === "/recruitment") return "recruitment-dashboard";
   if (path === "/employees/details") return "employee-details";
   return PATH_PAGES[path] || "dashboard";
 }
@@ -172,6 +195,11 @@ function MainLayout({ session, onLogout }) {
     "hr admin",
     "administrator",
   ]).has(currentUserRole);
+  // HODs ("HR Manager") get a read-only Employee Attendance view, scoped by the
+  // backend to the employees allocated under their authority, without export.
+  const canViewEmployeeAttendance =
+    canManageAttendance ||
+    ["hr manager", "hod", "head of department"].includes(currentUserRole);
   const canAccessAttendance =
     canManageAttendance ||
     currentUserRole === "employee" ||
@@ -193,14 +221,39 @@ function MainLayout({ session, onLogout }) {
     "employee",
   ]).has(currentUserRole);
 
+  // Recruitment: HR Admin runs it; HOD ("hr manager") reviews and gives final selection.
+  const canAccessRecruitment = new Set([
+    "hr admin",
+    "administrator",
+    "hr manager",
+  ]).has(currentUserRole);
+
   /*
    * =======================================================
    * PAGE STATE
    * =======================================================
    */
 
+  // Any employee can sit on an interview panel; show "My Interviews" once they have one.
+  const [hasInterviewPanels, setHasInterviewPanels] = useState(false);
+  // Managers (employees with direct reports) can raise manpower requests.
+  const [canRaiseRequisitions, setCanRaiseRequisitions] = useState(false);
+  useEffect(() => {
+    let active = true;
+    getMyInterviewSummary()
+      .then((summary) => { if (active) setHasInterviewPanels(Boolean(summary?.total)); })
+      .catch(() => { if (active) setHasInterviewPanels(false); });
+    getRequisitionEligibility()
+      .then((result) => { if (active) setCanRaiseRequisitions(Boolean(result?.can_raise || result?.has_requests)); })
+      .catch(() => { if (active) setCanRaiseRequisitions(false); });
+    return () => { active = false; };
+  }, []);
+
   const [isMobileSidebarOpen, setIsMobileSidebarOpen] = useState(false);
   const [approvalIndicators, setApprovalIndicators] = useState({});
+  const [wfhAttendanceEligible, setWfhAttendanceEligible] = useState(currentUserRole !== "employee");
+  const [wfhAttendanceEligibilityLoaded, setWfhAttendanceEligibilityLoaded] = useState(currentUserRole !== "employee");
+  const [hasGpsTrackTeamMembers, setHasGpsTrackTeamMembers] = useState(false);
   const [leaveTab, setLeaveTab] = useState(() => getLeaveTabFromLocation());
 
   const [activePage, setActivePage] = useState(() => {
@@ -213,6 +266,40 @@ function MainLayout({ session, onLogout }) {
     }
     return initialPage;
   });
+
+  useEffect(() => {
+    let active = true;
+    const token = session?.token || getStoredSession()?.token || "";
+    const isWfhAttendanceEmployee = currentUserRole === "employee";
+    const liveTrackingRoles = new Set([
+      "hr admin", "administrator", "reporting manager", "line manager",
+      "hod", "head of department", "hr manager",
+    ]);
+    if (isWfhAttendanceEmployee) {
+      setWfhAttendanceEligibilityLoaded(false);
+      fetch(`${API_BASE_URL}/api/attendance/wfh/me`, {
+        headers: { Authorization: `Bearer ${token}`, Accept: "application/json" },
+        cache: "no-store",
+      }).then((response) => response.ok ? response.json() : null)
+        .then((data) => {
+          if (!active) return;
+          setWfhAttendanceEligible(Boolean(data?.is_wfh_enabled) && data?.working_category !== "Work From Office");
+        }).catch(() => { if (active) setWfhAttendanceEligible(false); })
+        .finally(() => { if (active) setWfhAttendanceEligibilityLoaded(true); });
+    }
+    if (liveTrackingRoles.has(currentUserRole)) {
+      const loadTeamGpsEligibility = () => fetch(`${API_BASE_URL}/api/attendance/wfh/tracking/team`, {
+        headers: { Authorization: `Bearer ${token}`, Accept: "application/json" },
+        cache: "no-store",
+      }).then((response) => response.ok ? response.json() : null)
+        .then((data) => { if (active) setHasGpsTrackTeamMembers(Boolean(data?.has_gps_track_team_members) || (Array.isArray(data?.items) && data.items.length > 0)); })
+        .catch(() => { if (active) setHasGpsTrackTeamMembers(false); });
+      void loadTeamGpsEligibility();
+      const timer = window.setInterval(loadTeamGpsEligibility, 30000);
+      return () => { active = false; window.clearInterval(timer); };
+    }
+    return () => { active = false; };
+  }, [session?.token, currentUserRole]);
 
   /*
    * Selected employee for:
@@ -274,6 +361,10 @@ function MainLayout({ session, onLogout }) {
     reportingManagerStatusLoading,
     setReportingManagerStatusLoading,
   ] = useState(true);
+
+  // Anyone who can approve something gets the one Approval Inbox.
+  const canUseApprovalInbox = isReportingManager ||
+    ["hr admin", "administrator", "hr manager", "line manager", "hod", "head of department"].includes(currentUserRole);
 
   const [
     reportingManagerStatusError,
@@ -713,8 +804,26 @@ function MainLayout({ session, onLogout }) {
       return;
     }
 
+    if (page === "my-interviews" || page === "referrals" || page === "manpower-requests") {
+      // Open to every employee; each API returns only what the user may see.
+      updateHash(page);
+      setActivePage(page);
+      return;
+    }
+
+    if (RECRUITMENT_PAGE_TABS[page]) {
+      if (!canAccessRecruitment) {
+        updateHash("403");
+        setActivePage("403");
+        return;
+      }
+      updateHash(page);
+      setActivePage(page);
+      return;
+    }
+
     if (page === "wfh-attendance") {
-      if (!new Set(["employee", "hr admin", "administrator", "hr manager", "manager", "admin", "hr_admin"]).has(currentUserRole)) {
+      if (!new Set(["employee", "hr admin", "administrator", "hr manager", "manager", "admin", "hr_admin"]).has(currentUserRole) || (currentUserRole === "employee" && wfhAttendanceEligibilityLoaded && !wfhAttendanceEligible)) {
         updateHash("403");
         setActivePage("403");
         return;
@@ -725,20 +834,58 @@ function MainLayout({ session, onLogout }) {
       return;
     }
 
+    if (page === "wfh-live-tracking") {
+      const liveTrackingRoles = new Set([
+        "hr admin",
+        "administrator",
+        "reporting manager",
+        "line manager",
+        "hod",
+        "head of department",
+        "hr manager",
+      ]);
+
+      if ((!liveTrackingRoles.has(currentUserRole) && !isReportingManager) || !hasGpsTrackTeamMembers) {
+        updateHash("403");
+        setActivePage("403");
+        return;
+      }
+
+      updateHash("wfh-live-tracking");
+      setActivePage("wfh-live-tracking");
+      return;
+    }
+
+    if (page === "mobile-releases") {
+      if (currentUserRole !== "hr admin") {
+        updateHash("403");
+        setActivePage("403");
+        return;
+      }
+      updateHash(page);
+      setActivePage(page);
+      return;
+    }
+
+    if (page === "mobile-app-download") {
+      updateHash(page);
+      setActivePage(page);
+      return;
+    }
+
     if (page === "wfh-settings") {
       if (!canManageAttendance) {
         updateHash("403");
         setActivePage("403");
         return;
       }
-
       updateHash("wfh-settings");
       setActivePage("wfh-settings");
       return;
     }
 
     if (page === "user-attendance" || page === "essl-setup") {
-      if (!canManageAttendance) {
+      if (page === "user-attendance" ? !canViewEmployeeAttendance : !canManageAttendance) {
         updateHash("403");
         setActivePage("403");
         return;
@@ -828,6 +975,11 @@ function MainLayout({ session, onLogout }) {
      * GENERIC / PROTECTED PAGES
      * =====================================================
      */
+
+    if (page === "approval-inbox") {
+      if (!canUseApprovalInbox && !reportingManagerStatusLoading) { updateHash("403"); setActivePage("403"); return; }
+      updateHash(page); setActivePage(page); return;
+    }
 
     const protectedPages = {
       "company-setup": true,
@@ -1293,6 +1445,11 @@ function MainLayout({ session, onLogout }) {
      * =====================================================
      */
 
+    if (activePage === "approval-inbox") {
+      if (!canUseApprovalInbox) return reportingManagerStatusLoading ? null : <AccessDenied onNavigate={handleNavigate} />;
+      return <ApprovalInbox onNavigate={handleNavigate} />;
+    }
+
     if (activePage === "attendance-requests") {
       if (!(isReportingManager || currentUserRole === "hr manager" || ["hr admin", "administrator", "line manager", "hod", "head of department"].includes(currentUserRole))) return <AccessDenied onNavigate={handleNavigate} />;
       return <div className="container-fluid py-3"><AttendanceRequestsPage /></div>;
@@ -1325,6 +1482,18 @@ function MainLayout({ session, onLogout }) {
       );
     }
 
+    if (activePage === "my-interviews") {
+      // Every role may be on a panel; the API only returns the user's own interviews.
+      return <MyInterviews />;
+    }
+    if (activePage === "referrals") return <Referrals />;
+    if (activePage === "manpower-requests") return <ManpowerRequests />;
+
+    if (RECRUITMENT_PAGE_TABS[activePage]) {
+      if (!canAccessRecruitment) return <AccessDenied onNavigate={handleNavigate} />;
+      return <Recruitment tab={RECRUITMENT_PAGE_TABS[activePage]} onNavigate={handleNavigate} />;
+    }
+
     if (activePage === "my-attendance") {
       if (!new Set(["hr admin", "administrator"]).has(currentUserRole)) {
         return <AccessDenied onNavigate={handleNavigate} />;
@@ -1333,10 +1502,16 @@ function MainLayout({ session, onLogout }) {
     }
 
     if (activePage === "wfh-attendance") {
-      if (!new Set(["employee", "hr admin", "administrator", "hr manager", "manager", "admin", "hr_admin"]).has(currentUserRole)) {
+      if (!new Set(["employee", "hr admin", "administrator", "hr manager", "manager", "admin", "hr_admin"]).has(currentUserRole) || (currentUserRole === "employee" && wfhAttendanceEligibilityLoaded && !wfhAttendanceEligible)) {
         return <AccessDenied onNavigate={handleNavigate} />;
       }
       return <WfhAttendance session={session} />;
+    }
+
+    if (activePage === "wfh-live-tracking") {
+      const liveTrackingRoles = new Set(["hr admin", "administrator", "reporting manager", "line manager", "hod", "head of department", "hr manager"]);
+      if ((!liveTrackingRoles.has(currentUserRole) && !isReportingManager) || !hasGpsTrackTeamMembers) return <AccessDenied onNavigate={handleNavigate} />;
+      return <WfhLiveTracking session={session} />;
     }
 
     if (activePage === "wfh-settings") {
@@ -1346,11 +1521,19 @@ function MainLayout({ session, onLogout }) {
       return <WfhAdminSettings session={session} />;
     }
 
+    if (activePage === "mobile-releases") {
+      if (currentUserRole !== "hr admin") return <AccessDenied onNavigate={handleNavigate} />;
+      return <MobileReleaseManagement session={session} />;
+    }
+    if (activePage === "mobile-app-download") {
+      return <MobileAppDownload session={session} />;
+    }
+
     if (activePage === "user-attendance") {
-      if (!canManageAttendance) {
+      if (!canViewEmployeeAttendance) {
         return <AccessDenied onNavigate={handleNavigate} />;
       }
-      return <UserAttendance session={session} />;
+      return <UserAttendance session={session} canExport={canManageAttendance} />;
     }
 
     if (activePage === "essl-setup") {
@@ -1605,7 +1788,10 @@ function MainLayout({ session, onLogout }) {
           setIsMobileSidebarOpen(false);
         }}
         role={currentUserRole}
+        showWfhAttendance={currentUserRole !== "employee" || (wfhAttendanceEligibilityLoaded && wfhAttendanceEligible)}
+        showWfhLiveTracking={hasGpsTrackTeamMembers}
         showPerformancePlans={showPerformancePlans || activePage === "performance-plans"}
+        showApprovalInbox={canUseApprovalInbox}
         canManageUsers={
           canManageUsersForSession
         }
@@ -1617,6 +1803,9 @@ function MainLayout({ session, onLogout }) {
         canAccessLeave={
           canAccessLeave
         }
+        canAccessRecruitment={canAccessRecruitment}
+        showMyInterviews={hasInterviewPanels || canAccessRecruitment}
+        showManpowerRequests={canRaiseRequisitions && !canAccessRecruitment}
         canAccessLeaveApprovals={isReportingManager || currentUserRole === "hr manager" || ["line manager", "hod", "head of department", "hr admin", "administrator"].includes(currentUserRole)}
         canManageEmployeeMaster={
           canManageEmployeeMaster
@@ -1635,6 +1824,7 @@ function MainLayout({ session, onLogout }) {
           onToggleSidebar={() => setIsMobileSidebarOpen((open) => !open)}
           isMobileSidebarOpen={isMobileSidebarOpen}
           onApprovalIndicatorsChange={setApprovalIndicators}
+          onOpenEmployeeDetails={openProfileEmployeeDetails}
         />
 
         <main className="main-content">

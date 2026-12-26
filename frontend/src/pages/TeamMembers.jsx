@@ -42,6 +42,15 @@ function formatDate(value) {
   });
 }
 
+function formatIstDateTime(value) {
+  if (!value) return "—";
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) return "—";
+  const parts = new Intl.DateTimeFormat("en-GB", { timeZone: "Asia/Kolkata", day: "2-digit", month: "short", year: "numeric", hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: true }).formatToParts(date);
+  const get = (type) => parts.find((part) => part.type === type)?.value || "";
+  return `${get("day")} ${get("month")} ${get("year")}, ${get("hour")}:${get("minute")}:${get("second")} ${get("dayPeriod").toUpperCase()} IST`;
+}
+
 function getInitials(name) {
   if (!name) return "U";
 
@@ -218,6 +227,7 @@ function TeamMembers({ onNavigate }) {
   useEffect(() => {
     loadTeamMembers("", viewMode);
   }, [viewMode]);
+
 
   /*
    * ============================================================
@@ -449,6 +459,7 @@ function TeamMembers({ onNavigate }) {
         </div>
 
       </div>
+
 
       <div className="d-flex flex-wrap align-items-center justify-content-between gap-3 mb-3 p-3 bg-white border rounded-3">
         <div>

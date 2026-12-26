@@ -16,7 +16,7 @@ from pymongo.errors import PyMongoError  # noqa: E402
 
 from app import payroll  # noqa: E402
 from app.db.mongodb import client, db  # noqa: E402
-from app.session import active_sessions  # noqa: E402
+from app.session import create_session, revoke_session  # noqa: E402
 
 
 class PayslipViewTests(unittest.TestCase):
@@ -56,9 +56,8 @@ class PayslipViewTests(unittest.TestCase):
     def make_user(self, employee_id, role):
         user = {"_id": ObjectId(), "name": employee_id, "employee_id": employee_id, "role": role, "is_active": True}
         db["users"].insert_one(user)
-        token = f"token-{user['_id']}"
-        active_sessions[token] = str(user["_id"])
-        self.addCleanup(active_sessions.pop, token, None)
+        token = create_session(str(user["_id"]))
+        self.addCleanup(revoke_session, token)
         user["auth"] = f"Bearer {token}"
         return user
 
@@ -100,7 +99,7 @@ class PayslipViewTests(unittest.TestCase):
         db["companies"].insert_one({"company": "Another Company", "is_active": True})
         snapshot = payroll._company_snapshot("E-1")
         self.assertIsInstance(snapshot, dict)
-        self.assertEqual(snapshot["name"], "HRMS")
+        self.assertEqual(snapshot["name"], "THE CHENNAI TUITION LLC")
 
     def test_access_is_scoped(self):
         self.assert_http(403, payroll.get_payslip, self.record_id, self.employee["auth"], None)  # HR endpoint

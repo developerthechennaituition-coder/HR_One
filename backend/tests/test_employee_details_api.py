@@ -126,6 +126,7 @@ class EmployeeDetailsApiTests(unittest.TestCase):
             patch("app.reporting_manager._current_user", return_value={"_id": ObjectId("507f1f77bcf86cd799439014")}),
             patch("app.reporting_manager._require_reporting_manager"),
             patch("app.reporting_manager.users_collection") as users,
+            patch("app.reporting_manager._team_member_for_manager", return_value={"_id": self.user_id, "name": "Asha"}),
             patch("app.reporting_manager.attendance_collection") as attendance,
             patch("app.reporting_manager.leave_requests_collection") as requests,
             patch("app.reporting_manager.leave_types_collection") as leave_types,

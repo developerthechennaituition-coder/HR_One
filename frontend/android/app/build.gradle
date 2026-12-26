@@ -1,11 +1,5 @@
 apply plugin: 'com.android.application'
 
-// Supply the Transistorsoft v9 JWT through ~/.gradle/gradle.properties or
-// the TRANSISTORSOFT_V9_LICENSE environment variable. Never commit the key.
-def transistorsoftV9License = project.findProperty('TRANSISTORSOFT_V9_LICENSE') ?:
-        System.getenv('TRANSISTORSOFT_V9_LICENSE') ?:
-        'YOUR_TRANSISTORSOFT_V9_LICENSE_JWT'
-
 // Release signing: android/keystore.properties (never committed) holds
 //   storeFile=C:/path/to/hrms-release.jks
 //   storePassword=...
@@ -32,7 +26,6 @@ android {
         targetSdkVersion rootProject.ext.targetSdkVersion
         versionCode hrmsVersionCode
         versionName hrmsVersionName
-        manifestPlaceholders = [transistorsoftLicense: transistorsoftV9License]
         testInstrumentationRunner "androidx.test.runner.AndroidJUnitRunner"
         aaptOptions {
              // Files and dirs to omit from the packaged assets dir, modified to accommodate modern web apps.
@@ -79,12 +72,6 @@ dependencies {
     implementation "androidx.coordinatorlayout:coordinatorlayout:$androidxCoordinatorLayoutVersion"
     implementation "androidx.core:core-splashscreen:$coreSplashScreenVersion"
     implementation project(':capacitor-android')
-    // The location SDK ships EventBus as a runtime-only dependency; the WFH
-    // headless task (BackgroundGeolocationHeadlessTask) compiles against it.
-    implementation "org.greenrobot:eventbus:3.3.1"
-    // Server "wake a silent WFH phone" push (WfhWakeMessagingService). Inactive
-    // until android/app/google-services.json from the Firebase project is added.
-    implementation "com.google.firebase:firebase-messaging:24.1.0"
     testImplementation "junit:junit:$junitVersion"
     androidTestImplementation "androidx.test.ext:junit:$androidxJunitVersion"
     androidTestImplementation "androidx.test.espresso:espresso-core:$androidxEspressoCoreVersion"
@@ -102,15 +89,3 @@ try {
     logger.info("google-services.json not found, google-services plugin not applied. Push Notifications won't work")
 }
 
-
-tasks.register("verifyTransistorsoftV9License") {
-    doLast {
-        if (!transistorsoftV9License || transistorsoftV9License == 'YOUR_TRANSISTORSOFT_V9_LICENSE_JWT') {
-            throw new GradleException("Set TRANSISTORSOFT_V9_LICENSE in ~/.gradle/gradle.properties or the environment before building a release APK.")
-        }
-    }
-}
-
-tasks.matching { it.name == "preReleaseBuild" }.configureEach {
-    dependsOn tasks.named("verifyTransistorsoftV9License")
-}

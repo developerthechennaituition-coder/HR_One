@@ -54,7 +54,7 @@ npm ci
 npm run dev
 ```
 
-Vite listens on `0.0.0.0:5173` with `strictPort: true`, so it fails with an error if port `5173` is already in use instead of choosing another port. Open `http://localhost:5173` on the development machine. To open it from another device on the same network, use `http://<computer-LAN-IP>:5173` and allow the port through the firewall.
+Vite listens on `0.0.0.0:5173` with `strictPort: true`, so it fails with an error if port `5173` is already in use instead of choosing another port. Open `http://localhost:5173` on the development machine for non-camera/location development. **Do not use `http://<computer-LAN-IP>:5173` for WFH attendance on a phone:** browsers block camera and geolocation on ordinary HTTP LAN-IP origins.
 
 Start the backend before using any page that loads or saves data. By default the Vite `/api` proxy forwards to `http://127.0.0.1:8000`.
 
@@ -79,7 +79,7 @@ Restart Vite after changing environment variables. Every `VITE_*` value is embed
 
 ### HTTPS for local network testing
 
-`vite.config.js` looks for `../certs/localhost-key.pem` and `../certs/localhost.pem` (a `certs` directory next to `frontend/`). If **both** files exist, the dev server uses HTTPS; otherwise it serves HTTP. HTTPS (or `localhost`) is needed for browser camera and geolocation access, which the Work From Home (WFH) attendance pages use from other devices. The browser talks only to the Vite origin and Vite proxies `/api` to the plain-HTTP backend, which avoids mixed-content errors.
+`vite.config.js` looks for `../certs/localhost-key.pem` and `../certs/localhost.pem` (a `certs` directory next to `frontend/`). If **both** files exist, the dev server uses HTTPS; otherwise it serves HTTP. For phone testing, use a certificate trusted by the phone and containing the computer's LAN IP (or a local DNS name) in its Subject Alternative Name. A `localhost`-only certificate does not validate for a LAN IP. Install/trust the certificate on the phone, then open `https://<computer-LAN-IP>:5173`. For production, use the normal HTTPS HRMS domain with a valid certificate. Do not bypass certificate warnings. The browser talks only to the Vite origin and Vite proxies `/api` to the plain-HTTP backend, which avoids mixed-content errors.
 
 ## Available scripts
 
@@ -218,6 +218,69 @@ The deployable static files are written to `frontend/dist/`. The web server must
 
 If the API is on a different origin than the frontend, set `VITE_API_BASE_URL` **before** building and add the frontend origin to the backend `CORS_ALLOWED_ORIGINS`. Without `VITE_API_BASE_URL`, a production build calls `http://127.0.0.1:8000`, which only works when that address is reachable from the user's browser. Use HTTPS in production, because WFH camera and location access require a secure context.
 
+## WFH GPS, PWA and mobile releases
+
+The authenticated web shell mounts the WFH GPS provider. It starts after a valid WFH check-in, continues across page navigation and stops after check-out or logout. Web readings are queued in IndexedDB while offline; the backend retains verified GPS history in MongoDB. Browsers and operating systems may suspend background work, so the PWA does **not** guarantee continuous location capture while closed.
+
+### GPS API endpoints
+
+The existing attendance API remains the source of truth for WFH punches and approved locations. GPS lifecycle operations are authenticated with the normal Bearer session:
+
+| Method and path | Purpose |
+|---|---|
+| `POST /api/attendance/wfh/tracking/start` | Start/restore tracking for an active `session_id`. |
+| `POST /api/attendance/wfh/tracking/update` | Submit a verified reading; `client_event_id` makes queued uploads idempotent. |
+| `GET /api/attendance/wfh/tracking/status/{session_id}` | Get the signed-in employee's tracking status. |
+| `POST /api/attendance/wfh/tracking/stop` | Stop the signed-in employee's tracking session. |
+| `GET /api/attendance/wfh/tracking/summary?attendance_date=YYYY-MM-DD` | Read the existing employee-scoped GPS summary/history. |
+
+Coordinates, accuracy and capture timestamps are validated by the backend against the WFH session and the approved-location radius. Offline readings retain their capture time and are subject to `WFH_MAX_OFFLINE_LOCATION_AGE_SECONDS` (default 24 hours; hard maximum seven days). The `wfh_gps_tracking_points` collection has a partial unique client-event index and a 90-day TTL index; indexes are created during API startup.
+
+### PWA
+
+`npm run build` emits a versioned service worker and `precache-manifest.json`; the service worker caches the app shell and generated JavaScript/CSS assets but never caches `/api` responses. Deploy `dist/` at the site root with SPA fallback and HTTPS. Serve `/service-worker.js` with revalidation/no-cache headers so users receive updates. Offline app access does not make server data available offline; only newly captured GPS samples are queued locally.
+
+### Capacitor Android and iOS
+
+For the full Windows/Android release workflow (signed APK creation, device installation, HR Admin publication, rollback and optional Google Play distribution), see the project-root [`HRMS_Mobile_App_Release_Guide.md`](../HRMS_Mobile_App_Release_Guide.md).
+
+Set `VITE_API_BASE_URL` to the reachable HTTPS API origin before building native apps. From `frontend/`, run:
+
+```bash
+npm ci
+npm run build
+npx cap sync
+```
+
+The checked-in `android/` and `ios/` projects are already added; do not run `cap add` again unless deliberately regenerating a missing platform.
+
+Android builds require Android Studio/JDK 21 and Android SDK Build Tools. Confirm the generated app manifest contains precise/background location, location foreground-service and notification permissions required by the targeted Android version; review plugin-generated service declarations before signing. Build/sign from Android Studio or `android/` using Gradle and distribute the signed APK through the HR Admin release page.
+
+iOS builds require macOS, Xcode, an Apple Developer signing identity and provisioning profiles. In `ios/App/App/Info.plist`, provide clear `NSLocationWhenInUseUsageDescription` and `NSLocationAlwaysAndWhenInUseUsageDescription` text; enable the `location` background mode in the app target's Signing & Capabilities. Use Xcode Archive to distribute through TestFlight or the App Store. iOS and Android can defer or throttle background location; the configured reporting interval is an aim, not a platform guarantee.
+
+The app's native location, secure-storage and background-geolocation plugins are present in `package.json`, and the generated Android/iOS projects are checked in. Actual Gradle/Xcode compilation, signing, store publication and physical-device background testing still require the corresponding platform toolchains. Web builds remain independent of native code.
+
+### HR Admin release management
+
+The frontend page is exposed only to the exact `HR Admin` role, and the backend independently enforces the same restriction. Android APK uploads are streamed to a temporary file, checked for ZIP integrity, manifest package/version, size and signing certificate with Android SDK `apksigner`, then atomically published. Previous releases remain available for rollback. Download links are authenticated, short-lived, and not cached. iOS version and official distribution URL are supplied through backend environment settings rather than APK upload.
+
+Configure these on the **backend only**:
+
+| Variable | Purpose |
+|---|---|
+| `HRMS_MOBILE_RELEASE_DIR` | Controlled APK storage directory; defaults to `backend/var/mobile-releases`. |
+| `HRMS_MOBILE_APK_MAX_BYTES` | Upload limit; default 209715200 (200 MiB). |
+| `HRMS_APKSIGNER_PATH` | Android SDK Build Tools `apksigner` executable; required to publish APKs. |
+| `HRMS_ANDROID_APPLICATION_ID` | Required APK package name; default `com.hrone.hrms`. |
+| `HRMS_IOS_APP_VERSION` | Latest iOS version displayed by authenticated clients. |
+| `HRMS_IOS_APP_DISTRIBUTION_URL` | HTTPS App Store/TestFlight distribution URL. |
+| `HRMS_IOS_RELEASE_NOTES` | Current iOS release notes. |
+| `WFH_MAX_OFFLINE_LOCATION_AGE_SECONDS` | Maximum accepted age for queued GPS readings (capped at seven days). |
+
+Install backend dependencies from `backend/requirements.txt`, provision MongoDB access, Android SDK Build Tools for APK publication, the configured storage directory and HTTPS reverse-proxy limits for multipart uploads. Release metadata and expiring download grants are stored in the `mobile_app_releases` and `mobile_release_download_tokens` MongoDB collections.
+
+To roll back, HR Admin can activate any previously available release; disabling the current release automatically activates the newest remaining available release. Retain backups of APK files and MongoDB metadata together. Production deployment, native signing, store publication and physical-device background testing must be performed in the organization's release environment; they cannot be inferred from a web build.
+
 ## Troubleshooting
 
 | Symptom | What to check |
@@ -229,3 +292,7 @@ If the API is on a different origin than the frontend, set `VITE_API_BASE_URL` *
 | `.env.local` changes have no effect | Restart Vite; confirm the variable name starts with `VITE_`. |
 | Refresh or emailed link returns 404 after deployment | Configure the web server's SPA fallback to `index.html`. |
 | Redirected to the Access Denied page (`#403`) | The signed-in user's role or reporting-manager status does not allow that page. |
+
+
+## Android screen-off WFH GPS
+See `TRANSISTORSOFT_ANDROID_BACKGROUND_GPS_SETUP.md` for Transistorsoft SDK installation, license, OEM settings, and device validation steps.

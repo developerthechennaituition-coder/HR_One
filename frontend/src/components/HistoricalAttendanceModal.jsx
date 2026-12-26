@@ -2,6 +2,7 @@ import { getOrganizationTimezone } from "../services/organizationTime.js";
 import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { HRONE_API_BASE } from "../config/api.js";
 import { buildChangeRows, formatAttendanceClock, formatIST } from "../services/attendanceHistoryFormat.js";
+import WfhManualBadge from "./WfhManualBadge";
 
 const API = `${HRONE_API_BASE}/api/attendance`;
 const STATUSES = ["Present", "Half-Day Present", "Absent", "Holiday", "Leave", "Casual Leave (CL)", "Medical Leave (ML)", "Weekly Off", "Permission", "Not Applicable", "Not Marked"];
@@ -563,7 +564,7 @@ export default function HistoricalAttendanceModal({ getHeaders, onClose, onWeekl
                             <td>{display(timeValue(row.check_in_time))}</td>
                             <td>{display(timeValue(row.check_out_time))}</td>
                             <td>{row.permission_start_time && row.permission_end_time ? `${row.permission_start_time}–${row.permission_end_time}` : "—"}</td>
-                            <td>{display(row.attendance_source)}</td>
+                            <td>{display(row.attendance_source)}<WfhManualBadge summary={row.wfh_manual} className="d-block mt-1" /></td>
                             <td>{row.payroll_status || "—"}</td>
                             <td className="text-end text-nowrap">
                               <button type="button" className="btn btn-sm btn-outline-secondary me-1" onClick={() => setExpandedDate(expandedDate === row.attendance_date ? "" : row.attendance_date)}><i className="bi bi-eye me-1" />View</button>
@@ -704,7 +705,7 @@ export default function HistoricalAttendanceModal({ getHeaders, onClose, onWeekl
 
             {weeklyOffModalOpen && weeklyOffPreview && (
               <div className="modal d-block" role="dialog" aria-modal="true" aria-labelledby="weekly-off-approval-title" style={{ background: "rgba(0,0,0,.45)", zIndex: 1085 }}>
-                <div className="modal-dialog modal-dialog-centered" style={{ maxWidth: 520 }}>
+                <div className="modal-dialog modal-dialog-centered modal-dialog-scrollable" style={{ maxWidth: 520 }}>
                   <div className="modal-content">
                     <div className="modal-header py-2">
                       <h5 className="modal-title fs-6" id="weekly-off-approval-title">Generate Weekly Off</h5>

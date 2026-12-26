@@ -534,9 +534,14 @@ body {
 
 
 /* Time adjustment history panels remain usable on short mobile screens. */
-.hrms-time-adjustment-scroll { max-height: min(42vh, 360px); overflow-y: auto; overflow-x: auto; overscroll-behavior: contain; }
+.hrms-time-adjustment-scroll { max-height: min(45vh, 30rem); overflow-y: auto; overflow-x: hidden; overscroll-behavior: contain; scrollbar-gutter: stable; }
+.hrms-time-adjustment-scroll .table-responsive { overflow-x: auto; }
 .hrms-time-adjustment-scroll .table { margin-bottom: 0; }
 .hrms-time-adjustment-scroll th, .hrms-time-adjustment-scroll td { vertical-align: middle; }
+.hrms-ta-modal-backdrop { position: fixed; inset: 0; display: flex; align-items: center; justify-content: center; padding: .5rem; overflow: hidden; }
+.hrms-ta-modal { display: flex; flex-direction: column; width: min(920px, 100%); max-height: calc(100dvh - 1rem); min-width: 0; min-height: 0; overflow: hidden; }
+.hrms-ta-modal-body { flex: 1 1 auto; min-height: 0; overflow-y: auto; overscroll-behavior: contain; -webkit-overflow-scrolling: touch; }
+.hrms-ta-modal-body .table-responsive { max-width: 100%; overflow-x: auto; }
 @media (max-width: 575.98px) {
   .hrms-time-adjustment-scroll { max-height: 38vh; }
   .hrms-time-adjustment-scroll .badge { white-space: normal; text-align: left; line-height: 1.35; display: inline-block; max-width: 100%; }
@@ -544,6 +549,27 @@ body {
 /* Long approval labels wrap instead of forcing status columns off-screen. */
 .leave-status-cell, .permission-status-cell { min-width: 120px; white-space: normal; overflow-wrap: anywhere; }
 
+
+/* Scrollable Bootstrap popups whose <form> wraps .modal-body and .modal-footer:
+   the form fills the popup so the header and footer stay fixed and only the body scrolls vertically. */
+.modal-dialog-scrollable .modal-content > form:not(.modal-content) {
+  display: flex;
+  flex-direction: column;
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow: hidden;
+}
+.modal-dialog-scrollable .modal-body {
+  min-height: 0;
+  overflow-x: hidden;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  -webkit-overflow-scrolling: touch;
+}
+.modal-dialog-scrollable .modal-header,
+.modal-dialog-scrollable .modal-footer {
+  flex-shrink: 0;
+}
 
 /* Responsive custom HRMS dialogs (time adjustment and status detail windows). */
 [role="dialog"][aria-modal="true"] {

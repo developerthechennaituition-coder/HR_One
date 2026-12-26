@@ -1,6 +1,8 @@
 // Employee Documents API: identity proofs, education certificates, experience letters.
 import { HRONE_API_BASE } from "../config/api.js";
 import { authenticatedFetch } from "./authenticatedFetch.js";
+import { isNativeApp } from "./pdfFiles.js";
+import { openFileInApp } from "./nativeFiles.js";
 
 const API_URL = `${HRONE_API_BASE}/api/employee-documents`;
 
@@ -45,17 +47,23 @@ export function uploadDocument(userId, file, fields) {
   return request(userId ? `/employees/${encodeURIComponent(userId)}` : "/me", { method: "POST", body: form });
 }
 
-/** Open a document in a new tab (the file is fetched with the session token). */
+/** Open a document in a new tab, or in the mobile app's viewer (the file is fetched with the session token). */
 export async function openDocumentFile(doc) {
   // Open the tab first so the browser does not treat it as an unrequested pop-up.
-  const tab = window.open("", "_blank");
+  const native = isNativeApp();
+  const tab = native ? null : window.open("", "_blank");
   try {
     const response = await authenticatedFetch(`${API_URL}/${doc.id}/file`);
     if (!response.ok) {
       const data = await response.json().catch(() => null);
       throw new Error(data?.detail || `Could not open the document (${response.status})`);
     }
-    const url = URL.createObjectURL(await response.blob());
+    const blob = await response.blob();
+    if (native) {
+      await openFileInApp(blob, doc.file_name);
+      return;
+    }
+    const url = URL.createObjectURL(blob);
     if (tab) {
       tab.location.href = url;
     } else {

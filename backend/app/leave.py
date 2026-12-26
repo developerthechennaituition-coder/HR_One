@@ -22,6 +22,7 @@ from app.attendance import (
     CALENDAR_FORWARD_DAYS,
     COMPANY_START_TIME,
     WEEKDAY_NAMES,
+    attendance_collection,
     company_now,
     company_weekly_off_weekdays,
     employee_joining_date,
@@ -30,6 +31,7 @@ from app.attendance import (
     sync_leave_for_today,
 )
 from app.db.mongodb import db
+from app.bulk_actions import BULK_APPROVE_DEFAULT_REMARKS, BulkDecisionPayload, run_bulk
 from app.session import authenticate_token
 
 router = APIRouter(prefix="/api/leave", tags=["Leave Management"])
@@ -62,6 +64,8 @@ HR_ADMIN_ROLE = "hr admin"
 # The HOD role keeps its stored identifier "HR Manager" (permissions and
 # role_id depend on it); only the displayed label is "HOD".
 HOD_ROLE = "hr manager"
+# permission_requests rows created by the WFH late check-in flow ("Late Permission").
+WFH_LATE_PERMISSION_REQUEST_TYPE = "wfh_late_check_in"
 PENDING_STATUSES = ("pending", "pending_hr_admin")
 # Approval stage -> (assignment field on the user, required approver role, label).
 APPROVAL_STAGES: dict[str, tuple[str, str | None, str]] = {
@@ -519,12 +523,68 @@ def _resolve_stage_approver(user: dict[str, Any], stage: str, duration: str, sta
     return approver
 
 
+def _resolve_chain_with_line_manager_fallback(
+    user: dict[str, Any], stages: list[str], duration: str, status_code: int = 400,
+    hr_admin_fallback: bool = False,
+) -> list[dict[str, str]]:
+    """Resolve an approval chain, substituting HOD when the line manager is absent/inactive.
+
+    Existing later stages are preserved; HOD is added only when it is the fallback
+    authority for an otherwise two-stage chain. Duplicate approvers are omitted.
+    With ``hr_admin_fallback`` a missing/inactive HOD is in turn replaced by the
+    employee's assigned HR Admin, so the request goes on to the next approver
+    instead of being held (every workflow on this hierarchy: Leave, Permission,
+    WFH Late Permission, Weekly Off and Time Adjustment).
+    """
+    resolved: list[dict[str, str]] = []
+    effective_stages = list(stages)
+    if "line_manager" in effective_stages:
+        try:
+            line_manager = _resolve_stage_approver(user, "line_manager", duration, status_code=status_code)
+            line_manager_id = str(line_manager["_id"])
+        except HTTPException:
+            line_manager = None
+            line_manager_id = ""
+        reporting_id = _get_reporting_manager_id(user)
+        if line_manager and str(line_manager.get("_id")) == str(reporting_id or ""):
+            line_manager = None
+        if not line_manager:
+            effective_stages.remove("line_manager")
+            if "hod" not in effective_stages:
+                insert_at = effective_stages.index("reporting_manager") + 1 if "reporting_manager" in effective_stages else 0
+                effective_stages.insert(insert_at, "hod")
+    for stage in effective_stages:
+        if stage == "line_manager" and line_manager:
+            approver = line_manager
+        else:
+            try:
+                approver = _resolve_stage_approver(user, stage, duration, status_code=status_code)
+            except HTTPException as exc:
+                if not (hr_admin_fallback and stage == "hod"):
+                    raise
+                if "hr_admin" in effective_stages:
+                    continue  # No HOD: HR Admin is already the next approver.
+                try:
+                    approver = _resolve_stage_approver(user, "hr_admin", duration, status_code=status_code)
+                except HTTPException as hr_exc:
+                    raise HTTPException(status_code=status_code, detail=f"{exc.detail} {hr_exc.detail}") from hr_exc
+                stage = "hr_admin"
+        approver_id = str(approver["_id"])
+        if any(item["approver_id"] == approver_id for item in resolved):
+            continue
+        resolved.append({
+            "stage": stage, "approver_id": approver_id,
+            "approver_name": approver.get("name", ""),
+            "approver_employee_id": approver.get("employee_id", ""),
+        })
+    return resolved
+
+
 def resolve_leave_approval_chain(user: dict[str, Any], days: float) -> list[dict[str, str]]:
-    chain = []
-    for stage in _required_approval_stages(_applicant_category(user), days):
-        approver = _resolve_stage_approver(user, stage, f"{days:g} day(s) of leave")
-        chain.append({"stage": stage, "approver_id": str(approver["_id"]), "approver_name": approver.get("name", ""), "approver_employee_id": approver.get("employee_id", "")})
-    return chain
+    return _resolve_chain_with_line_manager_fallback(
+        user, _required_approval_stages(_applicant_category(user), days),
+        f"{days:g} day(s) of leave", hr_admin_fallback=True,
+    )
 
 
 def resolve_leave_approver(user: dict[str, Any], days: float) -> tuple[str, dict[str, Any]]:
@@ -534,11 +594,18 @@ def resolve_leave_approver(user: dict[str, Any], days: float) -> tuple[str, dict
 
 
 def resolve_permission_approval_chain(user: dict[str, Any]) -> list[dict[str, str]]:
-    chain = []
-    for stage in ("reporting_manager", "line_manager"):
-        approver = _resolve_stage_approver(user, stage, "permission requests", status_code=422)
-        chain.append({"stage": stage, "approver_id": str(approver["_id"]), "approver_name": approver.get("name", ""), "approver_employee_id": approver.get("employee_id", "")})
-    return chain
+    return _resolve_chain_with_line_manager_fallback(
+        user, ["reporting_manager", "line_manager"], "permission requests", status_code=422,
+        hr_admin_fallback=True,
+    )
+
+
+def resolve_wfh_late_check_in_approval_chain(user: dict[str, Any]) -> list[dict[str, str]]:
+    """WFH late check-in has exactly one final approver after the reporting manager."""
+    return _resolve_chain_with_line_manager_fallback(
+        user, ["reporting_manager", "line_manager"], "WFH late check-in permission", status_code=422,
+        hr_admin_fallback=True,
+    )
 
 
 def resolve_permission_approver(user: dict[str, Any]) -> tuple[str, dict[str, Any]]:
@@ -569,8 +636,14 @@ def _reroute_pending_request(record: dict[str, Any]) -> str:
         if not employee:
             raise HTTPException(status_code=400, detail="The applicant account is missing.")
         chain = resolve_leave_approval_chain(employee, float(record.get("days", 0)))
-        current = next((step for step in chain if step.get("stage") == record.get("approval_stage")), None)
-        selected = current or chain[0]
+        # Keep the request at its place in the chain (a replaced Line Manager /
+        # HOD stage moves on to the next approver, not back to the first).
+        selected = rerouted_approval_step(chain, record.get("approval_stage"))
+        chain, _ = merge_rerouted_chain(
+            record.get("approval_chain") or [],
+            current_step_index(record.get("approval_chain") or [], record.get("approval_stage"), record.get("approver_id")),
+            chain, selected,
+        )
         stage = selected["stage"]
         approver = users_collection.find_one({"_id": ObjectId(selected["approver_id"]), "is_active": True})
         if not approver:
@@ -586,8 +659,15 @@ def _reroute_pending_request(record: dict[str, Any]) -> str:
         return "unassigned"
     approver_id = str(approver["_id"])
     if record.get("approver_id") == approver_id and record.get("approval_stage") == stage and record.get("status") == "pending":
+        # Same approver now, but later steps may have changed: approval
+        # forwards along the stored chain, so keep it current.
+        changes: dict[str, Any] = {}
+        if _chain_key(record.get("approval_chain")) != _chain_key(chain):
+            changes["$set"] = {"approval_chain": chain, "updated_at": now}
         if record.get("routing_problem"):
-            leave_requests_collection.update_one(match, {"$unset": {"routing_problem": ""}})
+            changes["$unset"] = {"routing_problem": ""}
+        if changes:
+            leave_requests_collection.update_one(match, changes)
         return "unchanged"
     result = leave_requests_collection.update_one(match, {
         "$set": {"status": "pending", "approval_stage": stage, "approver_id": approver_id, "approval_chain": chain, "updated_at": now},
@@ -624,7 +704,309 @@ def reroute_pending_leave_requests(user_ids: list[str] | set[str]) -> int:
         "$or": [{"user_id": {"$in": ids}}, {"approver_id": {"$in": ids}}],
     })):
         changed += _reroute_pending_request(record) == "reassigned"
+    # Permission, WFH Late Permission and Weekly Off follow the same hierarchy,
+    # so every assignment change that re-routes Leave re-routes them too.
+    _reroute_related_pending_approvals(ids)
     return changed
+
+
+STAGE_ORDER = ("reporting_manager", "line_manager", "hod", "hr_admin")
+
+
+def rerouted_approval_step(chain: list[dict[str, Any]], current_stage: str | None) -> dict[str, Any]:
+    """Where a pending request belongs in its re-resolved approval chain.
+
+    The request keeps its current stage when that stage still exists. A request
+    already past the first stage stays at the final step, so a Line Manager
+    stage becomes the HOD fallback (and vice versa) and an approval already
+    given is never asked for again.
+    """
+    same_stage = next((step for step in chain if step.get("stage") == current_stage), None)
+    if same_stage:
+        return same_stage
+    if not current_stage or current_stage == chain[0].get("stage"):
+        return chain[0]
+    # The stage was replaced (Line Manager -> HOD -> HR Admin): move to the
+    # first later stage of the new chain, never back to an earlier one.
+    order = {stage: index for index, stage in enumerate(STAGE_ORDER)}
+    current_rank = order.get(current_stage, len(STAGE_ORDER))
+    later = next((step for step in chain[1:] if order.get(step.get("stage"), len(STAGE_ORDER)) >= current_rank), None)
+    return later or chain[-1]
+
+
+def current_step_index(chain: list[dict[str, Any]], stage: str | None, approver_id: Any) -> int:
+    """Position of a request's current step in its stored chain (0 when unknown)."""
+    approver_id = str(approver_id or "")
+    exact = next((index for index, step in enumerate(chain)
+                  if step.get("stage") == stage and str(step.get("approver_id") or step.get("user_id") or "") == approver_id), -1)
+    if exact >= 0:
+        return exact
+    return next((index for index, step in enumerate(chain) if step.get("stage") == stage), 0)
+
+
+def merge_rerouted_chain(
+    old_chain: list[dict[str, Any]], current_index: int, new_chain: list[dict[str, Any]],
+    new_step: dict[str, Any], id_key: str = "approver_id",
+) -> tuple[list[dict[str, Any]], int]:
+    """Completed steps stay exactly as they were; the rest follows the current hierarchy.
+
+    Re-routing must not rewrite who already approved (the audit trail and the
+    "current stage" shown to users are derived from the chain). Later steps
+    never ask someone who already approved this request again. Returns the
+    merged chain and the index of the current step in it.
+    """
+    done = list(old_chain[:max(0, min(current_index, len(old_chain)))])
+    remaining = new_chain[new_chain.index(new_step):]
+    done_ids = {str(step.get(id_key) or "") for step in done}
+    later = [step for step in remaining[1:] if str(step.get(id_key) or "") not in done_ids]
+    return done + [remaining[0]] + later, len(done)
+
+
+def _chain_key(chain: list[dict[str, Any]]) -> list[tuple[str, str]]:
+    return [(str(step.get("stage")), str(step.get("approver_id"))) for step in chain or []]
+
+
+def _reroute_pending_permission(record: dict[str, Any]) -> str:
+    """Recalculate the approver of one pending Permission / WFH Late Permission request."""
+    request_id = str(record["_id"])
+    is_late = record.get("request_type") == WFH_LATE_PERMISSION_REQUEST_TYPE
+    employee_id = str(record.get("user_id", ""))
+    employee = users_collection.find_one({"_id": ObjectId(employee_id)}) if ObjectId.is_valid(employee_id) else None
+    now = datetime.now(timezone.utc)
+    match = {"_id": record["_id"], "status": "pending", "approver_id": record.get("approver_id")}
+    try:
+        if not employee:
+            raise HTTPException(status_code=422, detail="The applicant account is missing.")
+        resolver = resolve_wfh_late_check_in_approval_chain if is_late else resolve_permission_approval_chain
+        chain = resolver(employee)
+        step = rerouted_approval_step(chain, record.get("approval_stage") or "reporting_manager")
+        chain, _ = merge_rerouted_chain(
+            record.get("approval_chain") or [],
+            current_step_index(record.get("approval_chain") or [], record.get("approval_stage") or "reporting_manager",
+                               record.get("approver_id")),
+            chain, step,
+        )
+        stage = step["stage"]
+        approver = users_collection.find_one({"_id": ObjectId(step["approver_id"]), "is_active": True})
+        if not approver:
+            raise HTTPException(status_code=422, detail=f"The assigned {APPROVAL_STAGES[stage][2]} is inactive.")
+    except HTTPException as exc:
+        # Never auto-approve, reject or hand the request to an arbitrary user.
+        if record.get("approver_id") or record.get("routing_problem") != exc.detail:
+            permission_requests_collection.update_one(match, {
+                "$set": {"approver_id": None, "routing_problem": exc.detail, "updated_at": now},
+                "$push": {"approval_history": _history_entry("unassigned", None, None, now, reason=exc.detail)},
+            })
+            logger.warning("Permission request %s has no valid approver: %s", request_id, exc.detail)
+        return "unassigned"
+    approver_id = str(approver["_id"])
+    if record.get("approver_id") == approver_id and record.get("approval_stage") == stage:
+        # Same approver now; later steps of the chain may still have changed.
+        changes: dict[str, Any] = {}
+        if _chain_key(record.get("approval_chain")) != _chain_key(chain):
+            changes["$set"] = {"approval_chain": chain, "updated_at": now}
+        if record.get("routing_problem"):
+            changes["$unset"] = {"routing_problem": ""}
+        if changes:
+            permission_requests_collection.update_one(match, changes)
+        return "unchanged"
+    result = permission_requests_collection.update_one(match, {
+        "$set": {"approval_stage": stage, "approver_id": approver_id, "approval_chain": chain, "updated_at": now},
+        "$unset": {"routing_problem": ""},
+        "$push": {"approval_history": _history_entry(
+            "reassigned" if record.get("approver_id") else "assigned", stage, approver, now,
+            previous_approver_id=record.get("approver_id"),
+        )},
+    })
+    if not result.matched_count:
+        return "conflict"
+    if record.get("approver_id") == approver_id:
+        return "reassigned"  # Only the stored stage was normalised; already notified.
+    label = "WFH Late Permission" if is_late else "Permission"
+    _safe_notify(
+        _permission_notify, approver_id, f"{label} Request Assigned for Approval",
+        f"{employee.get('name', 'Employee')}'s {label} request for {record.get('permission_date')} "
+        f"({record.get('start_time')}–{record.get('end_time')}) is now assigned to you for "
+        f"{APPROVAL_STAGES[stage][2]} approval.",
+        request_id,
+    )
+    return "reassigned"
+
+
+def reroute_pending_permission_requests(user_ids: list[str] | set[str]) -> int:
+    """Re-evaluate pending Permission / WFH Late Permission requests affected by these users.
+
+    Covers requests of these applicants, requests assigned to them (including
+    legacy WFH requests that stored only the reporting manager) and every
+    request still waiting for a valid approver.
+    """
+    ids = sorted({str(value) for value in user_ids if value})
+    if not ids:
+        return 0
+    changed = 0
+    for record in list(permission_requests_collection.find({
+        "status": "pending",
+        "request_type": {"$in": [None, WFH_LATE_PERMISSION_REQUEST_TYPE]},
+        "$or": [
+            {"user_id": {"$in": ids}},
+            {"approver_id": {"$in": ids}},
+            {"approver_id": {"$exists": False}, "reporting_manager_id": {"$in": ids}},
+            {"routing_problem": {"$exists": True}},
+        ],
+    })):
+        changed += _reroute_pending_permission(record) == "reassigned"
+    return changed
+
+
+def _active_user_doc(user_id: Any) -> dict[str, Any] | None:
+    value = str(user_id or "")
+    return users_collection.find_one({"_id": ObjectId(value), "is_active": True}) if ObjectId.is_valid(value) else None
+
+
+def cancellation_replacement(
+    applicant: dict[str, Any], stage: str, hr_admin_fallback: bool = False,
+) -> tuple[str, dict[str, Any]]:
+    """Current holder of a stage whose original cancellation approver is gone.
+
+    A missing Line Manager falls back to the HOD, as when the cancellation is
+    first requested; with ``hr_admin_fallback`` a missing HOD falls back to the
+    assigned HR Admin. Raises HTTPException when nobody valid holds the stage.
+    """
+    fallbacks = {"line_manager": "hod", "hod": "hr_admin" if hr_admin_fallback else None}
+    while True:
+        try:
+            return stage, _resolve_stage_approver(applicant, stage, "cancellation approval", status_code=409)
+        except HTTPException:
+            next_stage = fallbacks.get(stage)
+            if not next_stage:
+                raise
+            stage = next_stage
+
+
+def _reroute_pending_cancellation(collection: Any, record: dict[str, Any], kind: str, notify: Any) -> str:
+    """Re-route one pending Leave / Permission cancellation whose approvers left.
+
+    The original approvers keep the cancellation decision while they are
+    active. Only steps whose approver is no longer active (deactivated or
+    deleted) are given to the current holder of that stage; steps already
+    decided are kept as they are.
+    """
+    cancellation = record.get("cancellation") or {}
+    chain = list(cancellation.get("approval_chain") or record.get("approval_chain") or [])
+    if not chain:
+        chain = [{"stage": cancellation.get("approval_stage") or "reporting_manager", "approver_id": cancellation.get("approver_id")}]
+    stage = cancellation.get("approval_stage")
+    current_id = str(cancellation.get("approver_id") or "")
+    current_index = next((index for index, step in enumerate(chain)
+                          if step.get("stage") == stage and str(step.get("approver_id") or "") == current_id), -1)
+    if current_index < 0:
+        current_index = next((index for index, step in enumerate(chain) if step.get("stage") == stage), 0)
+    done, remaining = chain[:current_index], chain[current_index:]
+    if not cancellation.get("routing_problem") and all(_active_user_doc(step.get("approver_id")) for step in remaining):
+        return "unchanged"
+    applicant_id = str(record.get("user_id") or "")
+    applicant = _active_user_doc(applicant_id) or (
+        users_collection.find_one({"_id": ObjectId(applicant_id)}) if ObjectId.is_valid(applicant_id) else None
+    )
+    now = datetime.now(timezone.utc)
+    match = {"_id": record["_id"], "status": "approved", "cancellation.status": "pending",
+             "cancellation.approver_id": cancellation.get("approver_id")}
+    try:
+        if not applicant:
+            raise HTTPException(status_code=409, detail="The applicant account is missing.")
+        used = {applicant_id} | {str(step.get("approver_id") or "") for step in done}
+        rebuilt: list[dict[str, Any]] = []
+        for step in remaining:
+            active = _active_user_doc(step.get("approver_id"))
+            step_stage, approver = (step.get("stage"), active) if active else cancellation_replacement(
+                applicant, step.get("stage"), hr_admin_fallback=True,
+            )
+            approver_id = str(approver["_id"])
+            if approver_id in used:
+                continue  # Never ask the same person twice in one cancellation.
+            used.add(approver_id)
+            rebuilt.append({**step, "stage": step_stage, "approver_id": approver_id,
+                            "approver_name": approver.get("name", ""),
+                            "approver_employee_id": approver.get("employee_id", "")})
+        if not rebuilt:
+            raise HTTPException(status_code=409, detail="No active approver remains for this cancellation.")
+    except HTTPException as exc:
+        # Never decide the cancellation or hand it to an arbitrary user.
+        if cancellation.get("approver_id") or cancellation.get("routing_problem") != exc.detail:
+            collection.update_one(match, {
+                "$set": {"cancellation.approver_id": None, "cancellation.approver_name": None,
+                         "cancellation.routing_problem": exc.detail, "updated_at": now},
+                "$push": {"cancellation.approval_history": _history_entry("unassigned", stage, None, now, reason=exc.detail)},
+            })
+            logger.warning("%s cancellation %s has no valid approver: %s", kind, record["_id"], exc.detail)
+        return "unassigned"
+    first = rebuilt[0]
+    new_approver = _active_user_doc(first["approver_id"])
+    result = collection.update_one(match, {
+        "$set": {"cancellation.approval_chain": done + rebuilt, "cancellation.approver_id": first["approver_id"],
+                 "cancellation.approver_name": first["approver_name"], "cancellation.approval_stage": first["stage"],
+                 "cancellation.updated_at": now, "updated_at": now},
+        "$unset": {"cancellation.routing_problem": ""},
+        "$push": {"cancellation.approval_history": _history_entry(
+            "reassigned", first["stage"], new_approver, now, previous_approver_id=cancellation.get("approver_id"),
+        )},
+    })
+    if not result.matched_count:
+        return "conflict"
+    if first["approver_id"] != current_id:
+        name = (applicant or {}).get("name") or "Employee"
+        _safe_notify(notify, first["approver_id"], f"{kind} Cancellation Assigned for Approval",
+                     f"{name}'s {kind} cancellation request is now assigned to you for "
+                     f"{APPROVAL_STAGES.get(first['stage'], (None, None, 'cancellation'))[2]} approval because "
+                     "the original approver is no longer available.",
+                     str(record["_id"]))
+    return "reassigned"
+
+
+def reroute_pending_cancellations(user_ids: list[str] | set[str]) -> int:
+    """Re-route pending Leave and Permission cancellations affected by these users."""
+    ids = sorted({str(value) for value in user_ids if value})
+    if not ids:
+        return 0
+    query = {
+        "status": "approved", "cancellation.status": "pending",
+        "$or": [
+            {"user_id": {"$in": ids}},
+            {"cancellation.approver_id": {"$in": ids}},
+            {"cancellation.approval_chain.approver_id": {"$in": ids}},
+            {"cancellation.routing_problem": {"$exists": True}},
+        ],
+    }
+    changed = 0
+    for collection, kind, notify in (
+        (leave_requests_collection, "Leave", lambda recipient, title, message, request_id: _notify(recipient, title, message, request_id=request_id)),
+        (permission_requests_collection, "Permission", _permission_notify),
+    ):
+        for record in list(collection.find(query)):
+            changed += _reroute_pending_cancellation(collection, record, kind, notify) == "reassigned"
+    return changed
+
+
+def _reroute_related_pending_approvals(ids: list[str]) -> None:
+    # Imported lazily: both modules import this one.
+    from app.time_adjustments import reroute_pending_time_adjustment_cancellations, reroute_pending_time_adjustments
+    from app.weekly_off_selection import reroute_pending_weekly_off_cancellations, reroute_pending_weekly_off_requests
+    from app.wfh_manual_attendance import reroute_pending_manual_requests
+
+    for name, reroute in (
+        ("permission", reroute_pending_permission_requests),
+        ("weekly off", reroute_pending_weekly_off_requests),
+        ("leave / permission cancellation", reroute_pending_cancellations),
+        ("weekly off cancellation", reroute_pending_weekly_off_cancellations),
+        ("time adjustment", reroute_pending_time_adjustments),
+        ("time adjustment cancellation", reroute_pending_time_adjustment_cancellations),
+        ("WFH manual attendance", reroute_pending_manual_requests),
+    ):
+        try:
+            reroute(ids)
+        except Exception:
+            # A re-routing failure must not block the assignment change itself.
+            logger.exception("Unable to re-route pending %s requests for %s", name, ids)
 
 
 def _reconcile_pending_leave_routing() -> None:
@@ -765,7 +1147,8 @@ def _monthly_leave_usage(
         requested_status = "Casual Leave" if leave_code == "CL" else "Medical Leave"
         for request in db["attendance_requests"].find(query, {"dates": 1}):
             pending += sum(
-                1.0 for item in request.get("dates", [])
+                (0.5 if item.get("requested_leave_day_part") in {"first_half", "second_half"} else 1.0)
+                for item in request.get("dates", [])
                 if str(item.get("attendance_date", "")).startswith(start.strftime("%Y-%m"))
                 and item.get("requested_status") == requested_status
             )
@@ -844,8 +1227,41 @@ def _holiday_names(user: dict[str, Any], start: date, end: date) -> dict[date, s
         day: str(holiday.get("holiday_name") or "Holiday")
         for day, holiday in published_religion_holidays(user, start, end).items()
     }
-    for day in _assigned_holiday_dates(user, start, end):
-        result.setdefault(day, "Holiday")
+    names = _assigned_holiday_names(user, start, end)
+    for day, name in names.items():
+        result.setdefault(day, name)
+    return result
+
+
+def _assigned_holiday_names(user: dict[str, Any], start: date, end: date) -> dict[date, str]:
+    employee_id = _employee_id_for_user(user)
+    if not employee_id:
+        return {}
+    assignment = employee_holiday_calendars_collection.find_one(
+        {"employee_id": employee_id, "is_active": True}
+    )
+    if not assignment:
+        return {}
+    company_policy = _company_policy()
+    employee_details = employee_details_collection.find_one(
+        {"user_id": str(user["_id"])},
+        {"religion": 1},
+    )
+    employee_religion = str((employee_details or {}).get("religion", "")).strip().casefold()
+    result: dict[date, str] = {}
+    for record in holidays_collection.find({"calendar_id": assignment.get("calendar_id"), "is_active": True}):
+        applicable_religion = str(record.get("applicable_religion") or "").strip().casefold()
+        if applicable_religion and (
+            not company_policy.get("religion_holidays_enabled")
+            or not employee_religion
+            or applicable_religion != employee_religion
+        ):
+            continue
+        value = record.get("holiday_date")
+        if isinstance(value, datetime):
+            value = value.date()
+        if isinstance(value, date) and start <= value <= end:
+            result[value] = str(record.get("holiday_name") or "Holiday")
     return result
 
 
@@ -892,6 +1308,45 @@ def _working_dates(user: dict[str, Any], start: date, end: date) -> list[date]:
             result.append(current)
         current += timedelta(days=1)
     return result
+
+
+def _weekly_off_conflicts(user_id: str, start: date, end: date) -> dict[str, str]:
+    """Selected or approved Weekly Off dates that conflict with a leave range."""
+    records: dict[str, str] = {}
+    for attendance in attendance_collection.find({
+        "user_id": user_id,
+        "attendance_date": {"$gte": start.isoformat(), "$lte": end.isoformat()},
+        "status": "Weekly Off",
+    }, {"attendance_date": 1}):
+        iso = str(attendance.get("attendance_date") or "")[:10]
+        if iso:
+            records[iso] = "approved"
+    for request in db["attendance_requests"].find({
+        "user_id": user_id,
+        "request_type": "weekly_off_selection",
+        "status": {"$nin": ["rejected", "cancelled"]},
+    }, {"attendance_dates": 1, "dates.attendance_date": 1, "status": 1}):
+        values = request.get("attendance_dates") or [
+            item.get("attendance_date") for item in request.get("dates", [])
+        ]
+        selection_status = "approved" if request.get("status") == "approved" else "selected"
+        for value in values:
+            iso = str(value or "")[:10]
+            try:
+                selected = date.fromisoformat(iso)
+            except ValueError:
+                continue
+            if start <= selected <= end:
+                records[iso] = selection_status
+    return records
+
+
+def _weekly_off_conflict_message(conflicts: dict[str, str]) -> str:
+    labels = ", ".join(
+        f"{iso} ({'approved' if status == 'approved' else 'selected/pending'})"
+        for iso, status in sorted(conflicts.items())
+    )
+    return f"Leave cannot be requested on a selected or approved Weekly Off date: {labels}."
 
 
 def _overlap_exists(
@@ -1360,6 +1815,7 @@ def _notify(
 def startup_leave_module():
     ensure_leave_indexes()
     _reconcile_pending_leave_routing()
+    _reconcile_permission_cancellation_approvers()
 
 
 @router.get("/types")
@@ -1418,6 +1874,12 @@ def leave_approval_preview(
         _validate_leave_window(from_date, to_date)
     except HTTPException as exc:
         return {"days": 0, "approval_stage": None, "approval_level": None, "approver_name": None, "problem": exc.detail}
+    weekly_off_conflicts = _weekly_off_conflicts(str(user["_id"]), from_date, to_date)
+    if weekly_off_conflicts:
+        return {
+            "days": 0, "approval_stage": None, "approval_level": None,
+            "approver_name": None, "problem": _weekly_off_conflict_message(weekly_off_conflicts),
+        }
     working_dates = _working_dates(user, from_date, to_date)
     days = float(len(working_dates)) if day_part == "full_day" else (0.5 if working_dates else 0.0)
     if not days:
@@ -1441,6 +1903,9 @@ def apply_leave(payload: LeaveApplicationCreate, authorization: str | None = Hea
     user = _current_user(authorization)
     leave_type = _get_leave_type(payload.leave_type_id)
     _validate_leave_window(payload.from_date, payload.to_date)
+    weekly_off_conflicts = _weekly_off_conflicts(str(user["_id"]), payload.from_date, payload.to_date)
+    if weekly_off_conflicts:
+        raise HTTPException(status_code=409, detail=_weekly_off_conflict_message(weekly_off_conflicts))
     if payload.day_part != "full_day":
         if not leave_type.get("allow_half_day", True):
             raise HTTPException(status_code=400, detail="Half-day leave is not allowed for this leave type")
@@ -1907,6 +2372,14 @@ def approve_leave(request_id: str, payload: LeaveDecisionPayload, authorization:
         raise HTTPException(status_code=404, detail="Leave request not found")
     _assert_assigned_approver(record, approver, "approved")
 
+    weekly_off_conflicts = _weekly_off_conflicts(
+        str(record["user_id"]),
+        date.fromisoformat(record["from_date"]),
+        date.fromisoformat(record["to_date"]),
+    )
+    if weekly_off_conflicts:
+        raise HTTPException(status_code=409, detail=_weekly_off_conflict_message(weekly_off_conflicts))
+
     if _overlap_exists(
         record["user_id"],
         date.fromisoformat(record["from_date"]),
@@ -1930,8 +2403,8 @@ def approve_leave(request_id: str, payload: LeaveDecisionPayload, authorization:
         )
         if not changed.matched_count:
             raise HTTPException(status_code=409, detail="Leave request was already processed")
-        _safe_notify(next_step["approver_id"], f"{APPROVAL_STAGES[next_step['stage']][2]} Approval Required", f"{record.get('employee_name') or 'Employee'}'s {days:g} day(s) leave request is forwarded to you for {APPROVAL_STAGES[next_step['stage']][2]} approval.", request_id=request_id)
-        _safe_notify(record["user_id"], "Leave Request Approval Progress", f"Your {days:g} day(s) leave request was approved by {approver.get('name', 'the approver')} and forwarded to {next_step.get('approver_name') or APPROVAL_STAGES[next_step['stage']][2]} for the next review.", request_id=request_id)
+        _safe_notify(_notify, next_step["approver_id"], f"{APPROVAL_STAGES[next_step['stage']][2]} Approval Required", f"{record.get('employee_name') or 'Employee'}'s {days:g} day(s) leave request is forwarded to you for {APPROVAL_STAGES[next_step['stage']][2]} approval.", request_id=request_id)
+        _safe_notify(_notify, record["user_id"], "Leave Request Approval Progress", f"Your {days:g} day(s) leave request was approved by {approver.get('name', 'the approver')} and forwarded to {next_step.get('approver_name') or APPROVAL_STAGES[next_step['stage']][2]} for the next review.", request_id=request_id)
         forwarded = leave_requests_collection.find_one({"_id": object_id})
         _audit(approver, "LEAVE_FORWARDED", request_id, {"next_stage": next_step["stage"], "next_approver_id": next_step["approver_id"]})
         return _request_response(forwarded, approver)
@@ -2005,10 +2478,10 @@ def reject_leave(request_id: str, payload: LeaveDecisionPayload, authorization: 
         if not updated.matched_count:
             raise HTTPException(status_code=409, detail="Leave request was already processed")
         final_label = APPROVAL_STAGES[final_step["stage"]][2]
-        _safe_notify(final_step["approver_id"], "Leave Request Escalated for Final Decision",
+        _safe_notify(_notify, final_step["approver_id"], "Leave Request Escalated for Final Decision",
                      f"{record.get('employee_name') or 'Employee'}'s {float(record.get('days', 0)):g} day(s) leave request was not supported by {approver.get('name', APPROVAL_STAGES[stage][2])}. It has been forwarded to you for the final decision. Remarks: {payload.remarks or 'Not provided'}.",
                      request_id=request_id)
-        _safe_notify(record["user_id"], "Leave Request Escalated for Final Decision",
+        _safe_notify(_notify, record["user_id"], "Leave Request Escalated for Final Decision",
                      f"Your leave request was not supported by {approver.get('name', APPROVAL_STAGES[stage][2])} and has been forwarded to {final_step.get('approver_name') or final_label} for the final decision. Your leave balance and attendance have not been changed. Remarks: {payload.remarks or 'Not provided'}.",
                      request_id=request_id)
         _audit(approver, "LEAVE_REJECTION_FORWARDED", request_id, {"stage": stage, "final_approver_id": final_step["approver_id"]})
@@ -2065,15 +2538,23 @@ def cancel_leave(
         chain = record.get("approval_chain") or []
         first_id = str(chain[0].get("approver_id")) if chain else str(record.get("approved_by") or "")
         approver = users_collection.find_one({"_id": ObjectId(first_id), "is_active": True}) if ObjectId.is_valid(first_id) else None
-        if not approver:
+        if not approver and not chain:
+            # Legacy leave without a chain: there is no stage to re-derive.
             raise HTTPException(status_code=409, detail="The leave approval chain is no longer available. Please contact HR Admin.")
-        _cancellation_request(leave_requests_collection, record, approver, payload.reason if payload else None, now)
+        # Approvers who have left are replaced inside _cancellation_request
+        # (Line Manager -> HOD -> HR Admin); it refuses only when nobody is left.
+        _cancellation_request(leave_requests_collection, record, approver or {"_id": first_id, "name": ""},
+                              payload.reason if payload else None, now)
+        saved = (leave_requests_collection.find_one({"_id": object_id}) or {}).get("cancellation") or {}
+        chain = saved.get("approval_chain") or chain
+        first_id = str(saved.get("approver_id") or first_id)
         sequence = " → ".join(step.get("approver_name") or APPROVAL_STAGES.get(step.get("stage"), (None, None, "Approver"))[2] for step in chain)
         notified_results = []
+        # Notify the people who will actually decide, not the original chain.
         for step in chain or [{"approver_id": first_id, "stage": "reporting_manager"}]:
             notified_results.append(_safe_notify(
                 _notify, str(step["approver_id"]), "Leave Cancellation Requested",
-                f"{user.get('name', 'Employee')} requested cancellation of the approved {float(record['days']):g} day(s) leave from {record['from_date']}. Cancellation approval sequence: {sequence or approver.get('name', 'Approver')}. "
+                f"{user.get('name', 'Employee')} requested cancellation of the approved {float(record['days']):g} day(s) leave from {record['from_date']}. Cancellation approval sequence: {sequence or 'Approver'}. "
                 + ("You are the current approver." if str(step["approver_id"]) == first_id else "You will receive a follow-up notification when the request reaches your approval stage."),
                 request_id=request_id,
             ))
@@ -2379,13 +2860,127 @@ class PermissionApplicationCreate(BaseModel):
             raise HTTPException(status_code=422, detail="End time must be later than start time on the selected date.")
 
 
+def _permission_eligibility(
+    user: dict[str, Any], permission_date: date, start_time: str, end_time: str,
+    validate_window: bool = True,
+) -> dict[str, Any]:
+    try:
+        datetime.strptime(start_time, "%H:%M")
+        datetime.strptime(end_time, "%H:%M")
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail="Permission times must use 24-hour HH:MM format.") from exc
+    if end_time <= start_time:
+        raise HTTPException(status_code=422, detail="End time must be later than start time on the selected date.")
+    if validate_window:
+        today = company_now().date()
+        if permission_date < today:
+            raise HTTPException(status_code=422, detail="Permission cannot be applied for a past date.")
+        if permission_date > today + timedelta(days=PERMISSION_FORWARD_DAYS):
+            raise HTTPException(
+                status_code=422,
+                detail=f"Permission can be applied only from today to {(today + timedelta(days=PERMISSION_FORWARD_DAYS)).isoformat()} (the next {PERMISSION_FORWARD_DAYS} days).",
+            )
+    if permission_date.weekday() in company_weekly_off_weekdays():
+        raise HTTPException(status_code=422, detail="Permission cannot be requested on a Weekly Off date.")
+    conflicts = _weekly_off_conflicts(str(user["_id"]), permission_date, permission_date)
+    if conflicts:
+        raise HTTPException(status_code=422, detail="Permission cannot be requested on a selected or approved Weekly Off date.")
+
+    from app import attendance_requests as attendance_request_logic
+    calendar = attendance_request_logic._build_calendar(user, permission_date.year, permission_date.month)
+    day = next(
+        (item for item in calendar["days"] if item.get("attendance_date") == permission_date.isoformat()),
+        None,
+    )
+    if not day:
+        raise HTTPException(status_code=422, detail="Attendance status is unavailable for the selected permission date.")
+    if day.get("is_holiday") or day.get("status") == "Holiday":
+        raise HTTPException(status_code=422, detail="Permission cannot be requested on a Holiday.")
+
+    approved_leaves = attendance_request_logic._approved_leaves_for_date(
+        permission_date.isoformat(), str(user["_id"]),
+    )
+    if any(str(item.get("day_part") or "full_day").casefold() == "full_day" for item in approved_leaves):
+        raise HTTPException(status_code=422, detail="Permission cannot be requested on an approved Leave date.")
+
+    half_side = None
+    half_leave = next(
+        (
+            item for item in approved_leaves
+            if str(item.get("day_part") or "").casefold() in {"first_half", "second_half"}
+        ),
+        None,
+    )
+    if half_leave:
+        half_side = "second" if half_leave.get("day_part") == "first_half" else "first"
+        attendance_status = "Half-Day Present"
+    else:
+        attendance_status = str(day.get("status") or "")
+        if attendance_status == "Half-Day Present":
+            present_side = day.get("half_day_present_side")
+            if present_side not in {"first", "second"}:
+                raise HTTPException(status_code=422, detail="The remaining working half could not be determined for this Half-Day Present date.")
+            half_side = "second" if present_side == "first" else "first"
+        elif attendance_status == "Half-Day Not Marked":
+            half_statuses = {
+                "first": str(day.get("first_half_status") or ""),
+                "second": str(day.get("second_half_status") or ""),
+            }
+            unmarked = [side for side, value in half_statuses.items() if value.casefold() == "not marked"]
+            if len(unmarked) != 1:
+                raise HTTPException(status_code=422, detail="The remaining working half could not be determined for this date.")
+            half_side = unmarked[0]
+        elif attendance_status not in {"Present", "Not Marked", "Upcoming"}:
+            raise HTTPException(
+                status_code=422,
+                detail=f"Permission cannot be requested for an attendance status of {attendance_status or 'Unknown'}.",
+            )
+
+    from app.working_details import applicable_schedule, clock_minutes
+    schedule = applicable_schedule(str(user["_id"]), permission_date)
+    shift_start = clock_minutes(schedule.get("scheduled_work_start_time"))
+    shift_end = clock_minutes(schedule.get("scheduled_work_end_time"))
+    if shift_start is None or shift_end is None:
+        raise HTTPException(status_code=422, detail="A working schedule is not configured for the selected permission date.")
+    shift_duration = (shift_end - shift_start) % 1440
+    if shift_duration <= 0:
+        raise HTTPException(status_code=422, detail="The working schedule is invalid for the selected permission date.")
+    request_start = clock_minutes(start_time)
+    request_end = clock_minutes(end_time)
+    if request_start is None or request_end is None or request_end <= request_start:
+        raise HTTPException(status_code=422, detail="Enter a valid Permission time interval.")
+    offset_start = (request_start - shift_start) % 1440
+    duration = request_end - request_start
+    offset_end = offset_start + duration
+    if offset_end > shift_duration:
+        raise HTTPException(
+            status_code=422,
+            detail=f"Permission must fall within the scheduled working time ({schedule['scheduled_work_start_time']}–{schedule['scheduled_work_end_time']}).",
+        )
+    if half_side:
+        midpoint = shift_duration // 2
+        if half_side == "first" and offset_end > midpoint:
+            raise HTTPException(status_code=422, detail="Permission must fall within the remaining first working half.")
+        if half_side == "second" and offset_start < midpoint:
+            raise HTTPException(status_code=422, detail="Permission must fall within the remaining second working half.")
+
+    return {
+        "eligible": True,
+        "attendance_status": attendance_status,
+        "remaining_half": f"{half_side}_half" if half_side else None,
+        "scheduled_start_time": schedule["scheduled_work_start_time"],
+        "scheduled_end_time": schedule["scheduled_work_end_time"],
+    }
+
+
 def _permission_response(record: dict[str, Any]) -> dict[str, Any]:
     result = _serialize(record)
     employee = users_collection.find_one({"_id": _parse_object_id(result["user_id"], "employee user")})
     result["employee_name"] = employee.get("name") if employee else "Employee"
     result["employee_id"] = employee.get("employee_id") if employee else None
-    approver_id = _permission_approver_id(record)
-    approver = users_collection.find_one({"_id": ObjectId(approver_id)}, {"name": 1}) if ObjectId.is_valid(approver_id) else None
+    # A request unassigned by re-routing has no approver (not the stored manager).
+    approver_id = "" if record.get("routing_problem") and not record.get("approver_id") else _permission_approver_id(record)
+    approver = users_collection.find_one({"_id": ObjectId(approver_id)}, {"name": 1, "employee_id": 1}) if ObjectId.is_valid(approver_id) else None
     result["approver_name"] = approver.get("name") if approver else None
     result["approver_employee_id"] = approver.get("employee_id") if approver else None
     for step in result.get("approval_chain") or []:
@@ -2404,6 +2999,60 @@ def _permission_response(record: dict[str, Any]) -> dict[str, Any]:
     return result
 
 
+def wfh_late_permission_month_summary(user_id: str, today: date | None = None) -> dict[str, Any]:
+    """One employee's WFH Late Permission requests for the current month.
+
+    The month is the organization's (Asia/Kolkata) calendar month and the
+    requests are matched on their organization-local ``permission_date``, so
+    the employee page and every approval view report the same numbers.
+    Cancelled requests are not counted.
+    """
+    today = today or company_now().date()
+    month_start = today.replace(day=1)
+    next_month = (month_start + timedelta(days=32)).replace(day=1)
+    counts = {"pending": 0, "approved": 0, "rejected": 0}
+    for row in permission_requests_collection.aggregate([
+        {"$match": {
+            "user_id": str(user_id),
+            "request_type": WFH_LATE_PERMISSION_REQUEST_TYPE,
+            "permission_date": {"$gte": month_start.isoformat(), "$lt": next_month.isoformat()},
+            "status": {"$ne": "cancelled"},
+        }},
+        {"$group": {"_id": "$status", "count": {"$sum": 1}}},
+    ]):
+        key = str(row.get("_id") or "")
+        counts[key] = counts.get(key, 0) + int(row.get("count") or 0)
+    return {
+        "month": month_start.strftime("%Y-%m"),
+        "month_label": month_start.strftime("%B %Y"),
+        "timezone": str(ORG_TIMEZONE),
+        "total": sum(counts.values()),
+        "approved": counts.get("approved", 0),
+        "pending": counts.get("pending", 0),
+        "rejected": counts.get("rejected", 0),
+    }
+
+
+def _late_permission_response(record: dict[str, Any]) -> dict[str, Any]:
+    """Permission response plus the WFH-specific details the employee page shows."""
+    result = _permission_response(record)
+    clicked = record.get("check_in_button_clicked_at") or record.get("check_in_attempted_at")
+    if isinstance(clicked, datetime):
+        if clicked.tzinfo is None:
+            clicked = clicked.replace(tzinfo=timezone.utc)
+        result["check_in_clicked_time"] = clicked.astimezone(ORG_TIMEZONE).strftime("%H:%M")
+    else:
+        result["check_in_clicked_time"] = None
+    decided_id = str(record.get("decided_by") or "")
+    decided = users_collection.find_one({"_id": ObjectId(decided_id)}, {"name": 1, "employee_id": 1}) if ObjectId.is_valid(decided_id) else None
+    result["decided_by_name"] = decided.get("name") if decided else None
+    result["decided_by_employee_id"] = decided.get("employee_id") if decided else None
+    result["permission_label"] = "Late Permission"
+    # Cancellation is not part of the WFH Late Permission workflow.
+    result["can_request_cancellation"] = False
+    return result
+
+
 def _permission_notify(recipient_id: str, title: str, message: str, permission_id: str) -> None:
     # Reuse the established Leave notification collection, ID sequence, and UI.
     if not ObjectId.is_valid(recipient_id):
@@ -2415,6 +3064,10 @@ def _permission_notify(recipient_id: str, title: str, message: str, permission_i
         {"_id": "leave_notification"}, {"$inc": {"value": 1}},
         upsert=True, return_document=ReturnDocument.AFTER,
     )
+    related_request = permission_requests_collection.find_one(
+        {"_id": ObjectId(permission_id)}, {"request_type": 1},
+    ) if ObjectId.is_valid(str(permission_id)) else None
+    notification_type = "wfh_late_check_in" if related_request and related_request.get("request_type") == "wfh_late_check_in" else "permission"
     leave_notifications_collection.insert_one({
         "leave_notification_id": f"L{int(sequence['value']):03d}",
         "recipient_user_id": recipient_id,
@@ -2424,7 +3077,7 @@ def _permission_notify(recipient_id: str, title: str, message: str, permission_i
         "permission_request_id": permission_id,
         "related_user_id": recipient_id,
         "related_user_name": recipient.get("name"),
-        "notification_type": "permission", "title": title, "message": message,
+        "notification_type": notification_type, "title": title, "message": message,
         "is_read": False, "is_starred": False, "is_deleted": False,
         "created_at": datetime.now(timezone.utc), "expires_at": None,
         "read_at": None, "deleted_at": None,
@@ -2446,15 +3099,26 @@ def permission_approval_preview(authorization: str | None = Header(default=None)
         return {"approval_chain": [], "problem": exc.detail}
 
 
+@router.get("/permissions/eligibility")
+def permission_eligibility_preview(
+    permission_date: date,
+    start_time: str,
+    end_time: str,
+    authorization: str | None = Header(default=None),
+):
+    user = _current_user(authorization)
+    try:
+        eligibility = _permission_eligibility(user, permission_date, start_time, end_time)
+        return {**eligibility, "problem": None}
+    except HTTPException as exc:
+        return {"eligible": False, "problem": exc.detail}
+
+
 @router.post("/permissions", status_code=status.HTTP_201_CREATED)
 def apply_permission(payload: PermissionApplicationCreate, authorization: str | None = Header(default=None)):
     payload.validate_interval()
     user = _current_user(authorization)
-    today = company_now().date()
-    if payload.permission_date < today:
-        raise HTTPException(status_code=422, detail="Permission cannot be applied for a past date.")
-    if payload.permission_date > today + timedelta(days=PERMISSION_FORWARD_DAYS):
-        raise HTTPException(status_code=422, detail=f"Permission can be applied only from today to {(today + timedelta(days=PERMISSION_FORWARD_DAYS)).isoformat()} (the next {PERMISSION_FORWARD_DAYS} days).")
+    _permission_eligibility(user, payload.permission_date, payload.start_time, payload.end_time)
     # Employee -> Reporting Manager, Reporting Manager -> HOD, HOD / HR Admin -> HR Admin.
     approval_chain = resolve_permission_approval_chain(user)
     approval_stage = approval_chain[0]["stage"]
@@ -2462,6 +3126,7 @@ def apply_permission(payload: PermissionApplicationCreate, authorization: str | 
     approver = users_collection.find_one({"_id": ObjectId(approver_id), "is_active": True})
     overlapping = permission_requests_collection.find_one({
         "user_id": str(user["_id"]), "permission_date": payload.permission_date.isoformat(),
+        "request_type": {"$exists": False},
         "status": {"$in": ["pending", "approved"]},
         "start_time": {"$lt": payload.end_time}, "end_time": {"$gt": payload.start_time},
     })
@@ -2490,8 +3155,31 @@ def apply_permission(payload: PermissionApplicationCreate, authorization: str | 
 @router.get("/permissions/my-requests")
 def my_permission_requests(authorization: str | None = Header(default=None)):
     user = _current_user(authorization)
-    records = permission_requests_collection.find({"user_id": str(user["_id"])}).sort("created_at", -1)
+    records = permission_requests_collection.find({
+        "user_id": str(user["_id"]), "request_type": {"$exists": False},
+    }).sort("created_at", -1)
     return [_permission_response(record) for record in records]
+
+
+@router.get("/permissions/my-late-permissions")
+def my_late_permission_requests(authorization: str | None = Header(default=None)):
+    """The employee's WFH Late Permission requests and current-month count."""
+    user = _current_user(authorization)
+    user_id = str(user["_id"])
+    records = permission_requests_collection.find({
+        "user_id": user_id, "request_type": WFH_LATE_PERMISSION_REQUEST_TYPE,
+    }).sort([("permission_date", -1), ("created_at", -1)])
+    return {
+        "summary": wfh_late_permission_month_summary(user_id),
+        "requests": [_late_permission_response(record) for record in records],
+    }
+
+
+@router.get("/permissions/time-balance")
+def my_permission_time_balance(authorization: str | None = Header(default=None)):
+    user = _current_user(authorization)
+    from app.time_adjustments import _permission_time_summary
+    return _permission_time_summary(str(user["_id"]))
 
 
 @router.get("/permissions/pending")
@@ -2513,9 +3201,19 @@ def pending_permission_requests(authorization: str | None = Header(default=None)
         "status": "approved", "cancellation.status": "pending", "cancellation.approver_id": user_id,
     }).sort("cancellation.requested_at", 1))
     role = str(user.get("role", "")).strip().lower()
+    summaries: dict[str, dict[str, Any]] = {}
+
+    def with_late_summary(record: dict[str, Any]) -> dict[str, Any]:
+        result = _permission_response(record)
+        applicant_id = str(record.get("user_id") or "")
+        if applicant_id not in summaries:
+            summaries[applicant_id] = wfh_late_permission_month_summary(applicant_id)
+        result["late_permission_month_summary"] = summaries[applicant_id]
+        return result
+
     return {
         "can_approve": bool(records or cancellations or _direct_report_ids(user_id) or role in {HOD_ROLE, HR_ADMIN_ROLE}),
-        "requests": [_permission_response(record) for record in records],
+        "requests": [with_late_summary(record) for record in records],
         "cancellation_requests": [_permission_response(record) for record in cancellations],
     }
 
@@ -2532,8 +3230,48 @@ def _decide_permission(request_id: str, approved: bool, approver: dict[str, Any]
         raise HTTPException(status_code=409, detail="This permission request has already been decided.")
     if str(record.get("user_id")) == str(approver["_id"]):
         raise HTTPException(status_code=403, detail="You cannot approve or reject your own permission request.")
+    if record.get("routing_problem") and not record.get("approver_id"):
+        # Unassigned by re-routing: no stored manager may decide it until HR Admin fixes the hierarchy.
+        raise HTTPException(status_code=409, detail=f"This permission request has no valid approver yet: {record['routing_problem']} HR Admin must correct the approver assignment.")
+
+    # Older WFH late-check-in requests were stored with only a reporting_manager_id.
+    # Normalize them to the same two-stage chain used by regular Permission requests
+    # before checking the current approver or attempting the atomic decision update.
+    if record.get("request_type") == "wfh_late_check_in" and not record.get("approval_chain"):
+        employee_id = str(record.get("user_id") or "")
+        employee = users_collection.find_one({"_id": _parse_object_id(employee_id, "employee user")}) if ObjectId.is_valid(employee_id) else None
+        if not employee:
+            raise HTTPException(status_code=404, detail="Permission applicant not found.")
+        chain_resolver = resolve_wfh_late_check_in_approval_chain if record.get("request_type") == "wfh_late_check_in" else resolve_permission_approval_chain
+        chain = chain_resolver(employee)
+        first = chain[0]
+        legacy_assignee = _permission_approver_id(record)
+        if legacy_assignee and legacy_assignee != first["approver_id"]:
+            raise HTTPException(status_code=409, detail="The WFH permission approval assignment has changed. Refresh the request and contact HR Admin if it remains unassigned.")
+        permission_requests_collection.update_one(
+            {"_id": record["_id"], "status": "pending", "approval_chain": {"$exists": False}},
+            {"$set": {
+                "approval_chain": chain,
+                "approval_stage": first["stage"],
+                "approver_id": first["approver_id"],
+                "reporting_manager_id": first["approver_id"],
+                "updated_at": datetime.now(timezone.utc),
+            }},
+        )
+        record = permission_requests_collection.find_one({"_id": record["_id"]}) or {
+            **record, "approval_chain": chain, "approval_stage": first["stage"], "approver_id": first["approver_id"],
+        }
+
     if _permission_approver_id(record) != str(approver["_id"]):
-        raise HTTPException(status_code=403, detail="Only the assigned approver can approve or reject this permission request.")
+        raise HTTPException(status_code=403, detail="Only the currently assigned approver can approve or reject this permission request.")
+    if approved and record.get("request_type") != "wfh_late_check_in":
+        employee = users_collection.find_one({"_id": _parse_object_id(record["user_id"], "employee user")})
+        if not employee:
+            raise HTTPException(status_code=404, detail="Permission applicant not found.")
+        _permission_eligibility(
+            employee, date.fromisoformat(record["permission_date"]),
+            record["start_time"], record["end_time"], validate_window=False,
+        )
     now = datetime.now(timezone.utc)
     chain = record.get("approval_chain") or []
     current_index = next((i for i, item in enumerate(chain) if item.get("stage") == record.get("approval_stage") and item.get("approver_id") == str(approver["_id"])), -1)
@@ -2583,13 +3321,21 @@ def _decide_permission(request_id: str, approved: bool, approver: dict[str, Any]
     employee_id = str(record["user_id"])
     employee = users_collection.find_one({"_id": _parse_object_id(employee_id, "employee user")})
     if approved:
-        # Preserve original biometric/check-in/out data. Attach the approved interval
-        # as auditable metadata to the matching attendance document when one exists.
-        attendance = db["attendance"]
-        attendance.update_one(
-            {"user_id": employee_id, "attendance_date": record["permission_date"]},
-            {"$set": {"approved_permission": {"request_id": request_id, "start_time": record["start_time"], "end_time": record["end_time"], "reason": record["reason"], "approved_by": str(approver["_id"]), "approved_at": now}}},
-        )
+        if record.get("request_type") != "wfh_late_check_in":
+            # Regular Permission requests may attach their approved interval to
+            # attendance and consume an eligible Permission-time credit. WFH late
+            # check-in approval only extends the WFH check-in deadline; it must not
+            # consume regular Permission balances or write a regular Permission row.
+            attendance = db["attendance"]
+            attendance.update_one(
+                {"user_id": employee_id, "attendance_date": record["permission_date"]},
+                {"$set": {"approved_permission": {"request_id": request_id, "start_time": record["start_time"], "end_time": record["end_time"], "reason": record["reason"], "approved_by": str(approver["_id"]), "approved_at": now}}},
+            )
+            from app.time_adjustments import consume_permission_credit
+            consume_permission_credit(
+                permission_requests_collection.find_one({"_id": record["_id"]}) or record,
+                str(approver["_id"]),
+            )
         _permission_notify(employee_id, "Permission approved", f"Your permission for {record['permission_date']} from {record['start_time']} to {record['end_time']} was approved.", request_id)
     else:
         _permission_notify(employee_id, "Permission rejected", f"Your permission request for {record['permission_date']} from {record['start_time']} to {record['end_time']} was rejected.", request_id)
@@ -2606,6 +3352,24 @@ def approve_permission(request_id: str, payload: LeaveDecisionPayload, authoriza
 @router.put("/permissions/{request_id}/reject")
 def reject_permission(request_id: str, payload: LeaveDecisionPayload, authorization: str | None = Header(default=None)):
     return _decide_permission(request_id, False, _current_user(authorization), payload.remarks)
+
+
+@router.post("/requests/bulk-decision")
+def bulk_decide_leave(payload: BulkDecisionPayload, authorization: str | None = Header(default=None)):
+    """Approve or reject several pending leave requests; each one runs the normal checks."""
+    actor = _current_user(authorization)
+    decision = LeaveDecisionPayload(remarks=payload.remarks or (BULK_APPROVE_DEFAULT_REMARKS if payload.action == "approve" else None))
+    handler = approve_leave if payload.action == "approve" else reject_leave
+    return run_bulk("leave", actor, payload, lambda request_id: handler(request_id, decision, authorization))
+
+
+@router.post("/permissions/bulk-decision")
+def bulk_decide_permissions(payload: BulkDecisionPayload, authorization: str | None = Header(default=None)):
+    """Approve or reject several pending permission / WFH late check-in requests."""
+    actor = _current_user(authorization)
+    remarks = payload.remarks or (BULK_APPROVE_DEFAULT_REMARKS if payload.action == "approve" else None)
+    return run_bulk("permission", actor, payload,
+                    lambda request_id: _decide_permission(request_id, payload.action == "approve", _current_user(authorization), remarks))
 
 
 
@@ -2629,10 +3393,41 @@ def _cancellation_request(collection: Any, record: dict[str, Any], approver: dic
     # Reuse the original leave approval hierarchy and preserve its order. The
     # first approver owns the active decision; subsequent approvers receive the
     # request as it is forwarded through the same chain.
-    chain = record.get("approval_chain") or []
+    chain = list(record.get("approval_chain") or [])
     if not chain:
         chain = [{"stage": record.get("approved_stage") or "reporting_manager", "approver_id": str(approver["_id"]), "approver_name": approver.get("name", "")}]
-    first = chain[0]
+    applicant_id = str(record.get("user_id") or "")
+    applicant = users_collection.find_one({"_id": ObjectId(applicant_id)}) if ObjectId.is_valid(applicant_id) else None
+    active_chain: list[dict[str, Any]] = []
+    seen_approvers: set[str] = {applicant_id}
+    for step in chain:
+        step_id = str(step.get("approver_id") or "")
+        stage = step.get("stage")
+        active_user = users_collection.find_one({"_id": ObjectId(step_id), "is_active": True}) if ObjectId.is_valid(step_id) else None
+        if active_user and step_id in seen_approvers and stage == "line_manager":
+            active_user = None  # Line Manager duplicates an earlier approver: use the fallback.
+        if not active_user:
+            # The original approver is gone: the current holder of the stage
+            # takes over (Line Manager -> HOD -> HR Admin), as for new requests.
+            if not applicant:
+                raise HTTPException(status_code=409, detail="The employee account could not be verified to replace an unavailable approver.")
+            try:
+                stage, active_user = cancellation_replacement(
+                    applicant, "hod" if stage == "line_manager" and step_id in seen_approvers else stage,
+                    hr_admin_fallback=True,
+                )
+            except HTTPException as exc:
+                label = APPROVAL_STAGES.get(step.get("stage"), (None, None, "approver"))[2]
+                raise HTTPException(status_code=409, detail=f"The {label} in the original approval chain is no longer available and no replacement approver is assigned: {exc.detail}") from exc
+            step = {"stage": stage, "approver_id": str(active_user["_id"]), "approver_name": active_user.get("name", ""),
+                    "approver_employee_id": active_user.get("employee_id", "")}
+        approver_id = str(active_user["_id"])
+        if approver_id in seen_approvers:
+            continue  # Never ask the same person twice in one cancellation.
+        active_chain.append({**step, "approver_name": step.get("approver_name") or active_user.get("name", "")})
+        seen_approvers.add(approver_id)
+    chain = active_chain
+    first = chain[0] if chain else {}
     current = users_collection.find_one({"_id": ObjectId(str(first.get("approver_id"))), "is_active": True}) if ObjectId.is_valid(str(first.get("approver_id") or "")) else None
     if not current:
         raise HTTPException(status_code=409, detail="The leave approval chain is no longer available. Please contact HR Admin.")
@@ -2658,6 +3453,8 @@ def _assert_cancellation_approver(record: dict[str, Any], approver: dict[str, An
         raise HTTPException(status_code=409, detail="There is no pending cancellation request for this record.")
     if str(record.get("user_id")) == str(approver["_id"]):
         raise HTTPException(status_code=403, detail="You cannot decide the cancellation of your own request.")
+    if cancellation.get("routing_problem") and not cancellation.get("approver_id"):
+        raise HTTPException(status_code=409, detail=f"This cancellation has no valid approver yet: {cancellation['routing_problem']} HR Admin must correct the approver assignment.")
     if cancellation.get("approver_id") != str(approver["_id"]):
         raise HTTPException(status_code=403, detail="This cancellation is assigned to another approver in the approval hierarchy.")
 
@@ -2774,6 +3571,59 @@ def decide_leave_cancellation(
 
 
 
+def _permission_final_step(record: dict[str, Any], approver: dict[str, Any]) -> dict[str, Any]:
+    """The approval step of the person who finally approved a permission."""
+    approver_id = str(approver["_id"])
+    step = next((item for item in reversed(record.get("approval_chain") or [])
+                 if str(item.get("approver_id") or "") == approver_id), None)
+    return {
+        "stage": (step or {}).get("stage") or record.get("approval_stage") or "reporting_manager",
+        "approver_id": approver_id,
+        "approver_name": approver.get("name", ""),
+        "approver_employee_id": approver.get("employee_id", ""),
+    }
+
+
+def _reconcile_permission_cancellation_approvers() -> None:
+    """Startup fix: pending permission cancellations go to the final approver.
+
+    Cancellations requested before this rule were assigned to the first step of
+    the approval chain. Move each one to the person who finally approved the
+    permission while that person is active; otherwise leave it to re-routing.
+    """
+    for record in list(permission_requests_collection.find({
+        "status": "approved", "cancellation.status": "pending", "decided_by": {"$exists": True},
+    })):
+        cancellation = record.get("cancellation") or {}
+        final_id = str(record.get("decided_by") or "")
+        if not final_id or cancellation.get("approver_id") == final_id or final_id == str(record.get("user_id")):
+            continue
+        if any(entry.get("action") in {"reassigned", "unassigned"} for entry in cancellation.get("approval_history") or []):
+            continue  # Already re-routed deliberately (e.g. the final approver had left).
+        final_approver = _active_user_doc(final_id)
+        if not final_approver:
+            continue
+        step = _permission_final_step(record, final_approver)
+        now = datetime.now(timezone.utc)
+        result = permission_requests_collection.update_one(
+            {"_id": record["_id"], "status": "approved", "cancellation.status": "pending",
+             "cancellation.approver_id": cancellation.get("approver_id")},
+            {"$set": {"cancellation.approver_id": final_id, "cancellation.approver_name": step["approver_name"],
+                      "cancellation.approval_stage": step["stage"], "cancellation.approval_chain": [step],
+                      "cancellation.updated_at": now, "updated_at": now},
+             "$unset": {"cancellation.routing_problem": ""},
+             "$push": {"cancellation.approval_history": _history_entry(
+                 "reassigned", step["stage"], final_approver, now,
+                 previous_approver_id=cancellation.get("approver_id"), reason="Final approver decides the cancellation.",
+             )}},
+        )
+        if result.modified_count:
+            _safe_notify(_permission_notify, final_id, "Permission cancellation requested",
+                         f"A cancellation of the permission on {record.get('permission_date')} "
+                         f"({record.get('start_time')}–{record.get('end_time')}) that you approved is waiting for your decision.",
+                         str(record["_id"]))
+
+
 @router.put("/permissions/{request_id}/cancel")
 def request_permission_cancellation(
     request_id: str,
@@ -2789,11 +3639,33 @@ def request_permission_cancellation(
         raise HTTPException(status_code=403, detail="You can cancel only your own permission requests.")
     if record.get("status") != "approved":
         raise HTTPException(status_code=409, detail="Only an approved permission can be cancelled through approval.")
+    if record.get("request_type") == WFH_LATE_PERMISSION_REQUEST_TYPE:
+        # A WFH Late Permission only extends that day's check-in deadline; it is
+        # not a cancellable Permission (and a cancelled one would block a new
+        # late check-in request for the same day).
+        raise HTTPException(status_code=409, detail="A WFH Late Permission cannot be cancelled. Please contact your approver or HR Admin.")
     if str(record.get("permission_date", "")) < company_now().date().isoformat():
         raise HTTPException(status_code=409, detail="A permission for a past date cannot be cancelled.")
-    approver = _original_approver(record.get("decided_by"), str(user["_id"]))
+    try:
+        approver = _original_approver(record.get("decided_by"), str(user["_id"]))
+        final_step = _permission_final_step(record, approver)
+    except HTTPException:
+        # The final approver has left: the current holder of their stage
+        # decides instead (Line Manager -> HOD -> HR Admin).
+        original = _permission_final_step(record, {"_id": record.get("decided_by") or "", "name": ""})
+        try:
+            stage, approver = cancellation_replacement(user, original["stage"], hr_admin_fallback=True)
+        except HTTPException as exc:
+            raise HTTPException(status_code=409, detail=f"The person who approved this permission is no longer available and no replacement approver is assigned: {exc.detail}") from exc
+        final_step = {"stage": stage, "approver_id": str(approver["_id"]), "approver_name": approver.get("name", ""),
+                      "approver_employee_id": approver.get("employee_id", "")}
     now = datetime.now(timezone.utc)
-    _cancellation_request(permission_requests_collection, record, approver, payload.reason if payload else None, now)
+    # The final approver of the permission is the single approver of its
+    # cancellation (Leave cancellations keep walking their full chain).
+    _cancellation_request(
+        permission_requests_collection, {**record, "approval_chain": [final_step]},
+        approver, payload.reason if payload else None, now,
+    )
     notified = _safe_notify(
         _permission_notify, str(approver["_id"]), "Permission cancellation requested",
         f"{user.get('name', 'Employee')} asked to cancel the approved permission on {record['permission_date']} ({record['start_time']}–{record['end_time']}).",
@@ -2819,6 +3691,9 @@ def decide_permission_cancellation(
     if not record:
         raise HTTPException(status_code=404, detail="Permission request not found")
     _assert_cancellation_approver(record, approver)
+    if decision == "approve":
+        from app.time_adjustments import validate_permission_credit_restoration
+        validate_permission_credit_restoration(record)
     now = datetime.now(timezone.utc)
     approved = decision == "approve"
     update = _cancellation_update(approved, payload.remarks, now)
@@ -2833,6 +3708,11 @@ def decide_permission_cancellation(
         db["attendance"].update_one(
             {"user_id": employee_id, "attendance_date": record["permission_date"], "approved_permission.request_id": request_id},
             {"$unset": {"approved_permission": ""}},
+        )
+        from app.time_adjustments import restore_permission_credit
+        restore_permission_credit(
+            permission_requests_collection.find_one({"_id": record["_id"]}) or record,
+            str(approver["_id"]),
         )
         _safe_notify(_permission_notify, employee_id, "Permission cancellation approved", f"Your permission on {record['permission_date']} ({record['start_time']}–{record['end_time']}) is cancelled.", request_id)
     else:
@@ -2855,6 +3735,37 @@ def _approval_history_json(value: Any) -> Any:
     return value
 
 
+def _approval_history_stage(record: dict[str, Any], chain: list[dict[str, Any]]) -> str | None:
+    """Return a stage that reflects the live request status, not a stale stored stage."""
+    status_value = str(record.get("status") or "").strip().lower().replace(" ", "_")
+    if status_value in {"approved", "rejected", "cancelled", "canceled", "withdrawn"}:
+        return "completed"
+    history = record.get("approval_history") or []
+    if status_value in {"pending", "partially_approved", "partially-approved"}:
+        for step in chain:
+            step_id = str(step.get("approver_id") or "")
+            stage = str(step.get("stage") or "")
+            actions = [
+                str(entry.get("action") or "").strip().lower()
+                for entry in history
+                if str(entry.get("approver_id") or "") == step_id
+                and str(entry.get("stage") or "") == stage
+            ]
+            if not any(action in {"approved", "forwarded"} for action in actions):
+                return stage or None
+        if chain and all(
+            any(
+                str(entry.get("approver_id") or "") == str(step.get("approver_id") or "")
+                and str(entry.get("stage") or "") == str(step.get("stage") or "")
+                and str(entry.get("action") or "").strip().lower() in {"approved", "forwarded"}
+                for entry in history
+            )
+            for step in chain
+        ):
+            return "completed"
+    return record.get("approval_stage")
+
+
 def _is_approval_participant(record: dict[str, Any], user_id: str) -> bool:
     if str(record.get("user_id") or "") == user_id:
         return True
@@ -2871,7 +3782,9 @@ def leave_approval_history(authorization: str | None = Header(default=None), lim
     collections = (
         ("leave", leave_requests_collection),
         ("permission", permission_requests_collection),
+        ("wfh_late_check_in", permission_requests_collection),
         ("weekly_off", db["attendance_requests"]),
+        ("wfh_manual", db["wfh_manual_attendance_requests"]),
     )
     results: list[dict[str, Any]] = []
     for request_type, collection in collections:
@@ -2880,9 +3793,16 @@ def leave_approval_history(authorization: str | None = Header(default=None), lim
             {"approver_id": viewer_id},
             {"approval_history.approver_id": viewer_id},
         ]}
-        if request_type == "weekly_off":
+        if request_type == "permission":
+            query["request_type"] = {"$exists": False}
+        elif request_type == "wfh_late_check_in":
+            query["request_type"] = "wfh_late_check_in"
+        elif request_type == "weekly_off":
             query["request_type"] = "weekly_off_selection"
-        records = list(collection.find(query).sort("updated_at", -1).limit(limit))
+        elif request_type == "wfh_manual":
+            # Never the photo; and not a request still being saved.
+            query["status"] = {"$ne": "submitting"}
+        records = list(collection.find(query, {"photo_encrypted": 0}).sort("updated_at", -1).limit(limit))
         for record in records:
             if not _is_approval_participant(record, viewer_id):
                 continue
@@ -2902,12 +3822,14 @@ def leave_approval_history(authorization: str | None = Header(default=None), lim
                 "employee_id": (employee or {}).get("employee_id") or record.get("employee_id"),
                 "department": details.get("department_name") or details.get("department") or details.get("department_id") or record.get("department"),
                 "request_date": record.get("created_at") or record.get("submitted_at"),
-                "status": record.get("status"), "approval_stage": record.get("approval_stage"),
+                "status": record.get("status"), "approval_stage": _approval_history_stage(record, chain),
                 "approver_id": record.get("approver_id"), "approval_chain": chain,
                 "approval_history": record.get("approval_history") or [],
                 "from_date": record.get("from_date"), "to_date": record.get("to_date"),
                 "permission_date": record.get("permission_date"), "start_time": record.get("start_time"), "end_time": record.get("end_time"),
                 "attendance_dates": record.get("attendance_dates"), "dates": record.get("dates"),
+                "attendance_date": record.get("attendance_date"),
+                "purpose": record.get("purpose"), "event_time": record.get("event_time"),
                 "reason": record.get("reason") or record.get("approval_reason"),
                 "final_decision": record.get("status"),
                 "updated_at": record.get("updated_at"),
@@ -2921,19 +3843,43 @@ def leave_approval_status(request_type: str, request_id: str, authorization: str
     """Return the real approval chain and action history for one request."""
     viewer = _current_user(authorization)
     object_id = _parse_object_id(request_id, "request")
-    collections = {"leave": leave_requests_collection, "permission": permission_requests_collection, "weekly_off": db["attendance_requests"]}
+    collections = {
+        "leave": leave_requests_collection,
+        "permission": permission_requests_collection,
+        "wfh_late_check_in": permission_requests_collection,
+        "weekly_off": db["attendance_requests"],
+        "wfh_manual": db["wfh_manual_attendance_requests"],
+    }
     collection = collections.get(request_type)
     if collection is None:
         raise HTTPException(status_code=400, detail="Unsupported request type")
     query: dict[str, Any] = {"_id": object_id}
-    if request_type == "weekly_off":
+    if request_type == "wfh_late_check_in":
+        query["request_type"] = "wfh_late_check_in"
+    elif request_type == "permission":
+        query["request_type"] = {"$exists": False}
+    elif request_type == "weekly_off":
         query["request_type"] = "weekly_off_selection"
-    record = collection.find_one(query)
+    elif request_type == "wfh_manual":
+        query["status"] = {"$ne": "submitting"}
+    record = collection.find_one(query, {"photo_encrypted": 0})
     if not record:
         raise HTTPException(status_code=404, detail="Request not found")
-    if not _is_approval_participant(record, str(viewer["_id"])):
-        raise HTTPException(status_code=403, detail="You are not authorized to view this approval status")
     chain = record.get("approval_chain") or []
+    if request_type == "wfh_late_check_in" and record.get("request_type") == "wfh_late_check_in" and not chain:
+        applicant_id_for_chain = str(record.get("user_id") or "")
+        applicant_for_chain = users_collection.find_one({"_id": ObjectId(applicant_id_for_chain)}) if ObjectId.is_valid(applicant_id_for_chain) else None
+        if applicant_for_chain:
+            try:
+                chain = resolve_wfh_late_check_in_approval_chain(applicant_for_chain)
+            except HTTPException:
+                chain = []
+    participant_record = {**record, "approval_chain": chain}
+    if not _is_approval_participant(participant_record, str(viewer["_id"])) and not _is_hr_admin(viewer):
+        # Legacy WFH records are also visible to their stored reporting manager.
+        if not (request_type == "wfh_late_check_in"
+                and str(record.get("reporting_manager_id") or "") == str(viewer["_id"])):
+            raise HTTPException(status_code=403, detail="You are not authorized to view this approval status")
     for step in chain:
         step_id = str(step.get("approver_id") or "")
         step_user = users_collection.find_one({"_id": ObjectId(step_id)}, {"name": 1, "employee_id": 1}) if ObjectId.is_valid(step_id) else None
@@ -2973,8 +3919,13 @@ def leave_approval_status(request_type: str, request_id: str, authorization: str
                 previous_weekly_off_date = max(prior_dates)
     return _approval_history_json({
         "id": str(record["_id"]), "request_type": request_type,
-        "status": record.get("status"), "approval_stage": record.get("approval_stage"),
-        "current_approver_id": record.get("approver_id"),
+        "status": record.get("status"),
+        "approval_stage": _approval_history_stage(record, chain) or ("reporting_manager" if request_type == "permission" and record.get("request_type") == "wfh_late_check_in" and chain else None),
+        "current_approver_id": record.get("approver_id") or (
+            record.get("reporting_manager_id")
+            if request_type in {"permission", "wfh_late_check_in"} and not record.get("routing_problem") else None
+        ),
+        "routing_problem": record.get("routing_problem"),
         "approval_chain": chain,
         "approval_history": record.get("approval_history") or [],
         "cancellation": record.get("cancellation"),
@@ -2988,9 +3939,20 @@ def leave_approval_status(request_type: str, request_id: str, authorization: str
         "permission_date": record.get("permission_date"),
         "start_time": record.get("start_time"), "end_time": record.get("end_time"),
         "attendance_date": record.get("attendance_date") or weekly_off_item.get("attendance_date"),
+        # Manual WFH attendance (app.wfh_manual_attendance).
+        "purpose": record.get("purpose"),
+        "event_time": record.get("event_time"),
+        "finish_day": record.get("finish_day"),
+        "location": record.get("location") if request_type == "wfh_manual" else None,
+        "failed_attempt_count": len(record.get("failed_attempts") or []) if request_type == "wfh_manual" else None,
+        "decision_remarks": record.get("decision_remarks"),
         "original_status": record.get("original_status") or weekly_off_item.get("original_status"),
         "previous_weekly_off_date": previous_weekly_off_date,
         "request_number": record.get("request_number"),
+        "late_permission_month_summary": (
+            wfh_late_permission_month_summary(applicant_id)
+            if record.get("request_type") == WFH_LATE_PERMISSION_REQUEST_TYPE and applicant_id else None
+        ),
         "created_at": record.get("created_at") or record.get("submitted_at"),
         "submitted_at": record.get("submitted_at") or record.get("created_at"),
         "request_date": record.get("created_at") or record.get("submitted_at"),

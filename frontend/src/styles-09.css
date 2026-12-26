@@ -1871,7 +1871,15 @@ section[aria-label="Monthly attendance calendar"]
   .organization-clock-date { line-height: 1.4; }
   .organization-clock-time { font-size: clamp(1.2rem, 6vw, 1.45rem); white-space: nowrap; }
 }
+/* Complete Profile reminder: full label on desktop, a small icon-only button on phones / the mobile app. */
+.header-complete-profile { display: inline-flex; align-items: center; gap: 4px; flex: 0 0 auto; white-space: nowrap; }
+@media (max-width: 767.98px) {
+  .header-complete-profile { width: 32px; height: 32px; padding: 0; justify-content: center; border-radius: 50%; }
+  .header-complete-profile .bi { font-size: 1rem; line-height: 1; }
+  .header-complete-profile-label { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
+}
 @media (max-width: 360px) {
+  .header-complete-profile { width: 28px; height: 28px; }
   .top-header h5 { max-width: 31vw; font-size: .9rem; }
   .header-right { gap: 2px; }
   .organization-clock-trigger { width: 36px; height: 40px; }
@@ -1922,7 +1930,6 @@ section[aria-label="Monthly attendance calendar"]
 }
 .hrms-project-tour h6 { overflow-wrap: anywhere; }
 .hrms-project-tour p { margin-bottom: 0; overflow-wrap: anywhere; }
-.hrms-guide-print { display: none; }
 @media (max-width: 767.98px) {
   .hrms-ta-modal-backdrop {
     --hrms-ta-modal-top-space: max(8px, env(safe-area-inset-top, 0px));
@@ -1980,62 +1987,6 @@ section[aria-label="Monthly attendance calendar"]
     max-width: 100%;
   }
 }
-
-@page {
-  size: auto;
-  size: A4 portrait;
-  margin: 18mm 16mm 20mm;
-  @bottom-right {
-    content: "Page " counter(page);
-    color: #64748b;
-    font: 10px Arial, sans-serif;
-  }
-}
-@media print {
-  html,
-  body {
-    width: auto !important;
-    height: auto !important;
-    min-width: 0 !important;
-    max-width: none !important;
-    overflow: visible !important;
-    background: #fff !important;
-  }
-  body > :not(.hrms-guide-print) { display: none !important; }
-  .hrms-guide-print {
-    display: block !important;
-    position: static !important;
-    inset: auto !important;
-    width: auto !important;
-    max-width: none !important;
-    margin: 0 !important;
-    padding: 0 !important;
-    background: #fff !important;
-    color: #1f2937 !important;
-    font: 11pt/1.6 Arial, Helvetica, sans-serif !important;
-  }
-  .hrms-guide-cover {
-    min-height: calc(100vh - 38mm);
-    display: flex;
-    flex-direction: column;
-    justify-content: center;
-    border-bottom: 3px solid #2563eb;
-    break-after: page;
-    page-break-after: always;
-  }
-  .hrms-guide-eyebrow { color: #2563eb; font-size: 10pt; font-weight: 700; letter-spacing: .12em; }
-  .hrms-guide-cover h1 { margin: 12px 0; color: #17365d; font-size: 28pt; }
-  .hrms-guide-cover > p { max-width: 620px; font-size: 14pt; }
-  .hrms-guide-role { margin-top: 24px; color: #64748b; font-size: 10pt; }
-  .hrms-guide-toc { break-after: page; page-break-after: always; }
-  .hrms-guide-toc h2,
-  .hrms-guide-section h2 { color: #1e40af; font-size: 16pt; }
-  .hrms-guide-toc li { margin: 5px 0; }
-  .hrms-guide-section { margin: 0 0 22px; break-inside: avoid; }
-  .hrms-guide-section p { margin: 0; }
-  .hrms-guide-print-footer { margin-top: 24px; border-top: 1px solid #cbd5e1; padding-top: 10px; color: #64748b; font-size: 9pt; }
-}
-
 
 /* Final design-system override: long dropdown lists scroll after ~5 options. */
 .dropdown-menu {
@@ -2160,3 +2111,598 @@ section[aria-label="Monthly attendance calendar"]
 .leave-approval-status-body > * {
   min-width: 0;
 }
+
+
+/* HRMS Tour and User Guide refinements */
+.hrms-guidance-menu { min-width: 220px; }
+.hrms-guidance-backdrop { overflow-y: auto; }
+.hrms-tour-selection-list {
+  max-height: 260px;
+  overflow: auto;
+  overscroll-behavior: contain;
+}
+.hrms-tour-selection-list label { cursor: pointer; }
+.hrms-tour-selection-list input { flex: 0 0 auto; margin-top: .25rem; }
+.hrms-project-tour { z-index: 1400; }
+.hrms-project-tour .progress { background: #e2e8f0; }
+@media (max-width: 575.98px) {
+  .hrms-guidance-backdrop { align-items: flex-start !important; padding: 8px !important; }
+  .hrms-guidance-backdrop > [role="document"],
+  .hrms-guidance-backdrop > .bg-white { max-height: calc(100dvh - 16px) !important; }
+  .hrms-project-tour {
+    width: min(370px, calc(100vw - 20px));
+    max-height: min(52dvh, 340px);
+    left: 10px !important;
+    right: 10px;
+  }
+}
+@media print {
+  body > #root { display: none !important; }
+  body > .hrms-guide-print { display: block !important; }
+}
+
+
+/* Shared WFH daily-session detail dialog */
+.wfh-session-modal-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 1085;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 1rem;
+  background: rgba(15, 23, 42, .58);
+}
+.wfh-session-modal {
+  width: min(100%, 680px);
+  max-height: min(86vh, 760px);
+  overflow: auto;
+  padding: 1.25rem;
+  border: 1px solid rgba(148, 163, 184, .35);
+  border-radius: 1rem;
+  background: #fff;
+  box-shadow: 0 24px 70px rgba(15, 23, 42, .28);
+}
+.wfh-session-modal-content {
+  display: grid;
+  gap: .75rem;
+  margin-top: 1rem;
+}
+.wfh-session-modal-item {
+  padding: .9rem;
+  border: 1px solid #e2e8f0;
+  border-radius: .75rem;
+  background: #f8fafc;
+}
+.wfh-session-interval {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: .75rem;
+}
+.wfh-session-interval > div { min-width: 0; }
+.wfh-session-interval span {
+  display: block;
+  margin-bottom: .2rem;
+  color: #64748b;
+  font-size: .76rem;
+}
+.wfh-session-interval strong {
+  display: block;
+  overflow-wrap: anywhere;
+  font-size: .88rem;
+  font-weight: 600;
+}
+@media (max-width: 520px) {
+  .wfh-session-modal { padding: 1rem; border-radius: .85rem; }
+  .wfh-session-interval { grid-template-columns: 1fr; gap: .5rem; }
+}
+
+
+/* WFH session timeline: bounded vertical scroll with a responsive data table. */
+.wfh-session-modal {
+  display: flex;
+  flex-direction: column;
+  max-height: min(92dvh, 860px);
+  overflow: hidden;
+}
+.wfh-session-modal-content {
+  display: block;
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  overflow-x: hidden;
+  overscroll-behavior: contain;
+  -webkit-overflow-scrolling: touch;
+}
+.wfh-session-table-wrap { max-height: min(58dvh, 520px); overflow: auto; }
+.wfh-session-table-wrap table { min-width: 760px; }
+.wfh-session-table-wrap thead th {
+  position: sticky; top: 0; z-index: 2; background: #f8fafc;
+}
+.wfh-session-totals {
+  display: grid; grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: .65rem; margin-top: 1rem;
+}
+.wfh-session-totals > div {
+  display: flex; flex-direction: column; gap: .25rem;
+  padding: .8rem; border: 1px solid #e2e8f0; border-radius: .75rem;
+  background: #f8fafc; min-width: 0;
+}
+.wfh-session-totals span { color: #64748b; font-size: .78rem; }
+.wfh-session-totals strong { overflow-wrap: anywhere; }
+.wfh-session-modal > header, .wfh-session-modal > footer { flex: 0 0 auto; }
+@media (max-width: 575.98px) {
+  .wfh-session-modal-backdrop { padding: .5rem; align-items: stretch; }
+  .wfh-session-modal { width: 100%; max-height: calc(100dvh - 1rem); padding: .85rem; }
+  .wfh-session-table-wrap { max-height: 52dvh; }
+  .wfh-session-totals { grid-template-columns: 1fr; }
+  .wfh-session-table-wrap table { min-width: 720px; }
+}
+
+/* Approval Status: reserve a real scrollable flex region on Android WebView. */
+.leave-approval-status-dialog { height: min(92dvh, 900px); min-height: 0; }
+.leave-approval-status-body {
+  flex: 1 1 auto !important; min-height: 0 !important; height: 0;
+  overflow-y: auto !important; overflow-x: hidden !important;
+  overscroll-behavior: contain; -webkit-overflow-scrolling: touch;
+}
+
+
+/* Employee Master self-completion: per-field save/cancel controls */
+.employee-master-inline-actions {
+  display: flex;
+  align-items: center;
+  gap: 0.4rem;
+  margin-top: 0.45rem;
+}
+.employee-master-icon-button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 2rem;
+  height: 2rem;
+  border: 1px solid transparent;
+  border-radius: 0.5rem;
+  font-size: 1rem;
+  transition: background-color 0.15s ease, border-color 0.15s ease, opacity 0.15s ease;
+}
+.employee-master-icon-button:disabled {
+  cursor: not-allowed;
+  opacity: 0.45;
+}
+.employee-master-confirm {
+  color: #fff;
+  background: #16834a;
+  border-color: #16834a;
+}
+.employee-master-confirm:not(:disabled):hover {
+  background: #116b3c;
+}
+.employee-master-cancel {
+  color: #b42318;
+  background: #fff;
+  border-color: #f0b8b4;
+}
+.employee-master-cancel:not(:disabled):hover {
+  background: #fff1f0;
+}
+
+
+/* -------------------------------------------------------------------------
+   Employee Profile: inline field editing and centered update popup
+   ------------------------------------------------------------------------- */
+
+/* Input/select/textarea and its Save (✓) / Cancel (✕) controls share one row */
+.employee-details-edit-row {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  width: 100%;
+  min-width: 0;
+}
+.employee-details-edit-row > .employee-details-input {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+.employee-details-edit-row.is-multiline {
+  align-items: flex-start;
+}
+.employee-details-edit-row textarea.employee-details-input {
+  height: auto;
+  min-height: 96px;
+  padding: 10px 12px;
+  resize: vertical;
+}
+.employee-details-edit-row .employee-master-inline-actions {
+  flex: 0 0 auto;
+  margin-top: 0;
+}
+.employee-details-edit-row .employee-details-input {
+  border-color: var(--hr-primary);
+  box-shadow: 0 0 0 3px var(--hr-primary-ring);
+  background: #fff;
+}
+.employee-details-edit-row .employee-details-input:focus {
+  box-shadow: 0 0 0 4px var(--hr-primary-ring);
+}
+.employee-details-edit-row .employee-master-icon-button {
+  width: 40px;
+  height: 40px;
+  border-radius: 10px;
+  cursor: pointer;
+}
+.employee-details-edit-row .employee-master-icon-button:focus-visible {
+  outline: 2px solid var(--hr-primary);
+  outline-offset: 2px;
+}
+.employee-details-edit-row .employee-master-confirm:not(:disabled) {
+  box-shadow: 0 2px 6px rgba(22, 131, 74, 0.25);
+}
+
+/* Phones: larger touch targets; long text fields stack the controls below */
+@media (max-width: 480px) {
+  .employee-details-edit-row .employee-master-icon-button {
+    width: 44px;
+    height: 44px;
+  }
+  .employee-details-edit-row.is-multiline {
+    flex-direction: column;
+    align-items: stretch;
+  }
+  .employee-details-edit-row.is-multiline .employee-master-inline-actions {
+    justify-content: flex-end;
+  }
+}
+
+/* Centered profile update popup */
+.profile-notice-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 2000;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 1rem;
+  background: rgba(15, 23, 42, 0.45);
+  backdrop-filter: blur(2px);
+  animation: profile-notice-fade 0.15s ease-out;
+}
+.profile-notice-dialog {
+  width: min(100%, 420px);
+  max-height: calc(100dvh - 2rem);
+  overflow-y: auto;
+  padding: 2rem 1.75rem 1.5rem;
+  border-radius: 16px;
+  background: #fff;
+  box-shadow: 0 24px 48px rgba(15, 23, 42, 0.22), 0 2px 6px rgba(15, 23, 42, 0.08);
+  text-align: center;
+  font-family: var(--hr-font);
+  animation: profile-notice-pop 0.18s ease-out;
+}
+.profile-notice-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 56px;
+  height: 56px;
+  margin-bottom: 1rem;
+  border-radius: 50%;
+  font-size: 1.75rem;
+}
+.profile-notice-dialog.is-success .profile-notice-icon {
+  background: #dcfce7;
+  color: #15803d;
+}
+.profile-notice-dialog.is-error .profile-notice-icon {
+  background: #fee2e2;
+  color: #b42318;
+}
+.profile-notice-title {
+  margin: 0 0 0.5rem;
+  font-size: 1.15rem;
+  font-weight: 700;
+  color: var(--hr-ink);
+}
+.profile-notice-message {
+  margin: 0 0 1.5rem;
+  font-size: 0.95rem;
+  line-height: 1.55;
+  color: var(--hr-muted);
+  overflow-wrap: anywhere;
+}
+.profile-notice-button {
+  min-width: 120px;
+  height: 42px;
+  padding: 0 1.5rem;
+  border: 1px solid transparent;
+  border-radius: 10px;
+  font-size: 0.95rem;
+  font-weight: 600;
+  color: #fff;
+  cursor: pointer;
+  transition: background-color 0.15s ease;
+}
+.profile-notice-dialog.is-success .profile-notice-button {
+  background: #16a34a;
+}
+.profile-notice-dialog.is-success .profile-notice-button:hover {
+  background: #15803d;
+}
+.profile-notice-dialog.is-error .profile-notice-button {
+  background: #dc2626;
+}
+.profile-notice-dialog.is-error .profile-notice-button:hover {
+  background: #b91c1c;
+}
+.profile-notice-button:focus-visible {
+  outline: 3px solid var(--hr-primary-ring);
+  outline-offset: 2px;
+}
+@media (max-width: 480px) {
+  .profile-notice-dialog {
+    padding: 1.5rem 1.25rem 1.25rem;
+    border-radius: 14px;
+  }
+  .profile-notice-button {
+    width: 100%;
+    height: 46px;
+  }
+}
+@keyframes profile-notice-fade {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}
+@keyframes profile-notice-pop {
+  from { opacity: 0; transform: translateY(8px) scale(0.97); }
+  to { opacity: 1; transform: none; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .profile-notice-backdrop,
+  .profile-notice-dialog {
+    animation: none;
+  }
+}
+
+
+/* -------------------------------------------------------------------------
+   Employee Master Information grid (Gender … Date of Joining)
+   Desktop: 3 columns, tablet: 2 columns, phone: 1 column (inherited from
+   .employee-details-grid at <= 700px). Address always spans the full row.
+   ------------------------------------------------------------------------- */
+.employee-master-grid {
+  column-gap: 24px;
+  row-gap: 4px;
+}
+@media (min-width: 1200px) {
+  .employee-master-grid {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+}
+.employee-master-grid > .employee-details-field.is-full-width {
+  grid-column: 1 / -1;
+}
+.employee-master-grid > .employee-details-field.is-full-width .employee-details-value {
+  align-items: flex-start;
+  min-height: 64px;
+  white-space: pre-line;
+}
+.employee-master-grid > .employee-details-field.is-full-width textarea.employee-details-input {
+  height: auto;
+  min-height: 96px;
+  padding: 10px 12px;
+  resize: vertical;
+}
+@media (max-width: 700px) {
+  .employee-master-grid {
+    row-gap: 0;
+  }
+}
+
+
+/* -------------------------------------------------------------------------
+   WFH Late Check-In Permission modal
+   ------------------------------------------------------------------------- */
+.wfh-late-permission-modal {
+  overflow-y: auto;
+}
+.wfh-late-permission-modal .modal-dialog {
+  max-width: min(720px, calc(100% - 1rem));
+}
+.wfh-late-permission-modal .modal-content {
+  border-radius: 16px;
+  overflow: hidden;
+}
+.wfh-late-permission-modal .modal-header {
+  align-items: flex-start;
+  gap: 0.75rem;
+  padding: 1rem 1.25rem;
+  background: var(--hr-primary-soft);
+  border-bottom: 1px solid var(--hr-line);
+}
+.wfh-late-permission-modal .modal-body {
+  padding: 1.25rem;
+}
+.wfh-late-permission-section {
+  margin: 0 0 0.6rem;
+  font-size: 0.78rem;
+  font-weight: 700;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--hr-muted);
+}
+/* Keep every read-only box on the same baseline when a label wraps. */
+.wfh-late-permission-modal .row > [class*="col"] {
+  display: flex;
+  flex-direction: column;
+  justify-content: flex-end;
+}
+.wfh-late-permission-modal .form-label {
+  margin-bottom: 0.35rem;
+  font-size: 0.82rem;
+  font-weight: 600;
+  color: var(--hr-text);
+}
+.wfh-late-permission-modal .form-control[readonly] {
+  background: #f8fafc;
+  border-color: var(--hr-line);
+  border-radius: 10px;
+}
+.wfh-late-permission-modal .modal-footer {
+  gap: 0.5rem;
+  padding: 0.85rem 1.25rem;
+  border-top: 1px solid var(--hr-line);
+}
+@media (max-width: 575.98px) {
+  .wfh-late-permission-modal .modal-dialog {
+    margin: 0.5rem auto;
+    max-width: calc(100% - 1rem);
+  }
+  .wfh-late-permission-modal .modal-body {
+    padding: 1rem;
+  }
+  .wfh-late-permission-modal .modal-footer {
+    flex-direction: column-reverse;
+  }
+  .wfh-late-permission-modal .modal-footer .btn {
+    width: 100%;
+    margin: 0;
+  }
+}
+
+/* ---------------------------------------------------------------------------
+   Small-screen safety net (applies app-wide).
+   --------------------------------------------------------------------------- */
+
+/* iPhone/iPad Safari zooms the whole page when a field under 16px gets
+   focus, leaving forms and modals mis-scaled. iOS only. */
+@supports (-webkit-touch-callout: none) {
+  @media (max-width: 991.98px) {
+    input.form-control,
+    textarea.form-control,
+    select.form-select,
+    .form-control-sm,
+    .form-select-sm {
+      font-size: 16px;
+    }
+  }
+}
+
+/* The payslip review's two-column Earnings/Deductions tables inherited the
+   760px minimum of the wide payroll grids and scrolled sideways on phones. */
+.payroll-review-breakdown .payroll-table {
+  min-width: 0;
+}
+
+/* ---- HRMS PDF viewer (guides: WFH guidance, HRMS Project Guide) ---- */
+.hrms-pdf-viewer-backdrop { position: fixed; inset: 0; z-index: 1300; display: flex; align-items: center; justify-content: center; padding: 16px; background: rgba(15, 23, 42, .65); }
+.hrms-pdf-viewer { display: flex; flex-direction: column; width: 100%; max-width: 1000px; height: min(94dvh, 1100px); background: #fff; border-radius: 12px; box-shadow: 0 20px 50px rgba(15, 23, 42, .35); overflow: hidden; }
+.hrms-pdf-viewer-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; padding: 12px 16px; border-bottom: 1px solid #e4e7ec; }
+.hrms-pdf-viewer-actions { display: flex; flex-wrap: wrap; gap: 6px; }
+.hrms-pdf-viewer-status { padding: 8px 16px; background: #eff6ff; color: #1e40af; border-bottom: 1px solid #dbeafe; }
+.hrms-pdf-viewer-body { position: relative; flex: 1; min-height: 0; display: flex; flex-direction: column; background: #f2f4f7; }
+.hrms-pdf-viewer-body iframe { flex: 1; width: 100%; border: 0; }
+@media (max-width: 575.98px) {
+  .hrms-pdf-viewer-backdrop { padding: 0; }
+  .hrms-pdf-viewer { height: 100dvh; max-width: none; border-radius: 0; padding-top: env(safe-area-inset-top); padding-bottom: env(safe-area-inset-bottom); }
+  .hrms-pdf-viewer-actions { width: 100%; }
+  .hrms-pdf-viewer-actions .btn { flex: 1 1 auto; }
+}
+
+/* ---- In-app WFH Attendance guidance (WfhGuidanceViewer) ---- */
+.wfh-guide-viewer { max-width: 900px; }
+.wfh-guide-body { flex: 1; min-height: 0; overflow: auto; overscroll-behavior: contain; background: #f8fafc; padding: 16px; }
+.wfh-guide-article { max-width: 780px; margin: 0 auto; color: #273449; font-size: .92rem; line-height: 1.6; }
+.wfh-guide-title { font-size: 1.2rem; font-weight: 700; color: #17365d; margin-bottom: 6px; }
+.wfh-guide-intro { color: #475569; margin-bottom: 14px; }
+.wfh-guide-toc { background: #fff; border: 1px solid #e4e7ec; border-radius: 10px; padding: 12px 14px; margin-bottom: 14px; }
+.wfh-guide-toc-label { font-size: .75rem; font-weight: 700; letter-spacing: .04em; text-transform: uppercase; color: #2563eb; margin-bottom: 6px; }
+.wfh-guide-toc ol { margin: 0; padding-left: 1.3rem; columns: 2 260px; column-gap: 24px; }
+.wfh-guide-toc li { break-inside: avoid; margin-bottom: 3px; }
+.wfh-guide-toc .btn-link { font-size: .88rem; text-decoration: none; }
+.wfh-guide-section { background: #fff; border: 1px solid #e4e7ec; border-radius: 10px; margin-bottom: 8px; scroll-margin-top: 8px; overflow: hidden; }
+.wfh-guide-section h4 { margin: 0; font-size: .95rem; }
+.wfh-guide-section h4 button { display: flex; align-items: center; gap: 10px; width: 100%; padding: 11px 14px; border: 0; background: transparent; text-align: left; font-weight: 600; color: #1e3a8a; }
+.wfh-guide-section.is-open h4 button { background: #eff6ff; border-bottom: 1px solid #dbeafe; }
+.wfh-guide-num { display: inline-grid; place-items: center; flex: 0 0 24px; height: 24px; border-radius: 50%; background: #dbeafe; color: #1e40af; font-size: .78rem; font-weight: 700; }
+.wfh-guide-section-body { padding: 12px 16px 4px; }
+.wfh-guide-section-body p, .wfh-guide-section-body ol, .wfh-guide-section-body ul { margin-bottom: 10px; }
+.wfh-guide-section-body ol, .wfh-guide-section-body ul { padding-left: 1.4rem; }
+.wfh-guide-section-body li { margin-bottom: 4px; }
+.wfh-guide-note { color: #64748b; font-size: .8rem; margin: 12px 0 0; }
+@media (max-width: 575.98px) {
+  .wfh-guide-body { padding: 10px; }
+  .wfh-guide-article { font-size: .9rem; }
+}
+
+/* ---- HRMS Map ---- */
+.hrms-map-backdrop { position: fixed; inset: 0; z-index: 1250; display: flex; align-items: center; justify-content: center; padding: 16px; background: rgba(15, 23, 42, .65); }
+.hrms-map { display: flex; flex-direction: column; width: 100%; max-width: 1180px; max-height: 94dvh; background: #fff; border-radius: 12px; box-shadow: 0 20px 50px rgba(15, 23, 42, .35); overflow: hidden; }
+.hrms-map-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 14px 18px; border-bottom: 1px solid #e4e7ec; }
+.hrms-map-toolbar { display: flex; flex-wrap: wrap; align-items: center; gap: 12px; padding: 10px 18px; border-bottom: 1px solid #f0f2f5; background: #f8fafc; }
+.hrms-map-toolbar input { flex: 1 1 240px; max-width: 420px; }
+.hrms-map-body { flex: 1; min-height: 0; overflow: auto; overscroll-behavior: contain; padding: 14px 18px 18px; }
+.hrms-map-legend { display: flex; flex-wrap: wrap; gap: 14px; margin-bottom: 6px; }
+.hrms-map-dot { display: inline-block; width: 9px; height: 9px; margin-right: 6px; border-radius: 50%; background: #cbd5e1; vertical-align: middle; }
+.hrms-map-dot.is-open { background: #2563eb; }
+.hrms-map-dot.is-here { background: #f59e0b; }
+.hrms-map-heading { margin: 14px 0 10px; font-size: .8rem; font-weight: 700; letter-spacing: .06em; text-transform: uppercase; color: #475569; }
+.hrms-map-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(250px, 1fr)); gap: 12px; }
+.hrms-map-module { display: flex; flex-direction: column; border: 1px solid #e4e7ec; border-top: 4px solid var(--map-tone, #2563eb); border-radius: 10px; padding: 12px; background: #fff; }
+.hrms-map-module-head { display: flex; gap: 10px; margin-bottom: 8px; }
+.hrms-map-module-icon { flex: 0 0 34px; height: 34px; display: grid; place-items: center; border-radius: 8px; color: var(--map-tone, #2563eb); background: color-mix(in srgb, var(--map-tone, #2563eb) 12%, white); font-size: 1.05rem; }
+.hrms-map-module h4 { margin: 0 0 2px; font-size: .95rem; font-weight: 700; color: #0f172a; }
+.hrms-map-module p { margin: 0; font-size: .78rem; line-height: 1.35; color: #64748b; }
+.hrms-map-pages { list-style: none; margin: auto 0 0; padding: 0; display: flex; flex-direction: column; gap: 4px; }
+.hrms-map-page { display: flex; width: 100%; align-items: center; justify-content: space-between; gap: 6px; padding: 6px 9px; border: 1px dashed #cbd5e1; border-radius: 7px; background: #f8fafc; color: #94a3b8; font-size: .82rem; text-align: left; }
+.hrms-map-page.is-open { border: 1px solid #dbe3ee; background: #fff; color: #1e293b; cursor: pointer; min-height: 36px; }
+.hrms-map-page.is-open:hover, .hrms-map-page.is-open:focus-visible { border-color: var(--map-tone, #2563eb); background: color-mix(in srgb, var(--map-tone, #2563eb) 7%, white); }
+.hrms-map-page.is-here { border-color: #f59e0b; box-shadow: inset 3px 0 0 #f59e0b; }
+.hrms-map-flows { display: grid; gap: 12px; }
+.hrms-map-flow { border: 1px solid #e4e7ec; border-radius: 10px; padding: 12px; background: #fbfcfe; }
+.hrms-map-flow h4 { margin: 0 0 10px; font-size: .92rem; font-weight: 700; color: #0f172a; }
+.hrms-map-steps { list-style: none; margin: 0; padding: 0; display: flex; flex-wrap: wrap; gap: 8px 22px; }
+.hrms-map-steps li { position: relative; flex: 1 1 150px; max-width: 220px; }
+.hrms-map-steps li:not(:last-child)::after { content: "\2192"; position: absolute; right: -17px; top: 50%; transform: translateY(-50%); color: #94a3b8; font-weight: 700; }
+.hrms-map-step { display: flex; align-items: flex-start; gap: 8px; width: 100%; height: 100%; padding: 8px 10px; border: 1px solid #e2e8f0; border-radius: 8px; background: #fff; text-align: left; color: #334155; }
+.hrms-map-step.is-open { cursor: pointer; border-color: #bfdbfe; }
+.hrms-map-step.is-open:hover, .hrms-map-step.is-open:focus-visible { background: #eff6ff; border-color: #2563eb; }
+.hrms-map-step-no { flex: 0 0 22px; height: 22px; display: grid; place-items: center; border-radius: 50%; background: #1e40af; color: #fff; font-size: .72rem; font-weight: 700; }
+.hrms-map-step-text { display: flex; flex-direction: column; min-width: 0; }
+.hrms-map-step-text strong { font-size: .82rem; line-height: 1.25; }
+.hrms-map-step-text small { font-size: .74rem; line-height: 1.3; color: #64748b; }
+@media (max-width: 575.98px) {
+  .hrms-map-backdrop { padding: 0; }
+  .hrms-map { max-height: none; height: 100dvh; border-radius: 0; padding-top: env(safe-area-inset-top); padding-bottom: env(safe-area-inset-bottom); }
+  .hrms-map-steps { flex-direction: column; gap: 14px; }
+  .hrms-map-steps li { max-width: none; }
+  .hrms-map-steps li:not(:last-child)::after { content: "\2193"; right: auto; left: 18px; top: auto; bottom: -15px; transform: none; }
+}
+
+/* ---- Face Verification Attempts (WFH Settings) ----
+   A bounded list that scrolls vertically under fixed column headings. When the
+   list itself is narrow (phone, tablet with sidebar) each row becomes a card,
+   so no sideways scrolling is needed. */
+.wfh-attempts-list { container-type: inline-size; max-width: 100%; border: 1px solid var(--hr-line); border-radius: var(--hr-radius); background: var(--hr-surface); overflow-x: auto; }
+.wfh-attempts-list.is-scroll { max-height: min(60vh, 520px); overflow-y: auto; overscroll-behavior-y: contain; scrollbar-gutter: stable; scrollbar-width: thin; -webkit-overflow-scrolling: touch; }
+.wfh-attempts-list:focus-visible { outline: 2px solid var(--hr-primary); outline-offset: 2px; }
+.wfh-attempts-list.is-scroll thead th { position: sticky; top: 0; z-index: 2; background: var(--hr-surface-2); box-shadow: inset 0 -1px 0 var(--hr-line); }
+.wfh-attempts-list .table > thead > tr > th { white-space: normal; vertical-align: bottom; }
+.wfh-attempts-list .table > :not(caption) > * > * { padding-left: .6rem; padding-right: .6rem; }
+.wfh-attempts-list td.is-wide { min-width: 120px; }
+.wfh-attempts-list td[data-label="Failed steps"], .wfh-attempts-list td[data-label="Message shown"] { min-width: 210px; }
+@container (max-width: 860px) {
+  .wfh-attempts-list table, .wfh-attempts-list tbody { display: block; width: 100%; }
+  .wfh-attempts-list thead { display: none; }
+  .wfh-attempts-list tbody tr { display: grid; grid-template-columns: repeat(6, minmax(0, 1fr)); gap: 8px 12px; padding: 12px 14px; border-bottom: 1px solid var(--hr-line); }
+  .wfh-attempts-list tbody tr:last-child { border-bottom: 0; }
+  .wfh-attempts-list .table > tbody > tr > td { grid-column: span 2; min-width: 0; padding: 0; border: 0; text-align: left !important; overflow-wrap: anywhere; }
+  .wfh-attempts-list .table > tbody > tr > td.is-half { grid-column: span 3; }
+  .wfh-attempts-list .table > tbody > tr > td:is(.is-title, .is-wide, .is-action, [colspan]) { grid-column: 1 / -1; }
+  .wfh-attempts-list td[data-label]::before { content: attr(data-label); display: block; color: var(--hr-muted); font-size: .75rem; font-weight: 500; line-height: 1.4; }
+  .wfh-attempts-list td.is-title { font-weight: 600; }
+  .wfh-attempts-list td.is-action .btn { width: 100%; }
+}
+
+/* Screen-reader-only headings are absolutely positioned. Anchor them to their
+   cell, or they escape the table's own scroller and make the page scroll sideways. */
+:where(.table-responsive, [class*="table-wrap"]) :where(th, td):where(:has(> .visually-hidden)) { position: relative; }

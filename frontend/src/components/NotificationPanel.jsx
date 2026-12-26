@@ -1,4 +1,3 @@
-import { getOrganizationTimezone } from "../services/organizationTime.js";
 import { useEffect, useState } from "react";
 import { parseInstant } from "../services/attendanceHistoryFormat.js";
 
@@ -10,6 +9,7 @@ import {
   getUnreadNotificationCount,
   acknowledgeBirthdayReminder,
 } from "../services/notificationApi";
+import useLiveRefresh from "../services/useLiveRefresh.js";
 
 function displayNotificationMessage(value) {
   if (value == null) return "";
@@ -49,16 +49,27 @@ function NotificationPanel({
       return "-";
     }
 
-    return date.toLocaleString("en-IN", { timeZone: getOrganizationTimezone(), dateStyle: "medium", timeStyle: "short" });
+    return `${date.toLocaleString("en-IN", {
+      timeZone: "Asia/Kolkata",
+      day: "2-digit",
+      month: "short",
+      year: "numeric",
+      hour: "2-digit",
+      minute: "2-digit",
+      second: "2-digit",
+      hour12: true,
+    }).replace(/\b(am|pm)\b/g, (part) => part.toUpperCase())} IST`;
   };
 
   /**
    * Load notifications.
    */
-  const loadNotifications = async () => {
+  const loadNotifications = async ({ silent = false } = {}) => {
     try {
-      setLoading(true);
-      setError("");
+      if (!silent) {
+        setLoading(true);
+        setError("");
+      }
 
       const data = await getNotifications();
 
@@ -74,12 +85,14 @@ function NotificationPanel({
         err
       );
 
-      setError(
-        err.message ||
-          "Unable to load notifications."
-      );
+      if (!silent) {
+        setError(
+          err.message ||
+            "Unable to load notifications."
+        );
+      }
     } finally {
-      setLoading(false);
+      if (!silent) setLoading(false);
     }
   };
 
@@ -89,6 +102,10 @@ function NotificationPanel({
   useEffect(() => {
     loadNotifications();
   }, []);
+
+  // New notifications (detected by the bell's snapshot poll) appear in the
+  // open list without a reload.
+  useLiveRefresh(() => loadNotifications({ silent: true }));
 
   /**
    * Refresh unread count.
@@ -351,7 +368,7 @@ function NotificationPanel({
         position: "absolute",
         top: "calc(100% + 12px)",
         right: 0,
-        width: "390px",
+        width: "min(430px, calc(100vw - 24px))",
         maxWidth: "calc(100vw - 24px)",
         backgroundColor: "#ffffff",
         borderRadius: "8px",
@@ -416,8 +433,9 @@ function NotificationPanel({
       <div
         className="notification-panel-body"
         style={{
-          maxHeight: "500px",
+          maxHeight: "min(68vh, 620px)",
           overflowY: "auto",
+          overscrollBehavior: "contain",
         }}
       >
         {/* Loading */}
@@ -512,7 +530,7 @@ function NotificationPanel({
                       <div className="d-flex justify-content-between align-items-start gap-2">
                         <div>
                           <div className="fw-semibold">
-                            {notification.title}
+                            {notification.title || "Notification"}
                           </div>
 
                           {isNew && (
@@ -544,21 +562,15 @@ function NotificationPanel({
 
                       {/* Creator */}
                       <div className="small text-muted mt-2">
-                        Posted by{" "}
+                        From{" "}
                         <strong>
-                          {
-                            notification.created_by_name
-                          }
+                          {notification.created_by_name || "HRMS"}
                         </strong>
-
+                        {notification.created_by_employee_id && (
+                          <> · Employee ID: <strong>{notification.created_by_employee_id}</strong></>
+                        )}
                         {notification.created_by_role && (
-                          <>
-                            {" "}
-                            ·{" "}
-                            {
-                              notification.created_by_role
-                            }
-                          </>
+                          <> · {String(notification.created_by_role).replaceAll("_", " ")}</>
                         )}
                       </div>
 

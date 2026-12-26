@@ -345,3 +345,38 @@ select.form-select {
 select.form-select option {
   white-space: normal;
 }
+
+
+/* Leave approval queue: keep the Weekly Off and Leave cards visually separated. */
+.leave-approval-queue-scroll {
+  min-width: 0;
+}
+
+/* Notification panel content: readable metadata and predictable wrapping. */
+.notification-panel .notification-item {
+  min-width: 0;
+  padding: 16px clamp(12px, 3vw, 18px) !important;
+}
+.notification-panel .notification-item > div {
+  min-width: 0;
+}
+.notification-panel .notification-item .fw-semibold {
+  overflow-wrap: anywhere;
+}
+.notification-panel .notification-item .small {
+  line-height: 1.45;
+}
+.notification-panel .notification-item button {
+  white-space: normal;
+}
+@media (max-width: 575.98px) {
+  .notification-panel {
+    width: calc(100vw - 24px) !important;
+    max-width: calc(100vw - 24px) !important;
+    right: 12px !important;
+    left: 12px !important;
+  }
+  .notification-panel .notification-item .d-flex.align-items-center.gap-2.mt-3 {
+    flex-wrap: wrap;
+  }
+}

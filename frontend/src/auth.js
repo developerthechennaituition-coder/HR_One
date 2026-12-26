@@ -2,8 +2,6 @@
 const USER_MANAGEMENT_ROLES = new Set([
   "HR Admin",
   "Administrator",
-  "HR Manager",
-  "Employee"
 ]);
 
 export function canManageUsers(user) {

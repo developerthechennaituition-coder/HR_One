@@ -26,7 +26,7 @@ from app.db.mongodb import (  # noqa: E402
     ensure_holiday_calendars_collection,
     ensure_holidays_collection,
 )
-from app.session import active_sessions  # noqa: E402
+from app.session import create_session, revoke_session  # noqa: E402
 
 THIS_YEAR = datetime.now(cr.ORGANIZATION_TIMEZONE).year
 
@@ -76,9 +76,8 @@ class ReligionHolidayCalendarTests(unittest.TestCase):
                 "date_of_joining": datetime(2024, 1, 1)}
         db["users"].insert_one(user)
         db["employee_details"].insert_one({"user_id": str(user["_id"]), "employee_id": employee_id, "religion": religion})
-        token = f"token-{user['_id']}"
-        active_sessions[token] = str(user["_id"])
-        self.addCleanup(active_sessions.pop, token, None)
+        token = create_session(str(user["_id"]))
+        self.addCleanup(revoke_session, token)
         user["auth"] = f"Bearer {token}"
         return user
 

@@ -1,5 +1,6 @@
 import unittest
-from datetime import datetime
+from datetime import date, datetime
+from types import SimpleNamespace
 from time import time
 from unittest.mock import patch
 from zoneinfo import ZoneInfo
@@ -10,6 +11,30 @@ from app import attendance, leave
 
 
 class WfhTimestampAndIstTests(unittest.TestCase):
+    def test_adjusted_schedule_keeps_first_half_leave_boundary_on_original_shift(self):
+        employee_schedule = {
+            "scheduled_work_start_time": "13:00",
+            "scheduled_work_end_time": "18:00",
+            "original_scheduled_work_start_time": "09:00",
+            "original_scheduled_work_end_time": "17:00",
+            "half_day_working_duration": 240,
+            "time_adjustment": {"status": "approved"},
+        }
+        with patch.object(attendance, "_schedule_fields_for_date", return_value=employee_schedule), \
+             patch.object(attendance, "permission_requests_collection", SimpleNamespace(find=lambda _query: [])), \
+             patch.object(attendance, "_approved_leaves_for_date", return_value=[{
+                 "day_part": "first_half", "leave_type": "CL",
+             }]), \
+             patch.object(attendance, "_get_leave_type_code", return_value="CL"):
+            result = attendance._wfh_effective_schedule(
+                {"_id": "employee-1"}, date(2026, 12, 14),
+            )
+
+        self.assertEqual(result["applicable_start"], "13:00")
+        self.assertEqual(result["applicable_end"], "18:00")
+        self.assertEqual(result["check_in_opens"], "13:00")
+        self.assertEqual(result["base_duration_minutes"], 480)
+
     def test_naive_mongo_datetime_is_serialised_as_utc_and_converts_to_ist(self):
         value = attendance._utc_iso(datetime(2026, 10, 6, 8, 0, 0))
         self.assertTrue(value.endswith("+00:00"))

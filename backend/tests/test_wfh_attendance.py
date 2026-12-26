@@ -1,4 +1,5 @@
 import unittest
+from datetime import timedelta
 from time import time
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -6,6 +7,7 @@ from unittest.mock import patch
 from bson import ObjectId
 from fastapi import HTTPException
 from pydantic import ValidationError
+from starlette.requests import Request
 
 from app import attendance
 from app.attendance import (
@@ -38,6 +40,21 @@ class WfhAttendanceValidationTests(unittest.TestCase):
         }
 
     @staticmethod
+    def request():
+        return Request({
+            "type": "http",
+            "http_version": "1.1",
+            "method": "POST",
+            "scheme": "http",
+            "path": "/wfh/attendance",
+            "raw_path": b"/wfh/attendance",
+            "query_string": b"",
+            "headers": [],
+            "client": ("127.0.0.1", 12345),
+            "server": ("testserver", 80),
+        })
+
+    @staticmethod
     def fresh_location_timestamp():
         return time() * 1000
 
@@ -48,22 +65,16 @@ class WfhAttendanceValidationTests(unittest.TestCase):
             delta=0.2,
         )
 
-    def test_liveness_challenge_requires_requested_action_order(self):
+    def test_liveness_challenge_requires_both_head_turns_without_blink(self):
         observations = [
-            (0.3, 0.0),
-            (0.3, 0.0),
-            (0.1, 0.0),
-            (0.3, 0.0),
-            (0.3, 0.12),
-            (0.3, 0.15),
-            (0.3, 0.0),
-            (0.3, 0.0),
+            (0.3, 0.0), (0.3, 0.0), (0.3, -0.12), (0.3, -0.15),
+            (0.3, 0.0), (0.3, 0.12), (0.3, 0.15), (0.3, 0.0),
         ]
 
-        _verify_liveness(observations, ["blink", "turn_left"])
+        _verify_liveness(observations, ["turn_left", "turn_right"])
 
-        with self.assertRaisesRegex(ValueError, "actions in order"):
-            _verify_liveness(observations, ["turn_left", "blink"])
+        with self.assertRaisesRegex(ValueError, "liveness challenge is invalid"):
+            _verify_liveness(observations, ["blink", "turn_left"])
 
     def test_face_match_tolerance_cannot_be_weakened(self):
         with patch.dict(
@@ -90,7 +101,7 @@ class WfhAttendanceValidationTests(unittest.TestCase):
         self.assertAlmostEqual(distance, 10.4, delta=0.2)
 
     def test_location_inside_default_geofence_is_accepted(self):
-        distance, radius = _validate_wfh_location(
+        distance, radius, *_ = _validate_wfh_location(
             self.home,
             WfhLocationPayload(
                 latitude=0.0005846,
@@ -117,8 +128,8 @@ class WfhAttendanceValidationTests(unittest.TestCase):
             )
 
         self.assertEqual(error.exception.status_code, 403)
-        self.assertIn("150 meters away", error.exception.detail)
-        self.assertIn("within 100 meters", error.exception.detail)
+        self.assertIn("150 meters from the nearest approved location", error.exception.detail)
+        self.assertIn("permitted radius is 100 meters", error.exception.detail)
 
     def test_low_accuracy_location_is_rejected(self):
         for accuracy in (150, 500):
@@ -148,10 +159,7 @@ class WfhAttendanceValidationTests(unittest.TestCase):
             _validate_wfh_location(self.home, payload)
 
         self.assertEqual(error.exception.status_code, 422)
-        self.assertIn(
-            "could not determine your location accurately enough",
-            error.exception.detail,
-        )
+        self.assertIn("exceeds the allowed 100-meter limit", error.exception.detail)
 
     def test_location_timestamp_is_required(self):
         with self.assertRaises(ValidationError):
@@ -177,7 +185,7 @@ class WfhAttendanceValidationTests(unittest.TestCase):
 
     def test_accuracy_of_50_meters_is_accepted_regardless_of_radius(self):
         user = {**self.home, "allowed_radius": 10}
-        distance, radius = _validate_wfh_location(
+        distance, radius, *_ = _validate_wfh_location(
             user,
             WfhLocationPayload(
                 latitude=0.0,
@@ -227,7 +235,7 @@ class WfhAttendanceValidationTests(unittest.TestCase):
     def test_accuracy_20_and_80_meters_at_50_meter_distance_are_accepted(self):
         for accuracy in (20, 80):
             with self.subTest(accuracy=accuracy):
-                distance, radius = _validate_wfh_location(
+                distance, radius, *_ = _validate_wfh_location(
                     self.home,
                     WfhLocationPayload(
                         latitude=0.00044966,
@@ -256,7 +264,7 @@ class WfhAttendanceValidationTests(unittest.TestCase):
 
         def validate_location(*_args):
             order.append("location")
-            return 0, 100
+            return 0, 100, "Home", 0.0, 0.0, "home"
 
         with (
             patch.object(
@@ -267,7 +275,7 @@ class WfhAttendanceValidationTests(unittest.TestCase):
             patch.object(
                 attendance,
                 "_consume_wfh_face_challenge",
-                return_value={"actions": ["blink", "turn_left"]},
+                return_value={"actions": ["turn_left", "turn_right"]},
             ),
             patch.object(attendance, "_decode_and_verify_face", side_effect=validate_face),
             patch.object(
@@ -295,7 +303,7 @@ class WfhAttendanceValidationTests(unittest.TestCase):
             patch.object(
                 attendance,
                 "_consume_wfh_face_challenge",
-                return_value={"actions": ["blink", "turn_left"]},
+                return_value={"actions": ["turn_left", "turn_right"]},
             ),
             patch.object(
                 attendance,
@@ -305,7 +313,7 @@ class WfhAttendanceValidationTests(unittest.TestCase):
             patch.object(
                 attendance,
                 "_validate_wfh_location",
-                return_value=(0, 100),
+                return_value=(0, 100, "Home", 0.0, 0.0, "home"),
             ) as validate_location,
         ):
             with self.assertRaises(HTTPException):
@@ -371,7 +379,7 @@ class WfhAttendanceValidationTests(unittest.TestCase):
         insert_challenge.assert_not_called()
 
     def test_configured_1050_meter_radius_is_preserved(self):
-        distance, radius = _validate_wfh_location(
+        distance, radius, *_ = _validate_wfh_location(
             {**self.home, "allowed_radius": 1050},
             WfhLocationPayload(
                 latitude=0.0,
@@ -443,9 +451,23 @@ class WfhAttendanceValidationTests(unittest.TestCase):
                 allowed_radius=5001,
             )
 
-    def test_admin_location_update_targets_each_employee_without_rounding(self):
+    def test_admin_schedule_update_preserves_employee_registered_locations(self):
         employee_ids = [str(ObjectId()), str(ObjectId())]
-        employees = [{"_id": ObjectId(employee_id)} for employee_id in employee_ids]
+        registered_locations = {
+            employee_id: (12.000000001 + index, 67.000000002 + index)
+            for index, employee_id in enumerate(employee_ids)
+        }
+        employees = [
+            {
+                "_id": ObjectId(employee_id),
+                "home_latitude": registered_locations[employee_id][0],
+                "home_longitude": registered_locations[employee_id][1],
+                "home_location_accuracy_meters": 12.5,
+                "home_location_timestamp": 1_767_139_200_000,
+                "home_location_updated_by": "existing-admin",
+            }
+            for employee_id in employee_ids
+        ]
         admin_id = ObjectId()
         home_latitude = 12.345678901
         home_longitude = 67.890123456
@@ -456,6 +478,11 @@ class WfhAttendanceValidationTests(unittest.TestCase):
             allowed_radius=100,
             home_location_accuracy_meters=25,
             home_location_timestamp=self.fresh_location_timestamp(),
+            home_location_verification_method="browser",
+            wfh_permitted_from=attendance.company_today().isoformat(),
+            wfh_permitted_to=attendance.company_today().isoformat(),
+            wfh_permitted_start_time="09:00",
+            wfh_permitted_end_time="18:00",
         )
 
         with (
@@ -472,29 +499,36 @@ class WfhAttendanceValidationTests(unittest.TestCase):
             patch.object(attendance.users_collection, "update_one") as update,
             patch.object(attendance, "_face_is_registered", return_value=False),
         ):
-            for employee_id in employee_ids:
+            responses = [
                 attendance.update_wfh_employee_settings(employee_id, payload)
+                for employee_id in employee_ids
+            ]
 
         self.assertEqual(update.call_count, 2)
-        for employee_id, update_call in zip(employee_ids, update.call_args_list):
+        for employee_id, update_call, response in zip(
+            employee_ids, update.call_args_list, responses
+        ):
             self.assertEqual(
                 update_call.args[0],
                 {"_id": ObjectId(employee_id)},
             )
             saved_settings = update_call.args[1]["$set"]
-            self.assertIsInstance(saved_settings["home_latitude"], float)
-            self.assertIsInstance(saved_settings["home_longitude"], float)
-            self.assertEqual(saved_settings["home_latitude"], home_latitude)
-            self.assertEqual(saved_settings["home_longitude"], home_longitude)
-            self.assertEqual(saved_settings["home_location_accuracy_meters"], 25)
+            self.assertNotIn("home_latitude", saved_settings)
+            self.assertNotIn("home_longitude", saved_settings)
+            self.assertNotIn("home_location_accuracy_meters", saved_settings)
+            self.assertNotIn("home_location_timestamp", saved_settings)
+            self.assertNotIn("home_location_updated_by", saved_settings)
+            self.assertEqual(response["home_latitude"], registered_locations[employee_id][0])
+            self.assertEqual(response["home_longitude"], registered_locations[employee_id][1])
             self.assertEqual(
-                saved_settings["home_location_timestamp"],
-                payload.home_location_timestamp,
+                response["home_location_accuracy_meters"],
+                12.5,
             )
             self.assertEqual(
-                saved_settings["home_location_updated_by"],
-                str(admin_id),
+                response["home_location_timestamp"],
+                1_767_139_200_000,
             )
+            self.assertEqual(response["home_location_updated_by"], "existing-admin")
 
     def test_employee_without_wfh_eligibility_is_rejected(self):
         with (
@@ -532,7 +566,11 @@ class WfhAttendanceValidationTests(unittest.TestCase):
             result = attendance.get_my_wfh_settings("Bearer valid", None)
 
         self.assertIs(result["is_wfh_enabled"], False)
-        self.assertEqual(set(result), {"is_wfh_enabled", "wfh_company_enabled"})
+        self.assertEqual(
+            set(result) - {"server_time_ms"},
+            {"is_wfh_enabled", "wfh_company_enabled"},
+        )
+        self.assertIsInstance(result["server_time_ms"], (int, float))
 
     def test_wfh_me_still_rejects_unsupported_roles(self):
         with (
@@ -592,13 +630,13 @@ class WfhAttendanceValidationTests(unittest.TestCase):
             patch.object(
                 attendance,
                 "_consume_wfh_face_challenge",
-                return_value={"actions": ["blink", "turn_left"]},
+                return_value={"actions": ["turn_left", "turn_right"]},
             ),
             patch.object(attendance, "_decode_and_verify_face"),
             patch.object(attendance.attendance_collection, "insert_one") as insert,
         ):
             with self.assertRaises(HTTPException) as error:
-                attendance.wfh_check_in(payload)
+                attendance.wfh_check_in(payload, self.request())
 
         self.assertEqual(error.exception.status_code, 403)
         insert.assert_not_called()
@@ -636,8 +674,18 @@ class WfhAttendanceValidationTests(unittest.TestCase):
             patch.object(
                 attendance,
                 "_validate_wfh_biometric_attendance",
-                return_value=(44.5, 100.0, {}),
+                return_value=(44.5, 100.0, "Home", 0.0, 0.0, "home", {}),
             ),
+            patch.object(
+                attendance,
+                "_wfh_check_in_deadlines",
+                side_effect=lambda _user, now: (
+                    now - timedelta(minutes=15),
+                    now + timedelta(hours=1),
+                    now + timedelta(hours=2),
+                ),
+            ),
+            patch.object(attendance, "_wfh_effective_schedule", return_value={}),
             patch.object(
                 attendance.attendance_collection,
                 "insert_one",
@@ -646,10 +694,12 @@ class WfhAttendanceValidationTests(unittest.TestCase):
             patch.object(
                 attendance.attendance_collection,
                 "find_one",
-                return_value=response_record,
+                side_effect=[None, None, response_record],
             ),
+            patch.object(attendance.attendance_collection, "update_one"),
+            patch.object(attendance.wfh_tracking_collection, "update_one"),
         ):
-            response = attendance.wfh_check_in(payload)
+            response = attendance.wfh_check_in(payload, self.request())
 
         self.assertEqual(response["attendance_type"], "WFH")
         self.assertEqual(response["attendance_source"], "WFH_FACE_GPS")
@@ -678,19 +728,44 @@ class WfhAttendanceValidationTests(unittest.TestCase):
             patch.object(attendance, "_require_wfh_employee", return_value=user),
             patch.object(
                 attendance,
+                "_validate_wfh_biometric_attendance",
+                return_value=(0.0, 100.0, "Home", 0.0, 0.0, "home", {}),
+            ),
+            patch.object(
+                attendance,
+                "_wfh_check_in_deadlines",
+                side_effect=lambda _user, now: (
+                    now - timedelta(minutes=15),
+                    now + timedelta(hours=1),
+                    now + timedelta(hours=2),
+                ),
+            ),
+            patch.object(attendance, "_wfh_effective_schedule", return_value={}),
+            patch.object(
+                attendance,
                 "_today_wfh_attendance",
                 return_value={
                     "attendance_source": "WFH_FACE_GPS",
                     "check_in_time": "09:10",
                 },
             ),
+            patch.object(
+                attendance.attendance_collection,
+                "find_one",
+                return_value={
+                    "attendance_source": "WFH_FACE_GPS",
+                    "check_in_time": "09:10",
+                    "wfh_sessions": [],
+                    "check_out_time": None,
+                },
+            ),
             patch.object(attendance.attendance_collection, "insert_one") as insert,
         ):
             with self.assertRaises(HTTPException) as error:
-                attendance.wfh_check_in(payload)
+                attendance.wfh_check_in(payload, self.request())
 
         self.assertEqual(error.exception.status_code, 409)
-        self.assertIn("already checked in", error.exception.detail)
+        self.assertIn("previous working session is still active", error.exception.detail)
         insert.assert_not_called()
 
     def test_checkout_without_check_in_is_rejected(self):
@@ -711,15 +786,29 @@ class WfhAttendanceValidationTests(unittest.TestCase):
         )
         with (
             patch.object(attendance, "_require_wfh_employee", return_value=user),
+            patch.object(
+                attendance,
+                "_validate_wfh_biometric_attendance",
+                return_value=(0.0, 100.0, "Home", 0.0, 0.0, "home", {}),
+            ),
             patch.object(attendance, "_today_wfh_attendance", return_value=None),
-            patch.object(attendance.attendance_collection, "update_one") as update,
+            patch.object(attendance.attendance_collection, "find_one", return_value=None),
+            patch.object(
+                attendance.attendance_collection,
+                "update_one",
+                return_value=SimpleNamespace(matched_count=0),
+            ) as update,
         ):
             with self.assertRaises(HTTPException) as error:
-                attendance.wfh_check_out(payload)
+                attendance.wfh_check_out(payload, self.request())
 
         self.assertEqual(error.exception.status_code, 409)
         self.assertIn("required before Check-Out", error.exception.detail)
-        update.assert_not_called()
+        update.assert_called_once()
+        self.assertEqual(
+            update.call_args.args[0]["attendance_source"],
+            "WFH_FACE_GPS",
+        )
 
     def test_wfh_checkout_updates_common_attendance_record(self):
         user = {
@@ -752,7 +841,7 @@ class WfhAttendanceValidationTests(unittest.TestCase):
             patch.object(
                 attendance,
                 "_validate_wfh_biometric_attendance",
-                return_value=(20.0, 100.0, {}),
+                return_value=(20.0, 100.0, "Home", 0.0, 0.0, "home", {}),
             ),
             patch.object(
                 attendance.attendance_collection,
@@ -765,11 +854,11 @@ class WfhAttendanceValidationTests(unittest.TestCase):
                 return_value=response_record,
             ),
         ):
-            response = attendance.wfh_check_out(payload)
+            response = attendance.wfh_check_out(payload, self.request())
 
         self.assertEqual(response["attendance_type"], "WFH")
         self.assertEqual(response["attendance_source"], "WFH_FACE_GPS")
-        self.assertEqual(update.call_args.args[1]["$set"]["attendance_type"], "WFH")
+        self.assertEqual(update.call_args_list[0].args[1]["$set"]["attendance_type"], "WFH")
 
     def test_face_failure_cannot_create_wfh_attendance(self):
         user = {"_id": ObjectId()}
@@ -794,7 +883,7 @@ class WfhAttendanceValidationTests(unittest.TestCase):
             patch.object(attendance.attendance_collection, "insert_one") as insert,
         ):
             with self.assertRaises(HTTPException) as error:
-                attendance.wfh_check_in(payload)
+                attendance.wfh_check_in(payload, self.request())
 
         self.assertEqual(error.exception.status_code, 422)
         self.assertIn("Face verification failed", error.exception.detail)

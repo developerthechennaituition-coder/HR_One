@@ -208,10 +208,17 @@ class EsslEmployeeRecreationTests(unittest.TestCase):
         now = datetime.now(timezone.utc)
         essl._save_raw_punch("s1", old_user, "4", stamp, None, None, now, source="ESSL_FILE")
         essl._save_raw_punch("s2", new_user, "4", stamp, None, None, now, source="ESSL_FILE")
-        rows = db["essl_raw_punches"].find({})
+        rows = list(db["essl_raw_punches"].find({}))
         self.assertEqual(len(rows), 1)
         self.assertEqual(rows[0]["user_id"], str(new_user["_id"]))
-        self.assertEqual((rows[0]["first_sync_id"], rows[0]["last_sync_id"], rows[0]["punch_at"]), ("s1", "s2", stamp))
+        self.assertEqual(
+            (rows[0]["first_sync_id"], rows[0]["last_sync_id"]),
+            ("s1", "s2"),
+        )
+        stored_stamp = rows[0]["punch_at"]
+        if getattr(stored_stamp, "tzinfo", None) is not None:
+            stored_stamp = stored_stamp.replace(tzinfo=None)
+        self.assertEqual(stored_stamp, stamp.replace(tzinfo=None))
 
 
 if __name__ == "__main__":

@@ -45,8 +45,14 @@ function WfhTimeline({ timeline }) {
     return <div className="wfh-empty">The attendance timeline is not available right now. Select Refresh to try again.</div>;
   }
 
-  const axisStart = timeline.axis_start_minutes ?? 480;
-  const axisEnd = timeline.axis_end_minutes ?? 1200;
+  const activityMinutes = [
+    ...points.map((point) => Number(point.minutes)).filter(Number.isFinite),
+    ...segments.flatMap((segment) => [Number(segment.start_minutes), Number(segment.end_minutes)]).filter(Number.isFinite),
+  ];
+  const firstActivity = activityMinutes.length ? Math.min(...activityMinutes) : (timeline.axis_start_minutes ?? 480);
+  const lastActivity = activityMinutes.length ? Math.max(...activityMinutes) : (timeline.axis_end_minutes ?? 1200);
+  const axisStart = Math.max(0, firstActivity - 60);
+  const axisEnd = Math.max(lastActivity + 60, axisStart + 60);
   const span = Math.max(60, axisEnd - axisStart);
   const pct = (minutes) => `${Math.min(100, Math.max(0, ((minutes - axisStart) / span) * 100))}%`;
   const hours = span / 60;
@@ -191,9 +197,11 @@ function WfhTimeline({ timeline }) {
             </div>
           </div>
 
-          {renderDetail()}
+          <div className="wfh-timeline-detail-scroll" style={{ maxHeight: 260, overflowY: "auto", overscrollBehavior: "contain" }}>
+            {renderDetail()}
+          </div>
 
-          <ul className="wfh-seg-list">
+          <ul className="wfh-seg-list wfh-seg-list-scroll" style={{ maxHeight: 320, overflowY: "auto", overscrollBehavior: "contain", paddingRight: 6 }}>
             {rows.map((row) => {
               const isPoint = row.type === "point";
               const meta = isPoint ? null : WFH_STATUS_META[row.segment.kind] || { label: row.segment.label, className: "" };

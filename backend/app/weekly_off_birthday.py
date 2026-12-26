@@ -586,7 +586,7 @@ def run_birthday_notification_sweep(today: date | None = None):
                 f"Happy Birthday, {name}! 🎂",
                 f"🎉 Happy Birthday, {name}! 🎂\n\nToday is the birthday of our wonderful team member!\n\nEmployee Details:\nName: {name}\nEmployee ID: {employee_id}\nDepartment: {department}\nBirthday Date: {birthday.strftime('%d %B')}\n\nLet's take a moment to celebrate and wish {name} a wonderful birthday filled with happiness, success and good health.\n\nWishing you a fantastic year ahead!\n\nHappy Birthday! 🎈🎁",
                 announcement_key,
-                [str(u["_id"]) for u in active_users],
+                [str(u["_id"]) for u in active_users if str(u.get("_id")) != str(employee["_id"])],
                 "BIRTHDAY_ANNOUNCEMENT",
                 {"birthday_event_id": event_id, "birthday_employee_id": str(employee["_id"])},
             )

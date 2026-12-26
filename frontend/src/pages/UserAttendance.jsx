@@ -1,7 +1,10 @@
 import { getOrganizationTimezone } from "../services/organizationTime.js";
 import { HRONE_API_BASE } from "../config/api.js";
+import { isNativeApp } from "../services/pdfFiles.js";
+import { saveFileInApp } from "../services/nativeFiles.js";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import AttendanceDayBreakdown from "../components/AttendanceDayBreakdown";
+import WfhManualBadge from "../components/WfhManualBadge";
 import AttendanceExportModal from "../components/AttendanceExportModal";
 import MyAttendanceCalendar from "../components/MyAttendanceCalendar";
 import { getEmployeeAttendanceCalendar } from "../services/attendanceRequestApi";
@@ -10,6 +13,7 @@ import {
 } from "../services/attendanceCalendarRange";
 import { roleLabel } from "../services/roleLabels";
 import { summarizeCalendarDays } from "../services/attendanceCalendarStatus";
+import useLiveRefresh from "../services/useLiveRefresh.js";
 
 const API_BASE_URL =
   import.meta.env.VITE_API_BASE_URL || HRONE_API_BASE;
@@ -43,7 +47,9 @@ const readError = async (response, fallback) => {
   }
 };
 
-function UserAttendance({ session }) {
+// `canExport` is false for HODs: they get a read-only view of their allocated
+// employees, and the export endpoints stay HR Admin / Administrator only.
+function UserAttendance({ session, canExport = true }) {
   const token = session?.token;
   const todayIso = useMemo(companyToday, []);
   const today = { year: Number(todayIso.slice(0, 4)), month: Number(todayIso.slice(5, 7)) };
@@ -143,7 +149,7 @@ function UserAttendance({ session }) {
   const calendarRange = useMemo(() => buildCalendarRange(joiningDate, todayIso), [joiningDate, todayIso]);
   const reportAvailable = year < today.year || (year === today.year && month <= today.month);
 
-  const loadAttendance = useCallback(async () => {
+  const loadAttendance = useCallback(async ({ silent = false } = {}) => {
     if (!selectedUserId) {
       calendarRequest.current += 1;
       setCalendar(null);
@@ -151,8 +157,10 @@ function UserAttendance({ session }) {
       return;
     }
     const requestId = ++calendarRequest.current;
-    setLoading(true);
-    setError("");
+    if (!silent) {
+      setLoading(true);
+      setError("");
+    }
     try {
       const data = await getEmployeeAttendanceCalendar(selectedUserId, year, month);
       if (requestId !== calendarRequest.current) return;
@@ -160,6 +168,8 @@ function UserAttendance({ session }) {
       setJoiningDate(data?.joining_date || null);
     } catch (e) {
       if (requestId !== calendarRequest.current) return;
+      // A failed background refresh keeps the calendar already shown.
+      if (silent) return;
       setCalendar(null);
       setError(e.message || "Unable to load attendance.");
     } finally {
@@ -241,6 +251,10 @@ function UserAttendance({ session }) {
       const disposition = response.headers.get("content-disposition") || "";
       const match = disposition.match(/filename="?([^";]+)"?/i);
       const filename = match?.[1] || `Employee_Attendance_${selectedEmployee?.employee_id || "employee"}_${MONTH_NAMES[month - 1]}_${year}.xlsx`;
+      if (isNativeApp()) {
+        await saveFileInApp(blob, filename);
+        return;
+      }
       const url = URL.createObjectURL(blob);
       const link = document.createElement("a");
       link.href = url;
@@ -257,6 +271,9 @@ function UserAttendance({ session }) {
   }, [selectedUserId, year, month, headers, selectedEmployee]);
 
   useEffect(() => { loadAttendance(); }, [loadAttendance]);
+  // Approvals and corrections arrive as change events; biometric punches have
+  // no such signal, so also poll once a minute while the page is visible.
+  useLiveRefresh(() => loadAttendance({ silent: true }), { enabled: Boolean(selectedUserId), intervalMs: 60000 });
   useEffect(() => {
     monthlyRequest.current += 1;
     setMonthlyDetails(null); setMonthlyDetailsError(""); setMonthlyDetailsLoading(false);
@@ -272,11 +289,17 @@ function UserAttendance({ session }) {
       <div className="d-flex justify-content-between align-items-center mb-4">
         <div>
           <h2 className="mb-1">Employee Attendance</h2>
-          <p className="text-muted mb-0">View any employee's monthly attendance calendar (read-only)</p>
+          <p className="text-muted mb-0">
+            {canExport
+              ? "View any employee's monthly attendance calendar (read-only)"
+              : "View the monthly attendance of employees allocated under your authority (read-only)"}
+          </p>
         </div>
-        <button type="button" className="btn btn-primary" onClick={() => setShowAttendanceExport(true)}>
-          <i className="bi bi-file-earmark-excel me-2" />Export Attendance
-        </button>
+        {canExport && (
+          <button type="button" className="btn btn-primary" onClick={() => setShowAttendanceExport(true)}>
+            <i className="bi bi-file-earmark-excel me-2" />Export Attendance
+          </button>
+        )}
       </div>
 
       <div className="card mb-4">
@@ -379,16 +402,18 @@ function UserAttendance({ session }) {
                   <i className="bi bi-eye me-1"></i>
                   {monthlyDetailsLoading ? "Loading..." : "View Attendance"}
                 </button>
-                <button
-                  type="button"
-                  className="btn btn-success btn-sm"
-                  onClick={downloadMonthlyExcel}
-                  disabled={loading || exportLoading || !reportAvailable}
-                  title={reportAvailable ? undefined : "Available for the current and past months"}
-                >
-                  <i className="bi bi-file-earmark-excel me-1"></i>
-                  {exportLoading ? "Preparing Excel..." : "Download Excel"}
-                </button>
+                {canExport && (
+                  <button
+                    type="button"
+                    className="btn btn-success btn-sm"
+                    onClick={downloadMonthlyExcel}
+                    disabled={loading || exportLoading || !reportAvailable}
+                    title={reportAvailable ? undefined : "Available for the current and past months"}
+                  >
+                    <i className="bi bi-file-earmark-excel me-1"></i>
+                    {exportLoading ? "Preparing Excel..." : "Download Excel"}
+                  </button>
+                )}
                 <button type="button" className="btn btn-outline-secondary btn-sm" onClick={loadAttendance} disabled={loading}>
                   <i className="bi bi-arrow-clockwise me-1"></i>Refresh
                 </button>
@@ -456,6 +481,7 @@ function UserAttendance({ session }) {
                     ["Weekly Off Days", summary.weekly_off_days ?? 0],
                     ["Holiday Days", summary.holiday_days ?? 0],
                     ["Monthly Permission Count", summary.permission_count ?? 0],
+                    ["Monthly Late Permission Count", summary.late_permission_count ?? 0],
                     ["Monthly Permission Total Duration", summary.permission_total_text || "00 Hours 00 Minutes"],
                     ["Medical Leave (ML) Days", summary.medical_leave_days ?? 0],
                     ["Normal Leave Days", summary.normal_leave_days ?? 0],
@@ -521,12 +547,13 @@ function UserAttendance({ session }) {
                           <td className="text-nowrap">{record.check_out_text}</td>
                           <td className="text-nowrap">{record.scheduled_work_start_time || "—"} / {record.scheduled_work_end_time || "—"}</td>
                           <td>{record.attendance_category}</td>
-                          <td>{record.attendance_source_label || record.attendance_source || "—"}</td>
+                          <td>{record.attendance_source_label || record.attendance_source || "—"}<WfhManualBadge summary={record.wfh_manual} className="d-block mt-1" /></td>
                           <td style={{ minWidth: 200 }}>
                             {record.permissions?.length ? (
                               <>
                                 {record.permissions.map((item, index) => (
                                   <div key={`${item.start_time}-${index}`} className="small mb-1">
+                                    {item.permission_type === "late_permission" && <span className="badge text-bg-primary me-1">Late Permission</span>}
                                     <span className="fw-semibold">{item.start_text} – {item.end_text}</span>
                                     <span className="text-muted"> · {item.duration_text}</span>
                                     <span className="badge text-bg-success ms-1">{item.status}</span>
@@ -638,7 +665,7 @@ function UserAttendance({ session }) {
           </div>
         </div>
       )}
-      {showAttendanceExport && (
+      {canExport && showAttendanceExport && (
         <AttendanceExportModal
           departments={departments}
           getHeaders={getHeaders}

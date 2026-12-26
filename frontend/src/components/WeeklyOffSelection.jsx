@@ -1,6 +1,8 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { HRONE_API_BASE } from "../config/api.js";
 
+import { BulkActionBar, RowCheckbox, useBulkSelection } from "./BulkApproval";
+
 const API_URL = `${HRONE_API_BASE}/api/attendance-requests/weekly-offs`;
 const LEAVE_API_URL = `${HRONE_API_BASE}/api/leave`;
 
@@ -65,7 +67,7 @@ function displayStatus(request) {
   return String(request?.status || "Unknown").replace(/_/g, " ");
 }
 
-function WeeklyOffSelection({ user }) {
+function WeeklyOffSelection({ user, approvalOnly = false, showApprovalQueue = true }) {
   const isHrAdmin = ["hr admin", "administrator"].includes(String(user?.role || "").trim().toLowerCase());
   const [data, setData] = useState(null);
   const [pending, setPending] = useState([]);
@@ -84,6 +86,9 @@ function WeeklyOffSelection({ user }) {
   }, [error, success]);
   const [approvalStatus, setApprovalStatus] = useState(null);
   const [statusLoading, setStatusLoading] = useState(false);
+  const [queueSearch, setQueueSearch] = useState("");
+  const [queueMonth, setQueueMonth] = useState("");
+  const [queueKind, setQueueKind] = useState("all");
 
   const openApprovalStatus = async (requestId) => {
     setStatusLoading(true);
@@ -165,7 +170,7 @@ function WeeklyOffSelection({ user }) {
       const requests = Array.isArray(saved?.requests) ? saved.requests : [];
       const firstRequest = requests[0];
       const chain = Array.isArray(firstRequest?.approval_chain) ? firstRequest.approval_chain : [];
-      const sequence = chain.map((step) => `${step.approver_name || ({ reporting_manager: "Reporting Manager", line_manager: "Line Manager" }[step.stage] || step.stage)}${step.approver_employee_id ? ` (Employee ID: ${step.approver_employee_id})` : ""}`).filter(Boolean);
+      const sequence = chain.map((step) => `${step.approver_name || ({ reporting_manager: "Reporting Manager", line_manager: "Line Manager", hod: "HOD", hr_admin: "HR Admin" }[step.stage] || step.stage)}${step.approver_employee_id ? ` (Employee ID: ${step.approver_employee_id})` : ""}`).filter(Boolean);
       const approvalMessage = sequence.length
         ? `Your Weekly Off request has been submitted successfully. Approval sequence: ${sequence.join(" → ")}. It is currently awaiting ${sequence[0]}'s approval; ${sequence[sequence.length - 1]} is the final authority.`
         : "Your Weekly Off request has been submitted successfully and requires Reporting Manager and Line Manager approval.";
@@ -211,6 +216,25 @@ function WeeklyOffSelection({ user }) {
     }
   };
 
+  const filteredPending = useMemo(() => {
+    const keyword = queueSearch.trim().toLowerCase();
+    return pending.filter((request) => {
+      const cancellation = request.status === "approved" && request.cancellation?.status === "pending";
+      if (queueKind === "requests" && cancellation) return false;
+      if (queueKind === "cancellations" && !cancellation) return false;
+      if (queueMonth && !String(request.attendance_date || "").startsWith(queueMonth)) return false;
+      return !keyword || [request.employee_name, request.employee_id, request.request_number, request.department]
+        .some((value) => String(value || "").toLowerCase().includes(keyword));
+    });
+  }, [pending, queueSearch, queueMonth, queueKind]);
+  // Bulk actions cover new Weekly Off requests; cancellations stay one by one.
+  const bulkIds = useMemo(() => filteredPending.filter((request) => request.status === "pending").map((request) => request.id), [filteredPending]);
+  const selection = useBulkSelection(bulkIds);
+  const labelFor = useCallback((id) => {
+    const request = pending.find((item) => item.id === id);
+    return request ? `${request.employee_name || "Employee"} (${request.employee_id}) · ${dateLabel(request.attendance_date)} · ${request.request_number}` : id;
+  }, [pending]);
+
   const decide = async (request, action, cancellation = false) => {
     const title = cancellation ? "cancellation" : "Weekly Off request";
     const remarks = window.prompt(`${action === "approve" ? "Approval" : "Rejection"} remarks for this ${title} (optional):`, "");
@@ -223,6 +247,7 @@ function WeeklyOffSelection({ user }) {
         method: "PUT",
         body: JSON.stringify({ action, remarks: remarks.trim() || null }),
       });
+      window.dispatchEvent(new Event("hrms-notifications-updated"));
       setSuccess(`${cancellation ? "Cancellation" : "Weekly Off request"} ${action === "approve" ? "approved" : "rejected"}.`);
       await loadData();
     } catch (requestError) {
@@ -234,15 +259,16 @@ function WeeklyOffSelection({ user }) {
 
   return (
     <section aria-labelledby="weekly-off-heading">
-      <div className="mb-3">
+      {!approvalOnly && <div className="mb-3">
         <h3 id="weekly-off-heading" className="h4 mb-1">Weekly Off Selection</h3>
         <p className="text-muted mb-0">Choose from today through {dateLabel(data?.last_date)}. You can select dates within your remaining monthly entitlement.</p>
-      </div>
+      </div>}
       {error ? <div className="alert alert-danger" role="alert">{error}</div> : success ? <div className="alert alert-success" role="status">{success}</div> : null}
       {loading ? (
         <div className="card border-0 shadow-sm"><div className="card-body text-center py-5"><span className="spinner-border spinner-border-sm me-2" role="status" />Loading Weekly Off details...</div></div>
       ) : (
         <>
+          {!approvalOnly && <>
           <div className="row g-3 mb-4">
             {(data?.monthly_entitlements || []).map((item) => (
               <div className="col-12 col-sm-6 col-lg-4" key={item.period}>
@@ -319,13 +345,15 @@ function WeeklyOffSelection({ user }) {
                         <div className="fw-semibold">{dateLabel(request.attendance_date)}</div>
                         <div className="small text-muted">Attendance at selection: {request.original_status}</div>
                         {request.previous_weekly_off_date && <div className="small text-muted mt-1">Previous Weekly Off: {dateLabel(request.previous_weekly_off_date)}</div>}
-                        <div className="mt-2"><span className={statusClass(request.status)}>{displayStatus(request)}</span>{cancellationPending && <span className="small text-warning-emphasis ms-2">Cancellation pending original approver approval</span>}</div>
+                        <div className="mt-2"><span className={statusClass(request.status)}>{displayStatus(request)}</span>{cancellationPending && <span className="small text-warning-emphasis ms-2">{request.cancellation.routing_problem && !request.cancellation.approver_id ? `Cancellation awaiting approver assignment: ${request.cancellation.routing_problem}` : request.cancellation.approver_name ? `Cancellation pending approval by ${request.cancellation.approver_name}` : "Cancellation pending original approver approval"}</span>}</div>
                         {request.cancellation?.status && !cancellationPending && <div className="small text-muted mt-1">Cancellation {request.cancellation.status}{request.cancellation.reviewed_by_name ? ` by ${request.cancellation.reviewed_by_name}` : ""}</div>}
                         <div className="small text-muted mt-2">
                           {request.status === "rejected"
                             ? `Rejection reason: ${request.review_comments || "No reason provided"}`
+                            : request.status === "pending" && request.routing_problem && !request.approver_id
+                              ? `Awaiting approver assignment: ${request.routing_problem}`
                             : request.status === "pending"
-                              ? `Pending ${request.approval_stage === "line_manager" ? "Line Manager" : request.approval_stage === "hr_admin" ? "HR Admin" : "Reporting Manager"} approval${request.approver_name ? ` · ${request.approver_name}` : ""}`
+                              ? `Pending ${({ line_manager: "Line Manager", hod: "HOD", hr_admin: "HR Admin" })[request.approval_stage] || "Reporting Manager"} approval${request.approver_name ? ` · ${request.approver_name}` : ""}`
                               : request.approval_reason || request.cancellation?.remarks || "Weekly Off request processed."}
                         </div>
                       </div>
@@ -339,18 +367,26 @@ function WeeklyOffSelection({ user }) {
             </div>
           </div>
 
-          {(isHrAdmin || pending.length > 0) && <div className="card border-0 shadow-sm">
+          </>}
+          {showApprovalQueue && (approvalOnly || isHrAdmin || pending.length > 0) && <div className="card border-0 shadow-sm">
             <div className="card-header bg-white d-flex flex-wrap justify-content-between align-items-center gap-2">
-              <div><h4 className="h5 mb-0">My Weekly Off approval queue</h4><small className="text-muted">Review Weekly Off requests and cancellation requests assigned to you.</small></div>
-              <span className="badge text-bg-warning">{pending.length} awaiting review</span>
+              <div><h4 className="h5 mb-0">Weekly Off Approvals</h4><small className="text-muted">Review Weekly Off requests and cancellation requests assigned to you.</small></div>
+              <span className="badge text-bg-warning">{pending.length} awaiting review{filteredPending.length !== pending.length ? ` · ${filteredPending.length} shown` : ""}</span>
             </div>
             <div className="card-body">
-              {pending.length ? <div className="weekly-off-scroll-list weekly-off-scroll-list--queue" aria-label="My Weekly Off approval queue">
-                {pending.map((request) => {
+              {pending.length > 0 && <div className="row g-2 align-items-end mb-3">
+                <div className="col-12 col-md-5"><label className="form-label small mb-1" htmlFor="wo-queue-search">Employee</label><input id="wo-queue-search" className="form-control form-control-sm" placeholder="Name, employee ID or request number" value={queueSearch} onChange={(event) => setQueueSearch(event.target.value)} /></div>
+                <div className="col-6 col-md-3"><label className="form-label small mb-1" htmlFor="wo-queue-month">Month</label><input id="wo-queue-month" type="month" className="form-control form-control-sm" value={queueMonth} onChange={(event) => setQueueMonth(event.target.value)} /></div>
+                <div className="col-6 col-md-3"><label className="form-label small mb-1" htmlFor="wo-queue-kind">Type</label><select id="wo-queue-kind" className="form-select form-select-sm" value={queueKind} onChange={(event) => setQueueKind(event.target.value)}><option value="all">All</option><option value="requests">New requests</option><option value="cancellations">Cancellations</option></select></div>
+                {(queueSearch || queueMonth || queueKind !== "all") && <div className="col-12 col-md-1"><button type="button" className="btn btn-light border btn-sm w-100" onClick={() => { setQueueSearch(""); setQueueMonth(""); setQueueKind("all"); }}>Reset</button></div>}
+              </div>}
+              <BulkActionBar module="weeklyOff" idPrefix="weekly-off" itemName="Weekly Off request" selection={selection} labelFor={labelFor} onDone={loadData} note="Cancellation requests are not included; decide those one at a time." />
+              {pending.length && !filteredPending.length ? <div className="text-center text-muted py-4">No Weekly Off requests match these filters.</div> : pending.length ? <div className="weekly-off-scroll-list weekly-off-scroll-list--queue" aria-label="My Weekly Off approval queue">
+                {filteredPending.map((request) => {
                     const cancellation = request.status === "approved" && request.cancellation?.status === "pending";
                     return <article className="weekly-off-request-card" key={request.id}>
                       <div className="weekly-off-request-card__details">
-                        <div className="fw-semibold">{request.employee_name || "Employee"} <span className="text-muted fw-normal">({request.employee_id})</span></div>
+                        <div className="fw-semibold d-flex align-items-center gap-2">{bulkIds.includes(request.id) && <RowCheckbox selection={selection} id={request.id} label={`Select ${request.request_number}`} />}<span>{request.employee_name || "Employee"} <span className="text-muted fw-normal">({request.employee_id})</span></span></div>
                         <div className="small mt-1">{dateLabel(request.attendance_date)} · Current attendance: {request.original_status}</div>
                         {request.previous_weekly_off_date && <div className="small text-muted mt-1">Previous Weekly Off: {dateLabel(request.previous_weekly_off_date)}</div>}
                         <div className="small text-muted mt-2">{cancellation ? "Cancellation request from original approver" : request.approval_reason || `Pending ${request.approval_stage === "line_manager" ? "Line Manager" : request.approval_stage === "hr_admin" ? "HR Admin" : "Reporting Manager"} approval`} · {request.request_number}</div>

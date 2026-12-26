@@ -327,3 +327,231 @@
   .wfh-modal-backdrop { align-items: flex-end; padding: 8px; }
   .wfh-today-modal { max-height: 88vh; padding: 16px; border-radius: 14px 14px 10px 10px; }
 }
+
+/* Privacy-first verified WFH punch map and responsive distance summary. */
+.wfh-punch-map-wrap { width: 100%; min-width: 0; }
+.wfh-punch-map { position: relative; width: 100%; height: auto; aspect-ratio: 5 / 3; min-height: 240px; min-width: 0; overflow: hidden; border: 1px solid var(--wfh-line, #e2e8f0); border-radius: 12px; background: #fff; }
+.wfh-punch-map svg { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: auto; }
+.wfh-punch-map-legend { display: flex; flex-wrap: wrap; gap: .55rem 1.1rem; margin-top: .65rem; color: var(--wfh-muted, #64748b); font-size: .78rem; }
+.wfh-punch-map-legend span { display: inline-flex; align-items: center; gap: .4rem; }
+.wfh-punch-map-legend i { display: inline-block; width: 9px; height: 9px; border-radius: 50%; background: #198754; }
+.wfh-punch-map-legend i.is-checkout { background: #dc3545; }
+.wfh-punch-map-legend i.is-radius { width: 12px; height: 12px; background: rgba(25,135,84,.15); border: 1px dashed #198754; }
+.wfh-gps-distance-row { display: flex; align-items: center; flex-wrap: wrap; gap: 1rem; min-width: 0; }
+.wfh-gps-distance-circle { width: 112px; height: 112px; flex: 0 0 112px; border: 7px solid #dbeafe; outline: 1px solid #93c5fd; border-radius: 50%; display: flex; flex-direction: column; align-items: center; justify-content: center; background: #eff6ff; color: #1e40af; text-align: center; }
+.wfh-gps-distance-circle strong { max-width: 100%; font-size: 1.25rem; line-height: 1.2; overflow-wrap: anywhere; }
+.wfh-gps-distance-circle span { margin-top: .2rem; font-size: .67rem; font-weight: 600; }
+.wfh-gps-distance-row > .small { flex: 1 1 220px; min-width: 0; }
+.wfh-gps-summary-card, .wfh-gps-summary-card .card-body { min-width: 0; }
+@media (max-width: 575.98px) {
+  .wfh-punch-map { min-height: 240px; }
+  .wfh-punch-map-legend { gap: .45rem .8rem; }
+  .wfh-gps-distance-row { align-items: center; }
+  .wfh-gps-distance-circle { width: 96px; height: 96px; flex-basis: 96px; border-width: 6px; }
+  .wfh-gps-distance-circle strong { font-size: 1.1rem; }
+  .wfh-gps-distance-row > .small { flex-basis: 100%; }
+  .wfh-gps-summary-card .card-body { padding: .9rem; }
+}
+
+
+/* WFH attendance mobile containment: keep actions, session history and
+   timeline content within their cards on narrow screens. */
+.wfh-page,
+.wfh-page > *,
+.wfh-page .wfh-card,
+.wfh-page .wfh-card-body,
+.wfh-page .table-responsive,
+.wfh-page .wfh-timeline,
+.wfh-page .wfh-track-wrap {
+  min-width: 0;
+  max-width: 100%;
+}
+.wfh-page .table-responsive {
+  width: 100%;
+  overflow-x: auto;
+  -webkit-overflow-scrolling: touch;
+}
+.wfh-page table {
+  width: 100%;
+  min-width: 0;
+}
+.wfh-page td,
+.wfh-page th,
+.wfh-page .wfh-item-main,
+.wfh-page .wfh-item-sub {
+  overflow-wrap: anywhere;
+  word-break: normal;
+}
+.wfh-page .wfh-big-actions,
+.wfh-page .wfh-actions,
+.wfh-page .wfh-hero-actions {
+  min-width: 0;
+  flex-wrap: wrap;
+}
+.wfh-page .wfh-big-actions .btn,
+.wfh-page .wfh-actions .btn {
+  min-width: 0;
+  max-width: 100%;
+  white-space: normal;
+}
+.wfh-page .wfh-track {
+  max-width: 100%;
+}
+@media (max-width: 767.98px) {
+  .wfh-page {
+    width: 100%;
+    padding-inline: 0;
+    gap: .8rem;
+  }
+  .wfh-page .wfh-card-head,
+  .wfh-page .wfh-card-body {
+    padding: .8rem;
+  }
+  .wfh-page .wfh-big-actions .btn {
+    flex: 1 1 100%;
+    width: 100%;
+  }
+  .wfh-page .wfh-stats {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .wfh-page .wfh-track-wrap {
+    padding: 1rem .35rem .2rem;
+  }
+  .wfh-page .wfh-track {
+    height: 42px;
+  }
+  .wfh-page .wfh-sub-title {
+    line-height: 1.4;
+    overflow-wrap: anywhere;
+  }
+}
+@media (max-width: 420px) {
+  .wfh-page .table-responsive table {
+    font-size: .78rem;
+  }
+  .wfh-page .table-responsive th,
+  .wfh-page .table-responsive td {
+    padding: .35rem .3rem;
+    vertical-align: middle;
+  }
+}
+
+.wfh-page .wfh-card {
+  overflow: hidden;
+}
+.wfh-page .wfh-card-body > *,
+.wfh-page .wfh-card-head > * {
+  min-width: 0;
+  max-width: 100%;
+}
+
+/* Shared WFH map markers and path interaction. */
+.wfh-map-marker[role="button"]:focus-visible { outline: none; }
+.wfh-map-marker { pointer-events: visiblePainted; }
+.wfh-map-marker:focus-visible { filter: drop-shadow(0 0 4px rgba(37, 99, 235, .8)); }
+.wfh-map-marker-selection { fill: none; stroke: #1d4ed8; stroke-width: 3; stroke-dasharray: 3 2; }
+.wfh-map-movement-hit { fill: none; stroke: transparent; stroke-width: 16; cursor: pointer; pointer-events: stroke; }
+.wfh-map-movement-hit[role="button"]:focus-visible { outline: none; stroke: rgba(37, 99, 235, .42); stroke-width: 7; }
+
+/* WFH Live Tracking – responsive live location dashboard */
+.wfh-live-page { min-width: 0; max-width: 100%; overflow-x: clip; }
+.wfh-live-title-icon { width: 38px; height: 38px; display: inline-flex; align-items: center; justify-content: center; border-radius: 11px; color: #1457a6; background: #eaf2ff; font-size: 1.1rem; }
+.wfh-live-refresh-text { color: #64748b; font-size: .78rem; }
+.wfh-live-map-card, .wfh-live-employee-card { min-width: 0; border-radius: 14px; }
+.wfh-live-map { height: auto; aspect-ratio: 5 / 3; min-height: 0; position: relative; overflow: hidden; background: #f8fafc; }
+.wfh-live-map svg { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; }
+.wfh-live-map-empty { position: absolute; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 8px; padding: 24px; text-align: center; color: #64748b; }
+.wfh-live-map-empty > i { font-size: 2.2rem; color: #8ba0b8; }
+.wfh-live-map-empty strong { color: #334155; }
+.wfh-live-map-empty span { max-width: 440px; font-size: .85rem; }
+.wfh-live-detail-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
+.wfh-live-detail-grid > div { min-width: 0; display: flex; flex-direction: column; gap: 3px; }
+.wfh-live-detail-grid span { color: #718096; font-size: .72rem; }
+.wfh-live-detail-grid strong { color: #263449; font-size: .82rem; overflow-wrap: anywhere; }
+.wfh-live-employee-card .card-body { min-width: 0; }
+@media (max-width: 575.98px) {
+  .wfh-live-page { padding-left: 10px !important; padding-right: 10px !important; }
+  .wfh-live-header .h4 { font-size: 1.15rem; }
+  .wfh-live-map { height: auto; aspect-ratio: 5 / 3; min-height: 0; }
+  .wfh-live-map-card .card-header, .wfh-live-map-card .card-footer { padding-left: 12px; padding-right: 12px; }
+  .wfh-live-detail-grid { gap: 10px; }
+  .wfh-live-refresh-text { width: 100%; }
+}
+
+/* WFH live tracking: compact filters and independently scrollable employee list. */
+.wfh-live-filters { border-radius: 14px; }
+.wfh-live-filters .form-label { color: #475569; margin-bottom: .3rem; }
+.wfh-live-employee-scroll { max-height: 720px; overflow-y: auto; overflow-x: hidden; padding: 2px 5px 12px 2px; overscroll-behavior: contain; }
+.wfh-live-employee-scroll::-webkit-scrollbar { width: 8px; }
+.wfh-live-employee-scroll::-webkit-scrollbar-thumb { background: #cbd5e1; border-radius: 99px; }
+
+@media (max-width: 575.98px) {
+  .wfh-live-employee-scroll { max-height: 620px; }
+  .wfh-live-filters { padding: .75rem !important; }
+}
+.wfh-live-map-zoom { position: absolute; z-index: 3; top: 12px; right: 12px; display: flex; flex-direction: column; gap: 5px; }
+.wfh-live-map-zoom .btn { min-width: 34px; min-height: 34px; font-size: 1.1rem; font-weight: 700; border: 1px solid #cbd5e1; box-shadow: 0 1px 5px rgba(15,23,42,.15); }
+
+
+/* WFH live map interaction */
+.wfh-live-map svg { z-index:2; }
+.wfh-live-map-zoom { position:absolute; z-index:3; top:12px; right:12px; display:flex; flex-direction:column; gap:5px; }
+.wfh-live-map { touch-action:pan-y; }
+@media(max-width:575.98px){ .wfh-live-map-zoom { top:8px; right:8px; } }
+.wfh-live-map { cursor:grab; user-select:none; } .wfh-live-map:active { cursor:grabbing; }
+/* WFH verification progress (location → face → save) */
+.wfh-verify-steps { display: flex; gap: .5rem; list-style: none; margin: 0 0 .75rem; padding: 0; }
+.wfh-verify-steps li { flex: 1 1 0; min-width: 0; display: flex; align-items: center; gap: .4rem; font-size: .8rem; color: #64748b; }
+.wfh-verify-steps li > span:last-child { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.wfh-verify-step-dot { flex: 0 0 auto; width: 1.6rem; height: 1.6rem; border-radius: 50%; display: inline-flex; align-items: center; justify-content: center; border: 2px solid #cbd5e1; background: #fff; font-weight: 600; font-size: .75rem; }
+.wfh-verify-steps li.is-active { color: #1d4ed8; font-weight: 600; }
+.wfh-verify-steps li.is-active .wfh-verify-step-dot { border-color: #2563eb; color: #2563eb; box-shadow: 0 0 0 3px rgba(37, 99, 235, .15); }
+.wfh-verify-steps li.is-done { color: #15803d; }
+.wfh-verify-steps li.is-done .wfh-verify-step-dot { border-color: #16a34a; background: #16a34a; color: #fff; }
+@media (max-width: 380px) { .wfh-verify-steps li { font-size: .72rem; } }
+
+/* Live face guide (WFH verification). The preview is mirrored like a selfie
+   camera so moving into the oval feels natural; the frames sent to the
+   server are taken from the unmirrored video. */
+.wfh-camera-frame { position: relative; }
+.wfh-camera-video { transform: scaleX(-1); }
+.wfh-face-guide-oval {
+  position: absolute;
+  left: 50%;
+  top: 46%;
+  width: min(46%, 230px);
+  aspect-ratio: 3 / 4;
+  transform: translate(-50%, -50%);
+  border: 4px dashed rgba(255, 255, 255, .85);
+  border-radius: 50%;
+  box-shadow: 0 0 0 9999px rgba(16, 24, 39, .35);
+  pointer-events: none;
+  transition: border-color .2s ease;
+}
+.wfh-face-guide-oval.is-ok { border-style: solid; border-color: #22c55e; }
+.wfh-face-guide-oval.is-warn { border-color: #f59e0b; }
+.wfh-face-guide-oval.is-info { border-color: #60a5fa; }
+.wfh-face-guide-message {
+  position: absolute;
+  left: .75rem;
+  right: .75rem;
+  bottom: .75rem;
+  padding: .6rem .8rem;
+  border-radius: 10px;
+  background: rgba(16, 24, 39, .82);
+  color: #fff;
+  font-weight: 700;
+  font-size: 1.05rem;
+  line-height: 1.3;
+  text-align: center;
+  pointer-events: none;
+}
+.wfh-face-guide-message.is-ok { background: rgba(21, 128, 61, .9); }
+.wfh-face-guide-message.is-warn { background: rgba(180, 83, 9, .92); }
+
+/* OpenStreetMap live map: the map styles live in components/WfhLeafletMap.css */
+.wfh-live-map-empty-overlay { z-index: 500; background: rgba(248, 250, 252, .82); pointer-events: none; }
+.wfh-legend-line { display: inline-block; width: 18px; height: 4px; border-radius: 2px; vertical-align: middle; margin-right: 4px; }
+@media (max-width: 575.98px) {
+  .wfh-live-map { aspect-ratio: auto; height: 60vh; min-height: 320px; }
+}

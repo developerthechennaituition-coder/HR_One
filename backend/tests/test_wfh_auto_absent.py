@@ -17,6 +17,7 @@ class WfhAutomaticAbsentTests(unittest.TestCase):
             "is_wfh_enabled": True,
             "wfh_permitted_from": "2026-10-27",
             "wfh_permitted_to": "2026-10-27",
+            "wfh_permitted_start_time": "09:00",
             "wfh_permitted_end_time": "18:00",
             "wfh_permitted_weekdays": ["tuesday"],
         }

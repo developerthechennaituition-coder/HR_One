@@ -2,6 +2,12 @@ import { useEffect, useRef, useState } from "react";
 
 import notificationSound from "../assets/notification.wav";
 import { getNotificationSnapshot } from "../services/notificationApi";
+import { SERVER_DATA_CHANGED_EVENT } from "../services/useLiveRefresh.js";
+
+const VISIBLE_POLL_MS = 3000;
+// Keep polling (slower) in a background tab so the notification sound still
+// alerts the user, without a request every 3 seconds from every hidden tab.
+const HIDDEN_POLL_MS = 15000;
 
 function NotificationBell({ onNavigate, onUnreadCountChange, onApprovalIndicatorsChange }) {
   const [unreadCount, setUnreadCount] = useState(0);
@@ -10,6 +16,8 @@ function NotificationBell({ onNavigate, onUnreadCountChange, onApprovalIndicator
   const audioUnlockedRef = useRef(false);
   const pendingSoundsRef = useRef(0);
   const snapshotInFlightRef = useRef(false);
+  const snapshotSignatureRef = useRef(null);
+  const lastSnapshotAtRef = useRef(0);
   const soundPlayingRef = useRef(false);
 
   useEffect(() => {
@@ -98,9 +106,23 @@ function NotificationBell({ onNavigate, onUnreadCountChange, onApprovalIndicator
     const loadSnapshot = async () => {
       if (authenticationExpired || snapshotInFlightRef.current) return;
       snapshotInFlightRef.current = true;
+      lastSnapshotAtRef.current = Date.now();
       try {
         const snapshot = await getNotificationSnapshot();
         if (cancelled) return;
+
+        // The snapshot changes whenever something new is addressed to this
+        // user: a notification, an approval decision or a pending request.
+        // Tell open pages so they refresh without a manual reload. (Unread
+        // count is left out: marking as read changes no page data.)
+        const signature = JSON.stringify([
+          [...(snapshot?.notification_ids || []), ...(snapshot?.leave_notification_ids || [])].map(String).sort(),
+          snapshot?.approval_indicators || {},
+        ]);
+        if (snapshotSignatureRef.current !== null && snapshotSignatureRef.current !== signature) {
+          window.dispatchEvent(new CustomEvent(SERVER_DATA_CHANGED_EVENT));
+        }
+        snapshotSignatureRef.current = signature;
 
         const ids = [
           ...(Array.isArray(snapshot?.notification_ids) ? snapshot.notification_ids : []),
@@ -149,14 +171,24 @@ function NotificationBell({ onNavigate, onUnreadCountChange, onApprovalIndicator
       }
     };
 
+    const tick = () => {
+      const hidden = document.visibilityState === "hidden";
+      if (Date.now() - lastSnapshotAtRef.current >= (hidden ? HIDDEN_POLL_MS : VISIBLE_POLL_MS) - 100) loadSnapshot();
+    };
+    const onVisibility = () => { if (document.visibilityState === "visible") loadSnapshot(); };
+
     loadSnapshot();
-    intervalId = window.setInterval(loadSnapshot, 3000);
+    intervalId = window.setInterval(tick, VISIBLE_POLL_MS);
     window.addEventListener("hrms-notifications-updated", loadSnapshot);
+    window.addEventListener("online", loadSnapshot);
+    document.addEventListener("visibilitychange", onVisibility);
 
     return () => {
       cancelled = true;
       window.clearInterval(intervalId);
       window.removeEventListener("hrms-notifications-updated", loadSnapshot);
+      window.removeEventListener("online", loadSnapshot);
+      document.removeEventListener("visibilitychange", onVisibility);
     };
   }, [onUnreadCountChange, onApprovalIndicatorsChange]);
 

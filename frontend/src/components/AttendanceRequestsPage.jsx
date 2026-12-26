@@ -1,7 +1,8 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import AttendanceRequestInbox from "./AttendanceRequestInbox";
 import TimeAdjustmentInbox from "./TimeAdjustmentInbox";
 import { listAttendanceRequestHistory, getAttendanceRequest, listAttendanceDepartments, formatRequestDateTime, REQUEST_STATUS_BADGES, REQUEST_STATUS_LABELS } from "../services/attendanceRequestApi";
+import useLiveRefresh from "../services/useLiveRefresh.js";
 
 const INITIAL_FILTERS = { status: "all", employee: "", department: "", period: "", attendance_date: "" };
 
@@ -14,13 +15,17 @@ function ApprovalHistory() {
   const [error, setError] = useState("");
   const [departments, setDepartments] = useState([]);
   useEffect(() => { listAttendanceDepartments().then(setDepartments).catch(() => setDepartments([])); }, []);
-  const load = useCallback(async () => {
-    setLoading(true);
-    try { setItems(await listAttendanceRequestHistory(applied)); setError(""); }
-    catch (e) { setError(e.message || "Unable to load approval history."); }
-    finally { setLoading(false); }
+  const historyLoadRef = useRef(0);
+  const load = useCallback(async ({ silent = false } = {}) => {
+    const requestId = ++historyLoadRef.current;
+    const current = () => requestId === historyLoadRef.current;
+    if (!silent) setLoading(true);
+    try { const result = await listAttendanceRequestHistory(applied); if (current()) { setItems(result); setError(""); } }
+    catch (e) { if (!silent && current()) setError(e.message || "Unable to load approval history."); }
+    finally { if (current()) setLoading(false); }
   }, [applied]);
   useEffect(() => { load(); }, [load]);
+  useLiveRefresh(() => load({ silent: true }));
   const open = async (id) => {
     try { setSelected(await getAttendanceRequest(id)); setError(""); }
     catch (e) { setError(e.message || "Unable to open request history."); }
@@ -59,7 +64,12 @@ function ApprovalHistory() {
 }
 
 export default function AttendanceRequestsPage() {
-  const [tab, setTab] = useState("attendance");
+  // The Approval Inbox can ask for a specific tab when it sends the user here.
+  const [tab, setTab] = useState(() => {
+    const requested = sessionStorage.getItem("hrms_attendance_requests_tab");
+    sessionStorage.removeItem("hrms_attendance_requests_tab");
+    return ["attendance", "time", "history"].includes(requested) ? requested : "attendance";
+  });
   const tabs = [{id:"attendance",label:"Attendance Requests"},{id:"time",label:"Check-In / Check-Out Time Adjustments"},{id:"history",label:"Approval History"}];
   return <div className="container-fluid px-0">
     <div className="mb-3"><h4 className="mb-1">Attendance Requests & Approvals</h4><p className="text-muted mb-0">Review attendance correction requests, time adjustments and previous approval responses.</p></div>

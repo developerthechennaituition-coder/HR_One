@@ -1,0 +1,8 @@
+{
+  "appId": "com.hrone.hrms",
+  "appName": "HRMS",
+  "webDir": "dist",
+  "android": {
+    "useLegacyBridge": true
+  }
+}

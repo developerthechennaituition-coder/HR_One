@@ -12,6 +12,9 @@ import {
   respondToAttendanceRequest,
 } from "../services/attendanceRequestApi";
 import { DateDecisionList } from "./MyAttendanceRequests";
+import { readStoredSession } from "../auth";
+import { BulkActionBar, RowCheckbox, SelectAllCheckbox, useBulkSelection } from "./BulkApproval";
+import useLiveRefresh from "../services/useLiveRefresh.js";
 
 const EMPTY_FILTERS = { status: "pending", employee: "", department: "", period: "", attendance_date: "" };
 
@@ -118,19 +121,27 @@ function AttendanceRequestInbox() {
     return [...names.values()].sort((a, b) => a.localeCompare(b));
   }, [departmentOptions]);
 
-  const loadRequests = useCallback(async () => {
-    setLoading(true);
+  // Only the latest load may update the list (a background refresh started
+  // before a filter change must not overwrite the filtered results).
+  const requestsLoadRef = useRef(0);
+  const loadRequests = useCallback(async ({ silent = false } = {}) => {
+    const requestId = ++requestsLoadRef.current;
+    if (!silent) setLoading(true);
     try {
-      setRequests(await listAttendanceRequests(appliedFilters));
+      const result = await listAttendanceRequests(appliedFilters);
+      if (requestId !== requestsLoadRef.current) return;
+      setRequests(result);
       setError("");
     } catch (loadError) {
-      setError(loadError.message);
+      if (!silent && requestId === requestsLoadRef.current) setError(loadError.message);
     } finally {
-      setLoading(false);
+      if (requestId === requestsLoadRef.current) setLoading(false);
     }
   }, [appliedFilters]);
 
   useEffect(() => { loadRequests(); }, [loadRequests]);
+  // New requests and decisions by other approvers appear without a reload.
+  useLiveRefresh(() => loadRequests({ silent: true }));
 
   // Opened from a notification's "Review & Respond" action (see Leave.jsx).
   useEffect(() => {
@@ -261,6 +272,23 @@ function AttendanceRequestInbox() {
     }
   };
 
+  // Rows this user can decide now: assigned to them, or at the final HR Admin
+  // stage for any HR Admin (the server re-checks every request).
+  const sessionUser = readStoredSession()?.user || {};
+  const myId = String(sessionUser.id || "");
+  const iAmHrAdmin = ["hr admin", "administrator"].includes(String(sessionUser.role || "").trim().toLowerCase());
+  const canBulkDecide = (request) => request.status === "pending" && request.request_type !== "weekly_off_selection" &&
+    request.user_id !== myId &&
+    (request.current_approver_id === myId || (iAmHrAdmin && (!request.approval_chain?.length || request.current_approver_stage === "hr_admin")));
+  const bulkIds = useMemo(() => requests.filter(canBulkDecide).map((request) => request.id),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [requests, myId, iAmHrAdmin]);
+  const selection = useBulkSelection(bulkIds);
+  const labelFor = useCallback((id) => {
+    const request = requests.find((item) => item.id === id);
+    return request ? `${request.request_number} · ${request.employee_name} (${request.employee_id}) · ${(request.dates || []).length} date(s)` : id;
+  }, [requests]);
+
   const applyFilters = (event) => {
     event.preventDefault();
     setAppliedFilters(filters);
@@ -321,18 +349,28 @@ function AttendanceRequestInbox() {
         {error && <div className="alert alert-danger py-2" role="alert">{error}</div>}
         {success && <div className="alert alert-success py-2" role="status">{success}</div>}
 
+        <BulkActionBar
+          module="attendanceRequest"
+          itemName="attendance request"
+          selection={selection}
+          labelFor={labelFor}
+          onDone={loadRequests}
+          note="At the final HR Admin stage, every date is approved with the status and times the employee requested. A request that needs a different status or times is skipped and stays pending, so you can review it date by date. At a manager stage, the request is forwarded to the next approver."
+        />
+
         <div className="table-responsive" style={{ maxHeight: "55vh", overflowY: "auto", overscrollBehavior: "contain" }}>
           <table className="table table-hover align-middle mb-0">
             <thead className="table-light position-sticky top-0">
-              <tr><th>Request ID</th><th>Employee</th><th>Department</th><th>Submitted</th><th>Requested dates</th><th>Status</th><th>Action</th></tr>
+              <tr><th style={{ width: 36 }}><SelectAllCheckbox selection={selection} id="ar-select-all-header" label="Select all actionable requests" /></th><th>Request ID</th><th>Employee</th><th>Department</th><th>Submitted</th><th>Requested dates</th><th>Status</th><th>Action</th></tr>
             </thead>
             <tbody>
               {loading && !requests.length ? (
-                <tr><td colSpan="7" className="text-center text-muted py-4">Loading attendance requests...</td></tr>
+                <tr><td colSpan="8" className="text-center text-muted py-4">Loading attendance requests...</td></tr>
               ) : requests.length === 0 ? (
-                <tr><td colSpan="7" className="text-center text-muted py-4">No attendance requests match these filters.</td></tr>
+                <tr><td colSpan="8" className="text-center text-muted py-4">No attendance requests match these filters.</td></tr>
               ) : requests.map((request) => (
-                <tr key={request.id}>
+                <tr key={request.id} className={selection.isSelected(request.id) ? "table-active" : undefined}>
+                  <td>{bulkIds.includes(request.id) && <RowCheckbox selection={selection} id={request.id} label={`Select ${request.request_number}`} />}</td>
                   <td className="fw-semibold">{request.request_number}</td>
                   <td>{request.employee_name}<div className="small text-muted">{request.employee_id}</div></td>
                   <td>{request.department || "—"}</td>

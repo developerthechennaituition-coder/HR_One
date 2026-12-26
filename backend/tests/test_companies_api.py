@@ -36,6 +36,7 @@ class CompanyApiTests(unittest.TestCase):
 
 class EmployeeApiTests(unittest.TestCase):
     def setUp(self):
+        self.company_id = ObjectId("507f1f77bcf86cd799439011")
         self.employee_id = ObjectId("60b5d1e38f9e7f1d8823cbaa")
         self.payload = EmployeePayload(
             employee_id="EMP-1001",
@@ -63,7 +64,7 @@ class EmployeeApiTests(unittest.TestCase):
                 status="Active",
             )
 
-    @patch("app.main.employees_collection")
+    @patch("app.core_routes.employees_collection")
     def test_create_employee_persists_record(self, collection):
         collection.insert_one.return_value.inserted_id = self.employee_id
 
@@ -77,9 +78,9 @@ class EmployeeApiTests(unittest.TestCase):
 
     def test_expected_employee_routes_are_registered(self):
         routes = {
-            (route.path, method)
-            for route in app.routes
-            for method in (route.methods or set())
+            (path, method)
+            for path, operations in app.openapi()["paths"].items()
+            for method in operations
         }
         expected_routes = {
             ("/api/employees", "GET"),
@@ -91,8 +92,8 @@ class EmployeeApiTests(unittest.TestCase):
         self.assertTrue(expected_routes.issubset(routes))
 
     def test_valid_create_payload_is_accepted(self):
-        self.assertEqual(self.payload.legal_entity, "Test Entity")
-        self.assertEqual(self.payload.model_dump()["company"], "Test Company")
+        self.assertEqual(self.payload.employee_name, "Anand Kumar")
+        self.assertEqual(self.payload.model_dump()["department"], "Engineering")
 
     def test_blank_create_payload_is_rejected(self):
         with self.assertRaises(ValidationError):
@@ -103,9 +104,10 @@ class EmployeeApiTests(unittest.TestCase):
                 location="Chennai",
             )
 
-    @patch("app.main.companies_collection")
+    @patch("app.core_routes.companies_collection")
     def test_create_persists_company(self, collection):
         collection.insert_one.return_value.inserted_id = self.company_id
+        collection.find_one.return_value = None
 
         response = create_company(self.payload)
 
@@ -115,8 +117,8 @@ class EmployeeApiTests(unittest.TestCase):
         self.assertTrue(inserted["is_active"])
         self.assertEqual(response["id"], str(self.company_id))
 
-    @patch("app.main.get_active_company")
-    @patch("app.main.companies_collection")
+    @patch("app.core_routes.get_active_company")
+    @patch("app.core_routes.companies_collection")
     def test_update_changes_existing_company(self, collection, get_active):
         now = datetime.now(timezone.utc)
         get_active.return_value = {
@@ -134,7 +136,7 @@ class EmployeeApiTests(unittest.TestCase):
         self.assertEqual(update["company"], "Test Company")
         self.assertEqual(response["id"], str(self.company_id))
 
-    @patch("app.main.companies_collection")
+    @patch("app.core_routes.companies_collection")
     def test_deactivate_retains_record_as_inactive(self, collection):
         collection.update_one.return_value.matched_count = 1
 
@@ -153,9 +155,9 @@ class EmployeeApiTests(unittest.TestCase):
 
     def test_expected_company_routes_are_registered(self):
         routes = {
-            (route.path, method)
-            for route in app.routes
-            for method in (route.methods or set())
+            (path, method)
+            for path, operations in app.openapi()["paths"].items()
+            for method in operations
         }
         expected_routes = {
             ("/api/companies", "GET"),
@@ -166,7 +168,7 @@ class EmployeeApiTests(unittest.TestCase):
         }
         self.assertTrue(expected_routes.issubset(routes))
 
-    @patch("app.main.companies_collection")
+    @patch("app.core_routes.companies_collection")
     def test_missing_company_returns_backend_error(self, collection):
         collection.update_one.return_value.matched_count = 0
 
@@ -201,9 +203,9 @@ class OrganizationModelTests(unittest.TestCase):
 
     def test_organization_routes_are_registered(self):
         routes = {
-            (route.path, method)
-            for route in app.routes
-            for method in (route.methods or set())
+            (path, method)
+            for path, operations in app.openapi()["paths"].items()
+            for method in operations
         }
         expected_routes = {
             ("/api/business-units", "GET"),
@@ -229,7 +231,7 @@ class OrganizationModelTests(unittest.TestCase):
         }
         self.assertTrue(expected_routes.issubset(routes))
 
-    @patch("app.main.business_units_collection")
+    @patch("app.core_routes.business_units_collection")
     def test_create_business_unit_persists_record(self, collection):
         collection.insert_one.return_value.inserted_id = ObjectId("507f1f77bcf86cd799439013")
 

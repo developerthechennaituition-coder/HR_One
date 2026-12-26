@@ -25,6 +25,23 @@ RED = "F4CCCC"
 ORANGE = "FCE4D6"
 PURPLE = "E4DFEC"
 BORDER = "D9E1F2"
+# Manual WFH punch (after repeated face verification failures), by status.
+MANUAL_PUNCH_FILLS = {"pending": "FFF2CC", "approved": "DDEBF7", "rejected": "F4CCCC"}
+
+
+def manual_punch_text(summary: Any) -> str:
+    """The row's `wfh_manual` summary (attendance.wfh_manual_summary) as text."""
+    if not isinstance(summary, dict):
+        return "—"
+    return str(summary.get("label") or summary.get("status") or "—")
+
+
+def manual_punch_fill(summary: Any) -> str | None:
+    return MANUAL_PUNCH_FILLS.get(summary.get("status")) if isinstance(summary, dict) else None
+
+
+def manual_punch_days(rows: list[dict[str, Any]]) -> int:
+    return sum(1 for row in rows if isinstance(row.get("wfh_manual"), dict))
 
 
 def _duration_text(minutes: Any) -> str:
@@ -201,7 +218,8 @@ def _summary_metrics(rows: list[dict[str, Any]]) -> list[list[tuple[str, Any]]]:
         [("Net Working Time", _duration_text(working)), ("Break Time", _duration_text(breaks)), ("Total Duration", _duration_text(elapsed))],
         [("Present Days", counts["Present Days"]), ("Absent Days", counts["Absent Days"]), ("Leave Days", counts["Leave Days"]), ("Holidays", counts["Holidays"])],
         [("Weekly Off", counts["Weekly Off"]), ("Medical Leave", counts["Medical Leave"]), ("Permission Count", permission_count), ("Permission Duration", _duration_text(permission))],
-        [("Half-Day Present", half_count), ("First Half Present", first_count), ("Second Half Present", second_count), ("Issue Count", counts["Attendance Issue"])],
+        [("Half-Day Present", half_count), ("First Half Present", first_count), ("Second Half Present", second_count), ("Issue Count", counts["Attendance Issue"]),
+         ("Manual WFH Punch Days", manual_punch_days(rows))],
         [("Approved OT", _duration_text(sum(int(r.get("overtime_minutes") or 0) for r in rows))),
          ("Compensatory Time Due", _duration_text(sum(int(r.get("compensatory_time_due_minutes") or 0) for r in rows))),
          ("Compensatory Time Earned", _duration_text(sum(int(r.get("compensatory_time_earned_minutes") or 0) for r in rows))),
@@ -231,9 +249,10 @@ def build_multi_employee_attendance_workbook(
         "First Half Status", "Second Half Status", "Early Going By", "Late Going By",
         "Holiday / Leave Details", "Remarks", "Approved OT", "OT Reason",
         "Compensatory Time Due", "Compensatory Time Earned",
-        "Compensatory Time Settled", "Compensatory Time Pending",
+        "Compensatory Time Settled", "Compensatory Time Pending", "Manual WFH Punch",
     ]
-    widths = [8, 15, 13, 14, 14, 16, 18, 16, 34, 34, 22, 18, 22, 19, 22, 18, 18, 17, 17, 27, 34, 16, 30, 22, 22, 22, 22]
+    widths = [8, 15, 13, 14, 14, 16, 18, 16, 34, 34, 22, 18, 22, 19, 22, 18, 18, 17, 17, 27, 34, 16, 30, 22, 22, 22, 22, 34]
+    manual_col = len(daily_headers)
     last_col = len(daily_headers)
     thin = Side(style="thin", color=BORDER)
 
@@ -420,13 +439,14 @@ def build_multi_employee_attendance_workbook(
                 _duration_text(int(item.get("compensatory_time_earned_minutes") or 0)),
                 _duration_text(int(item.get("compensatory_time_settled_minutes") or 0)),
                 _duration_text(int(item.get("compensatory_time_pending_minutes") or 0)),
+                manual_punch_text(item.get("wfh_manual")),
             ]
             for col, value in enumerate(values, 1):
                 cell = ws.cell(current_row, col, value)
                 cell.alignment = Alignment(
-                    vertical="top" if col in (9, 10, 23) else "center",
-                    horizontal="left" if col in (9, 10, 20, 21, 23) else "center",
-                    wrap_text=col in (9, 10, 11, 20, 21, 23),
+                    vertical="top" if col in (9, 10, 23, manual_col) else "center",
+                    horizontal="left" if col in (9, 10, 20, 21, 23, manual_col) else "center",
+                    wrap_text=col in (9, 10, 11, 20, 21, 23, manual_col),
                 )
                 cell.border = Border(bottom=thin)
                 if serial % 2 == 0:
@@ -437,6 +457,8 @@ def build_multi_employee_attendance_workbook(
                     fill = _status_fill(value)
                     if fill:
                         cell.fill = PatternFill("solid", fgColor=fill)
+                if col == manual_col and manual_punch_fill(item.get("wfh_manual")):
+                    cell.fill = PatternFill("solid", fgColor=manual_punch_fill(item.get("wfh_manual")))
             multiline_counts = [str(values[index] or "").count("\n") + 1 for index in (8, 14, 15, 22, 25, 26)]
             ws.row_dimensions[current_row].height = max(30, min(180, 22 * max(multiline_counts or [1])))
             current_row += 1

@@ -41,6 +41,10 @@ const emptyForm = {
   status: "ACTIVE",
 };
 
+const isLeaveNotificationRecord = (notification) =>
+  notification.notification_kind === "leave" &&
+  Boolean(notification.leave_notification_id);
+
 
 function NotificationManagement({ user = {}, onNavigate }) {
   const [notifications, setNotifications] = useState([]);
@@ -53,6 +57,7 @@ function NotificationManagement({ user = {}, onNavigate }) {
   const [error, setError] = useState("");
   const [success, setSuccess] = useState("");
   const [dateFilter, setDateFilter] = useState("");
+  const [searchQuery, setSearchQuery] = useState("");
   const [starFilter, setStarFilter] = useState("all");
   const [readFilter, setReadFilter] = useState("all");
   const [notificationCategory, setNotificationCategory] = useState("normal");
@@ -115,11 +120,19 @@ function NotificationManagement({ user = {}, onNavigate }) {
     const created = item.created_at ? parseInstant(item.created_at) : null;
     const dateMatches = !dateFilter || (created && !Number.isNaN(created.getTime()) &&
       new Intl.DateTimeFormat("en-CA", { timeZone: getOrganizationTimezone() }).format(created) === dateFilter);
-    const starredMatches = starFilter === "all" ||
-      (starFilter === "starred" ? Boolean(item.is_starred) : !item.is_starred);
+    const pinnedMatches = starFilter === "all" ||
+      (starFilter === "pinned" ? Boolean(item.is_starred) : !item.is_starred);
     const readMatches = readFilter === "all" || (readFilter === "read" ? Boolean(item.is_read) : !item.is_read);
     const categoryMatches = notificationCategory === "all" || (notificationCategory === "leave" ? item.notification_kind === "leave" : item.notification_kind !== "leave");
-    return dateMatches && starredMatches && readMatches && categoryMatches;
+    const query = searchQuery.trim().toLocaleLowerCase();
+    const searchable = [
+      item.title, item.message, item.body, item.employee_name, item.employee_id,
+      item.created_by_name, item.created_by_employee_id, item.sender_name,
+      item.notification_type, item.notification_kind, item.category,
+      item.recipient_name, item.recipient_employee_id, item.birthday_employee_id,
+    ].filter(value => value != null).join(" ").toLocaleLowerCase();
+    const searchMatches = !query || searchable.includes(query);
+    return dateMatches && pinnedMatches && readMatches && categoryMatches && searchMatches;
   });
 
   const updateForm = (event) => {
@@ -250,7 +263,7 @@ function NotificationManagement({ user = {}, onNavigate }) {
   };
 
   const toggleStar = (item) => mutateNotification(async (notification) => {
-    if (notification.notification_kind === "leave") {
+    if (isLeaveNotificationRecord(notification)) {
       return notification.is_starred
         ? unstarLeaveNotification(notification.leave_notification_id)
         : starLeaveNotification(notification.leave_notification_id);
@@ -260,12 +273,37 @@ function NotificationManagement({ user = {}, onNavigate }) {
       : starNotification(notification.id);
   }, item);
 
-  const markRead = (item) => mutateNotification(async (notification) => {
-    if (notification.notification_kind === "leave") {
-      return markLeaveNotificationRead(notification.leave_notification_id);
+  const markRead = async (item) => {
+    const wasRead = Boolean(item.is_read);
+    const wasAcknowledged = Boolean(item.is_acknowledged);
+    setNotifications((current) => current.map((notification) =>
+      notification.id === item.id
+        ? { ...notification, is_read: true, is_acknowledged: true }
+        : notification
+    ));
+    setError("");
+    try {
+      if (isLeaveNotificationRecord(item)) {
+        await markLeaveNotificationRead(item.leave_notification_id);
+      } else {
+        await acknowledgeNotification(item.id);
+      }
+    } catch (requestError) {
+      setNotifications((current) => current.map((notification) =>
+        notification.id === item.id
+          ? { ...notification, is_read: wasRead, is_acknowledged: wasAcknowledged }
+          : notification
+      ));
+      setError(requestError.message || "Unable to mark the notification as read.");
+      return;
     }
-    return acknowledgeNotification(notification.id);
-  }, item);
+    try {
+      await refresh();
+      window.dispatchEvent(new Event("hrms-notifications-updated"));
+    } catch (requestError) {
+      setError(requestError.message || "The notification was marked read, but the list could not be refreshed.");
+    }
+  };
 
   const removeNotification = (item) => {
     const confirmation = item.can_edit
@@ -273,7 +311,7 @@ function NotificationManagement({ user = {}, onNavigate }) {
       : "Delete this notification from your inbox?";
     if (!window.confirm(confirmation)) return;
     mutateNotification(async (notification) => {
-      if (notification.notification_kind === "leave") {
+      if (isLeaveNotificationRecord(notification)) {
         return deleteLeaveNotification(notification.leave_notification_id);
       }
       return deleteNotification(notification.id);
@@ -289,11 +327,16 @@ function NotificationManagement({ user = {}, onNavigate }) {
   const formatDate = (value) => {
     if (!value) return "";
     const parsed = parseInstant(value);
-    return !parsed ? "" : parsed.toLocaleString("en-IN", {
-      timeZone: getOrganizationTimezone(),
-      dateStyle: "medium",
-      timeStyle: "short",
-    });
+    return !parsed ? "" : `${parsed.toLocaleString("en-IN", {
+      timeZone: "Asia/Kolkata",
+      day: "2-digit",
+      month: "short",
+      year: "numeric",
+      hour: "2-digit",
+      minute: "2-digit",
+      second: "2-digit",
+      hour12: true,
+    }).replace(/\b(am|pm)\b/g, (part) => part.toUpperCase())} IST`;
   };
 
   return (
@@ -409,17 +452,26 @@ function NotificationManagement({ user = {}, onNavigate }) {
             <button type="button" className={`btn btn-sm ${notificationCategory === "normal" ? "btn-primary" : "btn-outline-primary"}`} onClick={() => setNotificationCategory("normal")} title="Company and HR updates"><i className="bi bi-bell me-1" />Company &amp; HR Updates <span className="badge bg-light text-dark ms-1">{normalUnreadCount}</span></button>
             <button type="button" className={`btn btn-sm ${notificationCategory === "leave" ? "btn-primary" : "btn-outline-primary"}`} onClick={() => setNotificationCategory("leave")} title="Leave and absence updates"><i className="bi bi-calendar-check me-1" />Leave &amp; Absence Updates <span className="badge bg-light text-dark ms-1">{leaveUnreadCount}</span></button>
           </div>
+          <div className="row g-2 align-items-end mb-2">
+            <div className="col-12 col-lg-6">
+              <label className="form-label" htmlFor="notification-search">Search notifications</label>
+              <div className="input-group">
+                <input id="notification-search" type="search" className="form-control" placeholder="Search title, message, employee name or ID, category…" value={searchQuery} onChange={(event) => setSearchQuery(event.target.value)} aria-label="Search notifications" />
+                {searchQuery && <button type="button" className="btn btn-outline-secondary" onClick={() => setSearchQuery("")} aria-label="Clear notification search">Clear</button>}
+              </div>
+            </div>
+          </div>
           <div className="row g-2 align-items-end">
             <div className="col-sm-6 col-lg-3">
               <label className="form-label" htmlFor="notification-date-filter">Notification date</label>
               <input id="notification-date-filter" type="date" className="form-control" value={dateFilter} onChange={(event) => setDateFilter(event.target.value)} />
             </div>
             <div className="col-sm-6 col-lg-3">
-              <label className="form-label" htmlFor="notification-star-filter">Starred status</label>
+              <label className="form-label" htmlFor="notification-star-filter">Pinned Status</label>
               <select id="notification-star-filter" className="form-select" value={starFilter} onChange={(event) => setStarFilter(event.target.value)}>
                 <option value="all">All notifications</option>
-                <option value="starred">Starred</option>
-                <option value="unstarred">Unstarred</option>
+                <option value="pinned">Pinned</option>
+                <option value="unpinned">Unpinned</option>
               </select>
             </div>
             <div className="col-sm-6 col-lg-3">
@@ -438,7 +490,7 @@ function NotificationManagement({ user = {}, onNavigate }) {
           ) : filteredNotifications.length === 0 ? (
             <div className="text-center text-muted py-5">
               <i className="bi bi-bell-slash fs-2 d-block mb-2" />
-              No active notifications.
+              {searchQuery.trim() ? "No matching notifications." : "No active notifications match the selected filters."}
             </div>
           ) : filteredNotifications.map((item) => {
             const isHeld = item.status === "HOLD";
@@ -467,9 +519,19 @@ function NotificationManagement({ user = {}, onNavigate }) {
                     </div>
                     <p className="mb-0 mt-2 notification-message-text">{displayNotificationMessage(item.message)}</p>
                     <div className="d-flex flex-wrap justify-content-end gap-2 mt-3">
+                      {item.action_url === "/approvals" && (
+                        <button type="button" className="btn btn-sm btn-primary me-auto" onClick={() => { if (canActOnInbox && !item.is_read) markRead(item); onNavigate?.("approval-inbox"); }}>
+                          <i className="bi bi-inbox me-1" /> Open Approval Inbox
+                        </button>
+                      )}
                       {item.action_url === "/documents" && (
                         <button type="button" className="btn btn-sm btn-primary me-auto" onClick={() => { if (canActOnInbox && !item.is_read) markRead(item); onNavigate?.("documents"); }}>
                           <i className="bi bi-folder2-open me-1" /> Open Documents
+                        </button>
+                      )}
+                      {item.action_url === "/attendance/wfh-attendance" && (
+                        <button type="button" className="btn btn-sm btn-primary me-auto" onClick={() => { if (canActOnInbox && !item.is_read) markRead(item); onNavigate?.("wfh-attendance"); }}>
+                          <i className="bi bi-geo-alt me-1" /> Open WFH Attendance
                         </button>
                       )}
                       {canActOnInbox && !item.is_read && (

@@ -1,4 +1,4 @@
-"""Read-only MongoDB connectivity/collection smoke check for HR One WFH.
+"""Read-only MongoDB connectivity/collection smoke check for HRMS WFH.
 
 Run from backend/ after configuring MONGODB_URL and MONGODB_DATABASE in .env.
 This script does not create, update, or delete database records.
@@ -28,7 +28,7 @@ try:
         missing = sorted(required - existing)
         if missing:
             print("FAIL: MongoDB connection succeeded, but required collections are missing: " + ", ".join(missing))
-            print("Confirm the database name and run the normal HR One database initialization before retrying.")
+            print("Confirm the database name and run the normal HRMS database initialization before retrying.")
             sys.exit(1)
         print("PASS: MongoDB connection succeeded.")
         print(f"PASS: Database '{database_name}' contains required collections: users, attendance.")

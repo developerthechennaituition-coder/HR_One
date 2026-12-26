@@ -254,6 +254,7 @@ def _serialize_team_member(
         "gender": details.get("gender"),
         "marital_status": details.get("marital_status"),
         "city": details.get("city"),
+        "district": details.get("district"),
         "state": details.get("state"),
         "country": details.get("country") or "",
         "mobile_country": user.get("country") or user.get("country_iso"),

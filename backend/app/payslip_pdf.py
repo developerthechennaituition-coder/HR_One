@@ -60,11 +60,12 @@ def _company_snapshot(employee_id: str | None = None) -> dict:
     display_location = location or branch
 
     return {
-        "name": company.get("legal_entity") or company.get("company") or "HRMS",
-        "company_name": company.get("company") or company.get("legal_entity") or "HRMS",
+        "name": company.get("legal_entity") or company.get("company") or "THE CHENNAI TUITION LLC",
+        "company_name": company.get("company") or company.get("legal_entity") or "THE CHENNAI TUITION LLC",
         "address": display_location,
         "location": location,
         "branch": branch,
+        "letterhead": company.get("letterhead") if isinstance(company.get("letterhead"), dict) else {},
     }
 
 

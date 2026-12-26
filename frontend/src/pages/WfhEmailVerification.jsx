@@ -43,7 +43,7 @@ function WfhEmailVerification() {
       setState({
         loading: false,
         error:
-          "The verification token is missing. Please open the complete link from your latest HR One email.",
+          "The verification token is missing. Please open the complete link from your latest HRMS email.",
         token: "",
         purpose: "",
       });
@@ -76,7 +76,7 @@ function WfhEmailVerification() {
           throw new Error(
             typeof data.detail === "string"
               ? data.detail
-              : "This verification link is invalid or expired. Request a new link from HR One."
+              : "This verification link is invalid or expired. Request a new link from HRMS."
           );
         }
 
@@ -85,7 +85,7 @@ function WfhEmailVerification() {
           !["register", "check_in", "check_out"].includes(data.purpose)
         ) {
           throw new Error(
-            "The verification response was invalid. Request a new link from HR One."
+            "The verification response was invalid. Request a new link from HRMS."
           );
         }
 
@@ -134,7 +134,7 @@ function WfhEmailVerification() {
             </div>
             <p className="text-muted mb-0">
               For security, verification links can expire or be used only once.
-              Request a fresh link from your signed-in HR One account if needed.
+              Request a fresh link from your signed-in HRMS account if needed.
             </p>
           </div>
         </div>

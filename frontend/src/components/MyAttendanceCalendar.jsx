@@ -67,6 +67,7 @@ function UpcomingDayDetails({ day, onClose }) {
             <div className="small text-muted mb-1">Permission</div>
             {day.permissions.map((item, index) => (
               <div key={`${item.start_time}-${index}`} className="d-flex flex-wrap align-items-center gap-2 mb-1">
+                {item.permission_type === "late_permission" && <span className="badge text-bg-primary">Late Permission</span>}
                 <span className="fw-semibold">{formatAttendanceClock(item.start_time)} – {formatAttendanceClock(item.end_time)}</span>
                 <span className={`badge ${item.status === "approved" ? "text-bg-success" : "text-bg-warning"}`}>
                   {item.status === "approved" ? "Approved" : "Pending"}
@@ -209,7 +210,7 @@ function MyAttendanceCalendar({ year, month, range, calendar, loading, selectedD
                       disabled={!clickable}
                       aria-pressed={selected}
                       aria-label={`${day.attendance_date}: ${label}${viewable ? " (upcoming, view details)" : readOnly ? " (upcoming, not selectable)" : ""}`}
-                      title={[label, isHalfDayPresent && day.half_day_present, day.has_attendance_issue && (day.attendance_issue_details || []).join(", "), day.total_duration && `Total ${day.total_duration}`, day.check_in_time && `In ${formatAttendanceClock(day.check_in_time)}`, day.check_out_time && `Out ${formatAttendanceClock(day.check_out_time)}`, day.working_duration && `Net Work ${day.working_duration}`, day.break_duration && `Break ${day.break_duration}`, day.request && `Request ${day.request.request_number} ${day.request.status}`, ...(day.permissions || []).map((item) => `Permission ${formatAttendanceClock(item.start_time)}–${formatAttendanceClock(item.end_time)} (${item.status})`), viewable ? "Upcoming date · click to view details" : readOnly && "Upcoming date · view only"].filter(Boolean).join(" · ")}
+                      title={[label, isHalfDayPresent && day.half_day_present, day.has_attendance_issue && (day.attendance_issue_details || []).join(", "), day.total_duration && `Total ${day.total_duration}`, day.check_in_time && `In ${formatAttendanceClock(day.check_in_time)}`, day.check_out_time && `Out ${formatAttendanceClock(day.check_out_time)}`, day.working_duration && `Net Work ${day.working_duration}`, day.break_duration && `Break ${day.break_duration}`, day.request && `Request ${day.request.request_number} ${day.request.status}`, ...(day.permissions || []).map((item) => `${item.label || "Permission"} ${formatAttendanceClock(item.start_time)}–${formatAttendanceClock(item.end_time)} (${item.status})`), viewable ? "Upcoming date · click to view details" : readOnly && "Upcoming date · view only"].filter(Boolean).join(" · ")}
                       style={{
                         minHeight: 64, minWidth: 0, textAlign: "left", padding: "6px 8px", borderRadius: 8,
                         border: selected ? "2px solid #0d6efd" : readOnly ? "1px dashed rgba(0,0,0,0.25)" : "1px solid rgba(0,0,0,0.12)",
@@ -222,7 +223,8 @@ function MyAttendanceCalendar({ year, month, range, calendar, loading, selectedD
                         <span className="d-flex gap-1">
                           {isHalfDayPresent && <span className="fw-bold" aria-label={day.half_day_present} title={day.half_day_present} style={{ fontSize: 16, lineHeight: 1 }}>{halfSymbol}</span>}
                           {(statusKey === "issue" || day.has_attendance_issue) && <span className="fw-bold text-warning" aria-label="Attendance issue" title={(day.attendance_issue_details || []).join(", ")}>⚠</span>}
-                          {day.permissions?.length > 0 && <span className="badge text-bg-info" style={{ fontSize: 9 }}>P</span>}
+                          {day.permissions?.some((item) => item.permission_type === "late_permission") && <span className="badge text-bg-primary" style={{ fontSize: 9 }} title="Late Permission">LP</span>}
+                          {day.permissions?.some((item) => item.permission_type !== "late_permission") && <span className="badge text-bg-info" style={{ fontSize: 9 }} title="Permission">P</span>}
                           {day.request && <span className="badge text-bg-warning" style={{ fontSize: 9 }}>Req</span>}
                         </span>
                       </div>
@@ -234,7 +236,7 @@ function MyAttendanceCalendar({ year, month, range, calendar, loading, selectedD
                       )}
                       {day.permissions?.length > 0 && (
                         <div style={{ fontSize: 10, fontWeight: 600, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-                          P {formatAttendanceClock(day.permissions[0].start_time)}–{formatAttendanceClock(day.permissions[0].end_time)}
+                          {day.permissions[0].permission_type === "late_permission" ? "LP" : "P"} {formatAttendanceClock(day.permissions[0].start_time)}–{formatAttendanceClock(day.permissions[0].end_time)}
                           {day.permissions.length > 1 ? ` +${day.permissions.length - 1}` : ""}
                         </div>
                       )}

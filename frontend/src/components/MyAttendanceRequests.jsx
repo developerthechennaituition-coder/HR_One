@@ -11,6 +11,7 @@ import {
   formatTimeRange,
   getMyAttendanceRequests,
 } from "../services/attendanceRequestApi";
+import useLiveRefresh from "../services/useLiveRefresh.js";
 
 const MONTH_NAMES = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"];
 const STATUS_FILTERS = ["Not Marked", "Absent", "Attendance Issue", "Half-Day Present", "Present", "Leave", "Casual Leave", "Medical Leave", "Weekly Off", "Holiday", "Not Applicable", "all"];
@@ -68,7 +69,7 @@ export function DateDecisionList({ dates }) {
         <li key={item.attendance_date}>
           <strong>{formatRequestDate(item.attendance_date)}</strong>
           {item.original_status && <span className="text-muted"> · was {item.original_status}{timeSuffix(item.original_check_in_time, item.original_check_out_time)}</span>}
-          <div>Requested {item.requested_status === "Casual Leave" ? "Casual Leave (CL)" : item.requested_status === "Medical Leave" ? "Medical Leave (ML)" : item.requested_status}{timeSuffix(item.requested_check_in_time, item.requested_check_out_time)}{item.requested_status === "Permission" ? ` (${item.requested_permission_start_time}–${item.requested_permission_end_time})` : ""}</div>
+          <div>Requested {item.requested_status === "Casual Leave" ? `Casual Leave (CL · ${item.requested_leave_day_part === "first_half" ? "First Half" : item.requested_leave_day_part === "second_half" ? "Second Half" : "Full Day"})` : item.requested_status === "Medical Leave" ? "Medical Leave (ML)" : item.requested_status}{timeSuffix(item.requested_check_in_time, item.requested_check_out_time)}{item.requested_status === "Permission" ? ` (${item.requested_permission_start_time}–${item.requested_permission_end_time})` : ""}</div>
           {item.requested_status === "Half-Day Present" && (
             <div className="small">
               First half: {item.requested_first_half_status || "—"}{timeSuffix(item.requested_first_half_check_in_time, item.requested_first_half_check_out_time)}
@@ -98,6 +99,12 @@ function rowProblem(entry) {
     if (!entry.permission_reason?.trim()) return "Enter a Permission reason.";
     return "";
   }
+  if (status === "Casual Leave" && !entry.requested_leave_day_part) return "Select Full Day, First Half, or Second Half.";
+  if (
+    status === "Casual Leave" &&
+    entry.requested_leave_day_part === "full_day" &&
+    Number(entry.day.casual_leave_available || 0) < 1
+  ) return "Full-day Casual Leave requires 1.0 available CL day. Select First Half or Second Half to use 0.5 CL.";
   if (status === "Half-Day Present") {
     const first = entry.first_half_status;
     const second = entry.second_half_status;
@@ -184,11 +191,9 @@ function MyAttendanceRequests({ calendar, year, month, maxYear, maxMonth, open, 
     setSubmittedDateFilter("");
     setResponseDateFilter("");
   };
-  useEffect(() => {
-    if (!hasActive) return undefined;
-    const timer = window.setInterval(loadRequests, 30000);
-    return () => window.clearInterval(timer);
-  }, [hasActive, loadRequests]);
+  // Decisions arrive immediately through change events; while a request is
+  // pending, also poll every 30 s (paused when the tab is hidden).
+  useLiveRefresh(loadRequests, { intervalMs: hasActive ? 30000 : 0 });
 
   // Past dates of the displayed month that can be corrected or explain why not.
   const visibleDays = useMemo(() => (calendar?.days || []).filter((day) => {
@@ -233,6 +238,7 @@ function MyAttendanceRequests({ calendar, year, month, maxYear, maxMonth, open, 
         next[day.attendance_date] = {
           day,
           requested_status: day.request_options.length === 1 ? day.request_options[0] : "",
+          requested_leave_day_part: Number(day.casual_leave_available || 0) < 1 ? "first_half" : "full_day",
           // Existing times prefill the Present correction fields; nothing is invented.
           check_in: day.check_in_time || "",
           check_out: day.check_out_time || "",
@@ -294,6 +300,7 @@ function MyAttendanceRequests({ calendar, year, month, maxYear, maxMonth, open, 
           return {
             attendance_date: iso,
             requested_status: entry.requested_status,
+            requested_leave_day_part: entry.requested_status === "Casual Leave" ? entry.requested_leave_day_part : "full_day",
             requested_check_in_time: isPresent ? entry.check_in || null : null,
             requested_check_out_time: isPresent ? entry.check_out || null : null,
             requested_first_half_status: isHalfDay ? entry.first_half_status : null,
@@ -528,7 +535,19 @@ function MyAttendanceRequests({ calendar, year, month, maxYear, maxMonth, open, 
                                 ) : null}
                               </td>
                               <td style={{ minWidth: 200 }}>
-                                {entry?.requested_status === "Half-Day Present" ? (
+                                {entry?.requested_status === "Casual Leave" ? (
+                                  <div>
+                                    <label className="small mb-1 w-100">Casual Leave day part
+                                      <select className="form-select form-select-sm" value={entry.requested_leave_day_part || "full_day"} disabled={submitting}
+                                        onChange={(e) => updateEntry(iso, { requested_leave_day_part: e.target.value })}>
+                                        <option value="full_day" disabled={Number(day.casual_leave_available || 0) < 1}>Full Day (1.0 CL)</option>
+                                        <option value="first_half">First Half (0.5 CL)</option>
+                                        <option value="second_half">Second Half (0.5 CL)</option>
+                                      </select>
+                                    </label>
+                                    <div className="small text-muted">{Number(day.casual_leave_available || 0).toFixed(1)} CL day(s) available for this month.</div>
+                                  </div>
+                                ) : entry?.requested_status === "Half-Day Present" ? (
                                   <div className="d-grid gap-2">
                                     {[
                                       ["first", "First Half"],

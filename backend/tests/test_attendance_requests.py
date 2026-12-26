@@ -91,6 +91,27 @@ class AttendanceRequestWorkflowTests(unittest.TestCase):
         self.employee = self.make_user("Asha Kumar", "E-201", "Employee", date_of_joining=datetime(2026, 9, 2))
         self.other = self.make_user("Bala Raman", "E-202", "Employee", date_of_joining=datetime(2025, 1, 1))
         self.hr = self.make_user("Hema HR", "HR-1", "HR Admin")
+        db["users"].update_one(
+            {"_id": {"$in": [self.employee["_id"], self.other["_id"]]}},
+            {"$set": {
+                "reporting_manager_id": str(self.hr["_id"]),
+                "hod_id": str(self.hr["_id"]),
+                "hr_admin_id": str(self.hr["_id"]),
+            }},
+        )
+        for employee in (self.employee, self.other):
+            employee["reporting_manager_id"] = str(self.hr["_id"])
+            employee["hod_id"] = str(self.hr["_id"])
+            employee["hr_admin_id"] = str(self.hr["_id"])
+        db["employee_details"].insert_many([
+            {
+                "user_id": str(employee["_id"]),
+                "reporting_manager_id": str(self.hr["_id"]),
+                "hod_id": str(self.hr["_id"]),
+                "hr_admin_id": str(self.hr["_id"]),
+            }
+            for employee in (self.employee, self.other)
+        ])
         # Weekly off is whatever HR Admin configured; there is no built-in default.
         self.set_weekly_offs(["sunday"])
         db["employee_holiday_calendars"].insert_one({"employee_id": "E-201", "calendar_id": "CAL-1", "is_active": True})
@@ -894,6 +915,93 @@ class AttendanceRequestWorkflowTests(unittest.TestCase):
         )
         self.assertEqual((ml_balance["used"], ml_balance["pending"]), (1.0, 0.0))
         self.assertEqual(ml_balance["available"], ml_balance["entitled"] - 1.0)
+
+    def test_half_day_cl_attendance_requests_allow_exact_half_day_balance(self):
+        cl_id = db["leave_types"].insert_one({
+            "code": "CL", "name": "Casual Leave", "is_active": True, "is_paid": True,
+        }).inserted_id
+        db["leave_policies"].insert_one({
+            "leave_type_id": str(cl_id), "monthly_entitlement": 1.0,
+            "annual_entitlement": 12.0, "is_active": True,
+        })
+
+        for employee, iso, day_part in (
+            (self.employee, "2026-10-14", "first_half"),
+            (self.other, "2026-10-13", "second_half"),
+        ):
+            db["leave_requests"].insert_one({
+                "user_id": str(employee["_id"]), "leave_type_id": str(cl_id),
+                "from_date": "2026-10-12", "to_date": "2026-10-12",
+                "leave_dates": ["2026-10-12"], "day_part": "first_half",
+                "days": 0.5, "status": "approved",
+            })
+            day = self.calendar_day(employee, iso)
+            self.assertIn("Casual Leave", day["request_options"])
+            self.assertEqual(day["casual_leave_available"], 0.5)
+            full_day = ar.AttendanceRequestCreate(dates=[{
+                "attendance_date": iso, "requested_status": "Casual Leave",
+                "requested_leave_day_part": "full_day",
+            }])
+            half_day = ar.AttendanceRequestCreate(dates=[{
+                "attendance_date": iso, "requested_status": "Casual Leave",
+                "requested_leave_day_part": day_part,
+            }])
+            approval_chain = [{
+                "user_id": str(self.hr["_id"]), "employee_id": self.hr["employee_id"],
+                "name": self.hr["name"], "stage": "hr_admin", "label": "HR Admin",
+            }]
+            with patch.object(ar, "_attendance_approval_chain", return_value=approval_chain):
+                self.assert_http(422, ar.create_attendance_request, full_day, employee["auth"])
+                created = ar.create_attendance_request(half_day, employee["auth"])
+            used, pending = leave._monthly_leave_usage(
+                str(employee["_id"]), str(cl_id), 2026, 10,
+            )
+            self.assertEqual((used, pending), (0.5, 0.5))
+            ar.respond_to_attendance_request(
+                created["id"], decisions((iso, "Casual Leave")), self.hr["auth"],
+            )
+
+            attendance = db["attendance"].find_one({
+                "user_id": str(employee["_id"]), "attendance_date": iso,
+            })
+            self.assertEqual(
+                (attendance["status"], attendance["leave_type_code"], attendance["leave_day_part"]),
+                ("Leave", "CL", day_part),
+            )
+            used, pending = leave._monthly_leave_usage(
+                str(employee["_id"]), str(cl_id), 2026, 10,
+            )
+            self.assertEqual((used, pending), (1.0, 0.0))
+            balance = leave._balance_response(
+                {"_id": ObjectId(), "user_id": str(employee["_id"]), "leave_type_id": str(cl_id), "year": 2026},
+                db["leave_types"].find_one({"_id": cl_id}), employee, date(2026, 10, 15),
+            )
+            self.assertEqual((balance["used"], balance["available"]), (1.0, 0.0))
+
+    def test_leave_application_rejects_selected_or_approved_weekly_off_dates(self):
+        cl_id = str(db["leave_types"].insert_one({
+            "code": "CL", "name": "Casual Leave", "is_active": True, "is_paid": True,
+        }).inserted_id)
+        db["attendance"].insert_one({
+            "user_id": str(self.employee["_id"]), "employee_id": "E-201",
+            "attendance_date": "2026-10-13", "status": "Weekly Off",
+        })
+        db["attendance_requests"].insert_one({
+            "user_id": str(self.employee["_id"]), "request_type": "weekly_off_selection",
+            "status": "pending", "attendance_dates": ["2026-10-14"],
+        })
+
+        with patch.object(leave, "company_now", return_value=datetime(2026, 10, 1, tzinfo=timezone.utc)):
+            for iso in ("2026-10-13", "2026-10-14"):
+                payload_value = leave.LeaveApplicationCreate(
+                    leave_type_id=cl_id, from_date=iso, to_date=iso,
+                    day_part="first_half", reason="Personal",
+                )
+                detail = self.assert_http(
+                    409, leave.apply_leave, payload_value, self.employee["auth"],
+                )
+                self.assertIn("Leave cannot be requested", detail)
+                self.assertIn("Weekly Off date", detail)
 
     def test_retired_sl_leave_type_is_merged_into_ml(self):
         user_id = str(self.other["_id"])

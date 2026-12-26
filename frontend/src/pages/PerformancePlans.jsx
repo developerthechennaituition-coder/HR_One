@@ -1,6 +1,9 @@
 // Performance Improvement Plans: employee view, manager view, HR Admin queue and dashboard.
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { HRONE_API_BASE } from "../config/api.js";
+import { isNativeApp } from "../services/pdfFiles.js";
+import { saveFileInApp } from "../services/nativeFiles.js";
+import useLiveRefresh from "../services/useLiveRefresh.js";
 
 const API_URL = `${HRONE_API_BASE}/api/pip`;
 
@@ -69,7 +72,12 @@ async function downloadPdf(plan) {
     const data = await response.json().catch(() => null);
     throw new Error(data?.detail || `Download failed (${response.status})`);
   }
-  const url = URL.createObjectURL(await response.blob());
+  const blob = await response.blob();
+  if (isNativeApp()) {
+    await saveFileInApp(blob, `${plan.pip_id}.pdf`);
+    return;
+  }
+  const url = URL.createObjectURL(blob);
   const link = document.createElement("a");
   link.href = url;
   link.download = `${plan.pip_id}.pdf`;
@@ -653,20 +661,29 @@ export default function PerformancePlans() {
     if (tabs.length && !tabs.some(([key]) => key === tab)) setTab(tabs[0][0]);
   }, [tabs, tab]);
 
-  const loadList = useCallback(async () => {
+  // Only the latest load may update the list, so a background refresh that
+  // started before a tab switch cannot overwrite the new tab's plans.
+  const listRequestRef = useRef(0);
+  const loadList = useCallback(async ({ silent = false } = {}) => {
+    const requestId = ++listRequestRef.current;
     if (!tab || tab === "dashboard") { setLoading(false); return; }
-    setLoading(true);
-    setError("");
+    if (!silent) {
+      setLoading(true);
+      setError("");
+    }
     try {
-      setItems((await api(`?scope=${tab}`)).items);
+      const result = await api(`?scope=${tab}`);
+      if (requestId === listRequestRef.current) setItems(result.items);
     } catch (err) {
-      setError(err.message);
+      if (!silent && requestId === listRequestRef.current) setError(err.message);
     } finally {
-      setLoading(false);
+      if (requestId === listRequestRef.current) setLoading(false);
     }
   }, [tab]);
 
   useEffect(() => { loadList(); }, [loadList]);
+  // Approvals, acknowledgements and reviews by others appear without a reload.
+  useLiveRefresh(() => loadList({ silent: true }));
 
   const open = async (id) => {
     setError("");

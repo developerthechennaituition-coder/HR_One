@@ -18,7 +18,7 @@ from pymongo.errors import PyMongoError  # noqa: E402
 
 from app import core_routes, leave, reporting_manager as rm  # noqa: E402
 from app.db.mongodb import client, db  # noqa: E402
-from app.session import active_sessions  # noqa: E402
+from app.session import create_session, revoke_session  # noqa: E402
 
 # Monday 4 January 2027 onward: future working days, no weekly offs configured.
 DAY = ["2027-01-04", "2027-01-05", "2027-01-06", "2027-01-07", "2027-01-08"]
@@ -49,12 +49,13 @@ class LeaveHierarchyRoutingTests(unittest.TestCase):
         self.addCleanup(clock.stop)
         self.employee = self.make_user("Asha", "Employee")
         self.manager = self.make_user("Mani", "Employee")       # becomes a Reporting Manager
+        self.line = self.make_user("Lina", "Employee")          # becomes Line Manager
         self.hod = self.make_user("Hari", "HR Manager")          # displayed as HOD
         self.hod2 = self.make_user("Hema", "HR Manager")
         self.hr_a = self.make_user("Arun", "HR Admin")
         self.hr_b = self.make_user("Bala", "HR Admin")
         self.assign(self.employee, reporting_manager_id=self.manager, hod_id=self.hod, hr_admin_id=self.hr_a)
-        self.assign(self.manager, hod_id=self.hod, hr_admin_id=self.hr_b)
+        self.assign(self.manager, reporting_manager_id=self.line, hod_id=self.hod, hr_admin_id=self.hr_b)
         self.assign(self.hr_a, hr_admin_id=self.hr_b)
         self.assign(self.hr_b, hr_admin_id=self.hr_a)
         self.leave_type = str(db["leave_types"].insert_one({"code": "CL", "name": "Casual Leave", "is_active": True, "is_paid": True}).inserted_id)
@@ -66,9 +67,8 @@ class LeaveHierarchyRoutingTests(unittest.TestCase):
         user = {"_id": ObjectId(), "name": name, "employee_id": f"E-{name}", "role": role, "is_active": True,
                 "created_at": datetime.now(timezone.utc), "updated_at": datetime.now(timezone.utc)}
         db["users"].insert_one(user)
-        token = f"token-{user['_id']}"
-        active_sessions[token] = str(user["_id"])
-        self.addCleanup(active_sessions.pop, token, None)
+        token = create_session(str(user["_id"]))
+        self.addCleanup(revoke_session, token)
         user["auth"] = f"Bearer {token}"
         return user
 

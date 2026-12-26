@@ -244,7 +244,10 @@ def record_schedule_change(
                 and current_entry.get("scheduled_work_start_time") == new_record.get("scheduled_work_start_time")
                 and current_entry.get("scheduled_work_end_time") == new_record.get("scheduled_work_end_time")
             )
-            if unchanged_values or effective_from < current_from:
+            if (
+                effective_from == current_from
+                or (effective_from < current_from and force_effective_date)
+            ):
                 del by_date[current_key]
 
     ordered_before = [by_date[key] for key in sorted(by_date)]

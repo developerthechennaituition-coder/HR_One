@@ -25,7 +25,7 @@ export default function RejectDialog({ doc, onClose, onDone }) {
   return (
     <div className="modal d-block" role="dialog" aria-modal="true" aria-labelledby="document-reject-title"
       style={{ backgroundColor: "rgba(0,0,0,.5)", zIndex: 1080 }}>
-      <div className="modal-dialog modal-dialog-centered">
+      <div className="modal-dialog modal-dialog-centered modal-dialog-scrollable">
         <form className="modal-content border-0 shadow" onSubmit={submit}>
           <div className="modal-header">
             <h5 className="modal-title" id="document-reject-title">Request a re-upload</h5>

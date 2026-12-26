@@ -1,4 +1,5 @@
 import { HRONE_API_BASE } from "../config/api.js";
+import { authenticatedFetch as fetch } from "../services/authenticatedFetch";
 import { useEffect, useRef, useState } from "react";
 import { parsePhoneNumberFromString } from "libphonenumber-js/max";
 // Purpose: Read libphonenumber-js numbering-plan metadata so the allowed
@@ -57,6 +58,7 @@ function UserManagement() {
   const [roleFilter, setRoleFilter] = useState("all");
   const [page, setPage] = useState(1);
   const [formValues, setFormValues] = useState(emptyUser);
+  const [originalFormValues, setOriginalFormValues] = useState(emptyUser);
   const [isFormOpen, setIsFormOpen] = useState(() =>
     window.location.pathname.endsWith("/admin/users/new"),
   );
@@ -161,6 +163,7 @@ function UserManagement() {
   const openAddForm = () => {
     setEditingId(null);
     setFormValues(emptyUser);
+    setOriginalFormValues(emptyUser);
     setFeedback({ type: "", message: "" });
     setFieldErrors({});
     setIsFormOpen(true);
@@ -198,6 +201,16 @@ function UserManagement() {
         parsedNationalNumber ||
         String(user.mobile || "").replace(/\D/g, ""),
       // Show the stored value under its display name so the dropdown preselects it.
+      role: roleLabel(user.role) || "",
+      password: "",
+    });
+    setOriginalFormValues({
+      employee_id: user.employee_id || "",
+      name: user.name || "",
+      work_email: user.work_email || "",
+      country_iso: savedCountry.iso,
+      country_code: savedCountry.code,
+      mobile: parsedNationalNumber || String(user.mobile || "").replace(/\D/g, ""),
       role: roleLabel(user.role) || "",
       password: "",
     });
@@ -439,6 +452,8 @@ function UserManagement() {
     }
   };
 
+  const userFormDirty = JSON.stringify(formValues) !== JSON.stringify(originalFormValues);
+
   // Purpose: One set of form fields shared by Add User (inline card) and the
   // Edit User popup, so validation and behaviour stay identical.
   const renderUserFormFields = () => (
@@ -636,7 +651,7 @@ function UserManagement() {
           aria-modal="true"
           style={{ backgroundColor: "rgba(0, 0, 0, 0.5)" }}
         >
-          <div className="modal-dialog modal-lg modal-dialog-centered">
+          <div className="modal-dialog modal-lg modal-dialog-centered modal-dialog-scrollable">
             <div className="modal-content">
               <div className="modal-header">
                 <h5 className="modal-title">User Details</h5>
@@ -774,7 +789,7 @@ function UserManagement() {
                   <button
                     type="submit"
                     className="btn btn-primary"
-                    disabled={isSaving}
+                    disabled={isSaving || !userFormDirty}
                   >
                     {isSaving ? "Saving..." : "Save"}
                   </button>
@@ -792,7 +807,7 @@ function UserManagement() {
         </button>
       </div>
 
-      {feedback.message && !(editingId && isFormOpen && feedback.type === "danger") && (
+      {feedback.message && !(isFormOpen && feedback.type === "danger") && (
         <div
           className={`alert alert-${feedback.type}`}
           role="alert"
@@ -802,30 +817,31 @@ function UserManagement() {
         </div>
       )}
 
-      {/* Purpose: Add User keeps the existing inline form. */}
+      {/* Add User uses the same responsive popup pattern as Edit User. */}
       {isFormOpen && !editingId && (
-        <div className="card border-0 shadow-sm mb-4">
-          <div className="card-body p-4">
-            <h5 className="card-title mb-4">Add User</h5>
-            <form onSubmit={handleSubmit}>
-              {renderUserFormFields()}
-              <div className="d-flex justify-content-end gap-2 mt-4">
-                <button
-                  type="button"
-                  className="btn btn-outline-secondary"
-                  onClick={closeForm}
-                >
-                  Cancel
-                </button>
-                <button
-                  type="submit"
-                  className="btn btn-primary"
-                  disabled={isSaving}
-                >
-                  {isSaving ? "Saving..." : "Save"}
-                </button>
+        <div className="modal d-block edit-user-modal" tabIndex="-1" role="dialog"
+          aria-modal="true" aria-labelledby="add-user-title"
+          style={{ backgroundColor: "rgba(0, 0, 0, 0.5)" }}>
+          <div className="modal-dialog modal-lg modal-dialog-centered modal-dialog-scrollable edit-user-modal-dialog">
+            <div className="modal-content edit-user-modal-content">
+              <div className="modal-header">
+                <h5 className="modal-title" id="add-user-title">Add User</h5>
+                <button type="button" className="btn-close" onClick={closeForm}
+                  aria-label="Close" disabled={isSaving} />
               </div>
-            </form>
+              <form onSubmit={handleSubmit}>
+                <div className="modal-body edit-user-modal-body">
+                  {feedback.type === "danger" && feedback.message && (
+                    <div className="alert alert-danger py-2" role="alert">{feedback.message}</div>
+                  )}
+                  {renderUserFormFields()}
+                </div>
+                <div className="modal-footer edit-user-modal-footer">
+                  <button type="button" className="btn btn-secondary" onClick={closeForm} disabled={isSaving}>Cancel</button>
+                  <button type="submit" className="btn btn-primary" disabled={isSaving || !userFormDirty}>{isSaving ? "Saving..." : "Save"}</button>
+                </div>
+              </form>
+            </div>
           </div>
         </div>
       )}

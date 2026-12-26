@@ -24,6 +24,14 @@ class NotificationCollection:
     def find(self, *_args):
         return Cursor(self.records)
 
+    def count_documents(self, query):
+        recipient_id = query.get("recipient_user_id")
+        return sum(
+            1
+            for record in self.records
+            if recipient_id is None or record.get("recipient_user_id") == recipient_id
+        )
+
 
 class NotificationScopeTests(unittest.TestCase):
     def test_leave_alerts_are_not_returned_by_common_notifications_endpoint(self):

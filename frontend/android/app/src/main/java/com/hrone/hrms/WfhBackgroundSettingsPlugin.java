@@ -17,78 +17,10 @@ import com.getcapacitor.Plugin;
 import com.getcapacitor.PluginCall;
 import com.getcapacitor.PluginMethod;
 import com.getcapacitor.annotation.CapacitorPlugin;
-import com.google.firebase.FirebaseApp;
-import com.google.firebase.messaging.FirebaseMessaging;
 
 @CapacitorPlugin(name = "WfhBackgroundSettings")
 public class WfhBackgroundSettingsPlugin extends Plugin {
     private String manufacturer() { return Build.MANUFACTURER == null ? "" : Build.MANUFACTURER.toLowerCase(); }
-
-    // Native WFH GPS uploader (see WfhGpsUploader): keeps delivering readings
-    // while the screen is off or HR One is closed.
-    @PluginMethod
-    public void configureGpsUploader(PluginCall call) {
-        String apiBase = call.getString("apiBase", "");
-        String accessToken = call.getString("accessToken", "");
-        String employeeId = call.getString("employeeId", "");
-        String sessionId = call.getString("sessionId", "");
-        String deviceId = call.getString("deviceId", "");
-        String deviceToken = call.getString("deviceToken", "");
-        if (apiBase.isEmpty() || !apiBase.startsWith("http") || accessToken.isEmpty() || employeeId.isEmpty()
-                || sessionId.isEmpty() || deviceId.isEmpty() || deviceToken.isEmpty()) {
-            call.reject("Complete GPS uploader settings are required.");
-            return;
-        }
-        WfhGpsUploader.configure(getContext(), apiBase, accessToken, employeeId, sessionId, deviceId, deviceToken);
-        call.resolve();
-    }
-
-    @PluginMethod
-    public void flushGpsUploads(PluginCall call) {
-        WfhGpsUploader.flushAndReport(getContext(), result -> {
-            JSObject response = new JSObject();
-            response.put("status", result.optString("status", ""));
-            response.put("sent", result.optInt("sent", 0));
-            response.put("remaining", result.optInt("remaining", 0));
-            if (result.has("http_status")) response.put("httpStatus", result.optInt("http_status"));
-            call.resolve(response);
-        });
-    }
-
-    @PluginMethod
-    public void disableGpsUploader(PluginCall call) {
-        WfhGpsUploader.disable(getContext());
-        call.resolve();
-    }
-
-    // Firebase token for the server's "wake a silent phone" push. Resolves
-    // { available: false } when the app was built without google-services.json.
-    @PluginMethod
-    public void getPushToken(PluginCall call) {
-        JSObject result = new JSObject();
-        Context context = getContext();
-        try {
-            if (FirebaseApp.getApps(context).isEmpty() && FirebaseApp.initializeApp(context) == null) {
-                result.put("available", false);
-                call.resolve(result);
-                return;
-            }
-        } catch (Exception notConfigured) {
-            result.put("available", false);
-            call.resolve(result);
-            return;
-        }
-        FirebaseMessaging.getInstance().getToken().addOnCompleteListener(task -> {
-            String token = task.isSuccessful() ? task.getResult() : null;
-            if (token == null) {
-                token = context.getSharedPreferences(WfhWakeMessagingService.PREFS, Context.MODE_PRIVATE)
-                        .getString(WfhWakeMessagingService.TOKEN_KEY, null);
-            }
-            result.put("available", token != null);
-            if (token != null) result.put("token", token);
-            call.resolve(result);
-        });
-    }
 
     // Opens a phone maker's background / battery screen for HR One.
     // target: "autostart", "battery_app" or "battery_saver".

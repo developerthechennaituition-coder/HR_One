@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import PayslipViewer from "../components/PayslipViewer";
 import { downloadMyPayslip, getMyPayslipDetail, getMyPayslips, viewMyPayslip } from "../services/payrollApi";
+import { isNativeApp } from "../services/pdfFiles.js";
 
 const money = (value, currency = "INR") =>
   `${currency} ${Number(value || 0).toLocaleString("en-IN", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
@@ -45,7 +46,10 @@ export default function EmployeePayslips({ session }) {
 
   async function handleDownload(row) {
     setBusyId(row.id); setError("");
-    try { await downloadMyPayslip(row.id, row.employee_name, row.employee_id,row.period); }
+    try {
+      const saved = await downloadMyPayslip(row.id, row.employee_name, row.employee_id, row.period);
+      if (isNativeApp()) window.alert(saved);
+    }
     catch (e) { setError(e.message || "Unable to download the payslip."); }
     finally { setBusyId(""); }
   }

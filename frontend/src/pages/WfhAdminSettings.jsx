@@ -3,6 +3,9 @@ import { HRONE_API_BASE } from "../config/api.js";
 import { roleLabel, ROLE_OPTIONS } from "../services/roleLabels";
 import Pagination from "../components/Pagination";
 import { formatIST } from "../services/attendanceHistoryFormat";
+import WfhFaceAttemptsReport from "../components/WfhFaceAttemptsReport";
+import WfhLeafletMap from "../components/WfhLeafletMap.jsx";
+import WfhFaceDeviceApprovals, { FaceDeviceStatus, SIMILARITY } from "../components/WfhFaceDeviceApprovals";
 
 const API_BASE_URL = (import.meta.env.VITE_API_BASE_URL || HRONE_API_BASE).replace(/\/+$/, "");
 const WFH_WEEKDAYS = ["monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday"];
@@ -41,8 +44,14 @@ function WfhAdminSettings({ session }) {
   const [error, setError] = useState("");
   const [success, setSuccess] = useState("");
   const [faceDetails, setFaceDetails] = useState(null);
+  // Registered WFH location shown on a map so HR can check it is plausible.
+  const [locationPreview, setLocationPreview] = useState(null);
   const [faceDetailsLoading, setFaceDetailsLoading] = useState(false);
   const [faceDetailsError, setFaceDetailsError] = useState("");
+  const [organizationGpsTrack, setOrganizationGpsTrack] = useState(false);
+  const [organizationGpsLoading, setOrganizationGpsLoading] = useState(false);
+  const [livenessMode, setLivenessMode] = useState("head_turn");
+  const [livenessSaving, setLivenessSaving] = useState(false);
 
   // Filters (same fields and behaviour as the Daily Attendance page).
   const [searchTerm, setSearchTerm] = useState("");
@@ -51,6 +60,7 @@ function WfhAdminSettings({ session }) {
   const [roleFilter, setRoleFilter] = useState("all");
   const [selectedEmployeeFilter, setSelectedEmployeeFilter] = useState("all");
   const [wfhFilter, setWfhFilter] = useState("all");
+  const [gpsTrackFilter, setGpsTrackFilter] = useState("all");
   const [departmentOptions, setDepartmentOptions] = useState([]);
   const [departmentEmployeeIds, setDepartmentEmployeeIds] = useState(null);
   const [departmentLoading, setDepartmentLoading] = useState(false);
@@ -84,6 +94,48 @@ function WfhAdminSettings({ session }) {
   }, [headers]);
 
   useEffect(() => { loadEmployees(); }, [loadEmployees]);
+
+  useEffect(() => {
+    let active = true;
+    fetch(`${API_BASE_URL}/api/attendance/wfh/tracking/settings`, { headers: headers() })
+      .then(async (response) => { const data = await response.json().catch(() => ({})); if (!response.ok) throw new Error(data?.detail || "Unable to load GPS Tracking settings."); return data; })
+      .then((data) => { if (active) setOrganizationGpsTrack(data.gps_track_enabled === true); })
+      .catch((err) => { if (active) setError(err.message || "Unable to load GPS Tracking settings."); });
+    return () => { active = false; };
+  }, [headers]);
+
+  useEffect(() => {
+    let active = true;
+    fetch(`${API_BASE_URL}/api/attendance/wfh/liveness/settings`, { headers: headers() })
+      .then(async (response) => { const data = await response.json().catch(() => ({})); if (!response.ok) throw new Error(data?.detail || "Unable to load the liveness setting."); return data; })
+      .then((data) => { if (active) setLivenessMode(data.liveness_mode === "blink" ? "blink" : "head_turn"); })
+      .catch((err) => { if (active) setError(err.message || "Unable to load the liveness setting."); });
+    return () => { active = false; };
+  }, [headers]);
+
+  const saveLivenessMode = async (mode) => {
+    setLivenessSaving(true); setError(""); setSuccess("");
+    try {
+      const response = await fetch(`${API_BASE_URL}/api/attendance/wfh/liveness/settings`, { method: "PUT", headers: headers(), body: JSON.stringify({ liveness_mode: mode }) });
+      const data = await response.json().catch(() => ({}));
+      if (!response.ok) throw new Error(typeof data?.detail === "string" ? data.detail : "Unable to update the liveness check.");
+      setLivenessMode(data.liveness_mode);
+      setSuccess(`WFH check-in/out now asks employees to ${data.liveness_mode === "blink" ? "blink once" : "turn their head"}.`);
+    } catch (err) { setError(err.message || "Unable to update the liveness check."); }
+    finally { setLivenessSaving(false); }
+  };
+
+  const saveOrganizationGpsTrack = async (enabled) => {
+    setOrganizationGpsLoading(true); setError(""); setSuccess("");
+    try {
+      const response = await fetch(`${API_BASE_URL}/api/attendance/wfh/tracking/settings`, { method: "PUT", headers: headers(), body: JSON.stringify({ gps_track_enabled: enabled }) });
+      const data = await response.json().catch(() => ({}));
+      if (!response.ok) throw new Error(data?.detail || "Unable to update organization GPS Tracking.");
+      setOrganizationGpsTrack(data.gps_track_enabled === true);
+      setSuccess(`Organization GPS Tracking ${enabled ? "enabled" : "disabled"}.`);
+    } catch (err) { setError(err.message || "Unable to update GPS Tracking."); }
+    finally { setOrganizationGpsLoading(false); }
+  };
 
   // Feedback is intentionally transient so a later message can use the same area.
   useEffect(() => {
@@ -159,13 +211,14 @@ function WfhAdminSettings({ session }) {
       const matchesRole = roleFilter === "all" || roleLabel(employee.role) === roleFilter;
       const matchesEmployee = selectedEmployeeFilter === "all" || String(employee.user_id) === String(selectedEmployeeFilter);
       const matchesWfh = wfhFilter === "all" || (wfhFilter === "enabled" ? Boolean(employee.is_wfh_enabled) : !employee.is_wfh_enabled);
-      return matchesSearch && matchesStatus && matchesDepartment && matchesRole && matchesEmployee && matchesWfh;
+      const matchesGps = gpsTrackFilter === "all" || (gpsTrackFilter === "enabled" ? Boolean(employee.gps_track_enabled) : !employee.gps_track_enabled);
+      return matchesSearch && matchesStatus && matchesDepartment && matchesRole && matchesEmployee && matchesWfh && matchesGps;
     });
-  }, [employees, searchTerm, statusFilter, departmentFilter, departmentEmployeeIds, roleFilter, selectedEmployeeFilter, wfhFilter]);
+  }, [employees, searchTerm, statusFilter, departmentFilter, departmentEmployeeIds, roleFilter, selectedEmployeeFilter, wfhFilter, gpsTrackFilter]);
 
   // Restore every filter (including WFH Enabled) to its default and show the full list again.
   const filtersActive = searchTerm !== "" || statusFilter !== "all" || departmentFilter !== "all"
-    || roleFilter !== "all" || selectedEmployeeFilter !== "all" || wfhFilter !== "all";
+    || roleFilter !== "all" || selectedEmployeeFilter !== "all" || wfhFilter !== "all" || gpsTrackFilter !== "all";
   const resetFilters = () => {
     setSearchTerm("");
     setStatusFilter("all");
@@ -173,6 +226,7 @@ function WfhAdminSettings({ session }) {
     setRoleFilter("all");
     setSelectedEmployeeFilter("all");
     setWfhFilter("all");
+    setGpsTrackFilter("all");
     setDepartmentEmployeeIds(null);
     setDepartmentError("");
     setPage(1);
@@ -180,13 +234,14 @@ function WfhAdminSettings({ session }) {
 
   const pageSize = 10;
   const pageEmployees = filteredEmployees.slice((page - 1) * pageSize, page * pageSize);
-  useEffect(() => { setPage(1); }, [filteredEmployees.length, searchTerm, statusFilter, departmentFilter, roleFilter, selectedEmployeeFilter, wfhFilter]);
+  useEffect(() => { setPage(1); }, [filteredEmployees.length, searchTerm, statusFilter, departmentFilter, roleFilter, selectedEmployeeFilter, wfhFilter, gpsTrackFilter]);
 
   const permissionEmployee = employees.find((row) => row.user_id === permissionUserId) || null;
   const openPermission = (employee) => {
     setPermissionUserId(employee.user_id);
     setPermissionTimesEditable(false);
     const initialDraft = {
+      gps_track_enabled: Boolean(employee.gps_track_enabled),
       wfh_permitted_from: employee.wfh_permitted_from || "",
       wfh_permitted_to: employee.wfh_permitted_to || "",
       wfh_permitted_start_time: employee.wfh_permitted_start_time || employee.schedule_start_time || "",
@@ -208,6 +263,7 @@ function WfhAdminSettings({ session }) {
 
   const normalizePermissionDraft = (draft) => draft ? ({
     ...draft,
+    gps_track_enabled: Boolean(draft.gps_track_enabled),
     wfh_allocation_count: Number(draft.wfh_allocation_count || 1),
     wfh_allocation_weeks: [...(draft.wfh_allocation_weeks || [])].map(Number).sort((a, b) => a - b),
     wfh_allocation_months: [...(draft.wfh_allocation_months || [])].map(Number).sort((a, b) => a - b),
@@ -283,6 +339,7 @@ function WfhAdminSettings({ session }) {
 
       const payload = {
         is_wfh_enabled: Boolean(employee.is_wfh_enabled),
+        gps_track_enabled: Boolean(employee.gps_track_enabled),
         allowed_radius: Number(employee.allowed_radius || 100),
         wfh_permitted_from: employee.wfh_permitted_from || null,
         wfh_permitted_to: employee.wfh_permitted_to || null,
@@ -367,9 +424,7 @@ function WfhAdminSettings({ session }) {
       window.alert("Location is not registered yet. The employee must register it from their WFH Attendance page.");
       return;
     }
-    const accuracy = employee.home_location_accuracy_meters != null ? `\nReported GPS accuracy: ±${Math.round(employee.home_location_accuracy_meters)} m` : "";
-    const registered = employee.home_location_updated_at ? `\nRegistered/updated: ${formatIST(employee.home_location_updated_at)}` : "";
-    window.alert(`WFH location is registered for ${employee.name}.\nLocation coordinates are stored for attendance validation and are not displayed here.${accuracy}${registered}`);
+    setLocationPreview(employee);
   };
 
   const showFace = async (employee) => {
@@ -402,14 +457,33 @@ function WfhAdminSettings({ session }) {
   };
 
   return (
+    <>
     <section className="card border-0 shadow-sm mb-4">
       <div className="card-body">
         <div className="d-flex flex-wrap justify-content-between align-items-start gap-2 mb-3">
           <div>
             <h3 className="h5 mb-1">WFH Settings & Permission Duration</h3>
-            <p className="text-muted small mb-0">Manage WFH access, permitted dates, allocation limits, and mandatory daily start/end times. Daily times default to the employee schedule and apply throughout the selected date range.</p>
+            <p className="text-muted small mb-0">Manage WFH access, permitted dates, GPS tracking eligibility, allocation limits, and daily schedule.</p>
           </div>
           <button className="btn btn-outline-secondary btn-sm" type="button" onClick={() => { setLoading(true); loadEmployees(); }} disabled={loading}>Refresh</button>
+        </div>
+        <div className="d-flex flex-wrap align-items-center justify-content-between gap-2 border rounded-3 p-3 mb-3">
+          <div><div className="fw-semibold">Organization GPS Track</div><div className="small text-muted">Master switch. Employee GPS tracking works only when this and the employee switch are enabled.</div></div>
+          <div className="form-check form-switch mb-0"><input className="form-check-input" type="checkbox" role="switch" id="wfh-org-gps-track" checked={organizationGpsTrack} disabled={organizationGpsLoading} onChange={(event) => saveOrganizationGpsTrack(event.target.checked)} /><label className="form-check-label" htmlFor="wfh-org-gps-track">{organizationGpsTrack ? "Enabled" : "Disabled"}</label></div>
+        </div>
+        <div className="d-flex flex-wrap align-items-center justify-content-between gap-2 border rounded-3 p-3 mb-3">
+          <div style={{ maxWidth: 640 }}>
+            <div className="fw-semibold">Liveness check for check-in/out</div>
+            <div className="small text-muted">
+              What employees do on camera to show they are present. <strong>Blink</strong> is quicker and easier; <strong>Head turn</strong> is the stricter check.
+              Either way the face must match the registered face. In Blink mode, an employee with a location tamper alert today (mock location, location off, permission revoked) is asked for a head turn instead. Face registration always uses head turns.
+            </div>
+          </div>
+          <select className="form-select form-select-sm w-auto" aria-label="Liveness check for check-in/out" value={livenessMode} disabled={livenessSaving}
+            onChange={(event) => saveLivenessMode(event.target.value)}>
+            <option value="head_turn">Head turn (default)</option>
+            <option value="blink">Blink</option>
+          </select>
         </div>
         {error && <div className="alert alert-danger py-2" role="alert">{error}</div>}
         {success && <div className="alert alert-success py-2" role="status">{success}</div>}
@@ -433,6 +507,12 @@ function WfhAdminSettings({ session }) {
           <div className="col-12 col-md-6 col-xl-3">
             <label className="form-label">Search Employee</label>
             <input type="text" className="form-control" placeholder="Name, email or employee ID" value={searchTerm} onChange={(e) => setSearchTerm(e.target.value)} />
+          </div>
+          <div className="col-6 col-md-3 col-xl-2">
+            <label className="form-label">GPS Track</label>
+            <select className="form-select" value={gpsTrackFilter} onChange={(event) => setGpsTrackFilter(event.target.value)}>
+              <option value="all">All employees</option><option value="enabled">GPS Track enabled</option><option value="disabled">GPS Track disabled</option>
+            </select>
           </div>
           <div className="col-6 col-md-4 col-xl-2">
             <label className="form-label">Employee</label>
@@ -514,6 +594,12 @@ function WfhAdminSettings({ session }) {
               <div className="modal-body">
                 {permissionError && <div className="alert alert-danger py-2" role="alert">{permissionError}</div>}
                 <div className="row g-3">
+                  <div className="col-12">
+                    <div className="d-flex justify-content-between align-items-center border rounded-3 p-3">
+                      <div><div className="fw-semibold">GPS Track</div><div className="small text-muted">Employee-level permission. Requires the organization master switch to be enabled.</div></div>
+                      <div className="form-check form-switch mb-0"><input className="form-check-input" type="checkbox" role="switch" id="wfh-employee-gps-track" checked={Boolean(permissionDraft.gps_track_enabled)} onChange={(event) => updateDraft("gps_track_enabled", event.target.checked)} /><label className="form-check-label" htmlFor="wfh-employee-gps-track">{permissionDraft.gps_track_enabled ? "Enabled" : "Disabled"}</label></div>
+                    </div>
+                  </div>
                   <div className="col-12 col-sm-6">
                     <label className="form-label" htmlFor="wfh-permit-from">Permit From</label>
                     <input id="wfh-permit-from" className="form-control" type="date" min={todayIso()} value={permissionDraft.wfh_permitted_from} onChange={(event) => updatePermitRange("wfh_permitted_from", event.target.value)} />
@@ -605,6 +691,54 @@ function WfhAdminSettings({ session }) {
           </div>
         </div>
       )}
+      {locationPreview && (
+        <div
+          className="modal d-block"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="wfh-location-preview-title"
+          style={{ background: "rgba(0, 0, 0, 0.55)", zIndex: 1060 }}
+          onClick={(event) => { if (event.target === event.currentTarget) setLocationPreview(null); }}
+        >
+          <div className="modal-dialog modal-dialog-centered modal-lg">
+            <div className="modal-content">
+              <div className="modal-header">
+                <div>
+                  <h2 className="modal-title h5 mb-1" id="wfh-location-preview-title">Registered WFH Location</h2>
+                  <div className="small text-muted">{locationPreview.name || "Employee"}{locationPreview.employee_id ? ` · ${locationPreview.employee_id}` : ""}</div>
+                </div>
+                <button type="button" className="btn-close" aria-label="Close" onClick={() => setLocationPreview(null)} />
+              </div>
+              <div className="modal-body">
+                <div className="wfh-map-frame mb-3" style={{ aspectRatio: "16 / 10" }}>
+                  <WfhLeafletMap
+                    employees={[{
+                      user_id: locationPreview.user_id,
+                      employee_name: locationPreview.name,
+                      approved_latitude: Number(locationPreview.home_latitude),
+                      approved_longitude: Number(locationPreview.home_longitude),
+                      radius_m: Number(locationPreview.allowed_radius || 100),
+                      map_is_pending: true,
+                    }]}
+                    statusColor={() => "#16834a"}
+                    statusLabel={() => "Registered location"}
+                    fitKey={`preview-${locationPreview.user_id}`}
+                  />
+                </div>
+                <div className="d-flex flex-wrap gap-4 small">
+                  <div><span className="text-muted d-block">GPS accuracy</span><strong>{locationPreview.home_location_accuracy_meters != null ? `±${Math.round(locationPreview.home_location_accuracy_meters)} m` : "Not reported"}</strong></div>
+                  <div><span className="text-muted d-block">Approved radius</span><strong>{Math.round(Number(locationPreview.allowed_radius || 100))} m</strong></div>
+                  <div><span className="text-muted d-block">Registered / updated</span><strong>{locationPreview.home_location_updated_at ? formatIST(locationPreview.home_location_updated_at) : "—"}</strong></div>
+                </div>
+                <p className="small text-muted mt-3 mb-0">
+                  Check that the green circle sits on the employee's home or agreed work place. If it is clearly wrong, reset the location so the employee registers it again from where they work.
+                  Coordinates are personal data: use them only to verify WFH attendance.
+                </p>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
       {faceDetails && (
         <div
           className="modal d-block"
@@ -616,7 +750,7 @@ function WfhAdminSettings({ session }) {
             if (event.target === event.currentTarget) setFaceDetails(null);
           }}
         >
-          <div className="modal-dialog modal-dialog-centered modal-lg">
+          <div className="modal-dialog modal-dialog-centered modal-dialog-scrollable modal-lg">
             <div className="modal-content">
               <div className="modal-header">
                 <div>
@@ -682,7 +816,25 @@ function WfhAdminSettings({ session }) {
                         <dd className="col-sm-7">
                           {faceDetails.photograph_available ? "Available (encrypted at rest)" : "Not available"}
                         </dd>
+                        <dt className="col-sm-5">Registered on</dt>
+                        <dd className="col-sm-7">{faceDetails.primary_device_class === "laptop" ? "Laptop / desktop" : faceDetails.primary_device_class === "phone" ? "Phone" : "Not recorded"}</dd>
                       </dl>
+                      {(faceDetails.device_registrations || []).length > 0 && (
+                        <div className="mt-3">
+                          <div className="fw-semibold small mb-2">Registrations for another device</div>
+                          {faceDetails.device_registrations.map((item) => (
+                            <div key={item.id} className="d-flex align-items-center gap-2 border rounded p-2 mb-2">
+                              {item.photograph_data_url && <img src={item.photograph_data_url} alt={`Registration on a ${item.device_label}`} className="rounded border" style={{ width: 56, height: 56, objectFit: "cover" }} />}
+                              <div className="small flex-grow-1">
+                                <div className="text-capitalize">{item.device_label} <FaceDeviceStatus item={item} /></div>
+                                <div className="text-muted">{item.created_at ? formatIST(item.created_at) : ""} · {(SIMILARITY[item.similarity] || SIMILARITY.unknown).label}</div>
+                                {item.decision_remarks && <div className="text-muted">Remarks: {item.decision_remarks}</div>}
+                              </div>
+                            </div>
+                          ))}
+                          <div className="small text-muted">Resetting the face registration also removes these.</div>
+                        </div>
+                      )}
                     </div>
                   </div>
                 )}
@@ -695,6 +847,9 @@ function WfhAdminSettings({ session }) {
         </div>
       )}
     </section>
+    <WfhFaceDeviceApprovals session={session} />
+    <WfhFaceAttemptsReport session={session} />
+    </>
   );
 }
 

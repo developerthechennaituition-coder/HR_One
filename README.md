@@ -94,6 +94,8 @@ Each module below exists in the source; API prefixes refer to the FastAPI router
 - HR Admin WFH settings per employee: enable/disable, permitted dates/days/times, approved locations, face-template management.
 - Automatic WFH absence generation (see [Background jobs](#background-jobs)).
 - Can be switched off with `WFH_ATTENDANCE_ENABLED=false`.
+- Live GPS tracking during a WFH session (organization and per-employee switch), with outside-area, GPS-unavailable, fake-GPS and location-off/permission-revoked alerts escalated from the employee up the assigned chain.
+- Incident register (`/wfh/incidents`): managers and HODs view incidents and comment; only HR Admin marks them justified or unjustified. Daily location compliance (`/wfh/compliance/{employee_id}`) splits session time into inside / outside / no GPS. Neither changes attendance or payroll. Employees see their own incidents and can explain them before HR decides; they are notified of each decision. `GET /wfh/reports/export.xlsx` exports a summary, the incidents and daily compliance to Excel (up to 31 days, same scope as the register, no raw coordinates).
 
 ### ESSL biometric attendance (`/api/attendance/essl`)
 - Configurable HTTP API connection (GET/POST; none, bearer, API key or basic authentication; JSON path mapping for employee ID, timestamp and optional punch/device ID). Credentials and request parameters are stored encrypted in MongoDB.

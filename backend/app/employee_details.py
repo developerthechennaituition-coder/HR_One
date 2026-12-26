@@ -3,7 +3,7 @@ import re
 
 from bson import ObjectId
 from fastapi import APIRouter, Header, HTTPException, Query, status
-from pydantic import BaseModel, field_validator, model_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 
 from app.db.mongodb import db
 
@@ -81,6 +81,7 @@ def serialize_details(record: dict | None) -> dict:
             "department": "",
             "designation": "",
             "city": "",
+            "district": "",
             "state": "",
             "country": "",
             "working_type": "",
@@ -108,6 +109,7 @@ def serialize_details(record: dict | None) -> dict:
         "department": record.get("department") or "",
         "designation": record.get("designation") or "",
         "city": record.get("city") or "",
+        "district": record.get("district") or "",
         "state": record.get("state") or "",
         "country": record.get("country") or "",
         "working_type": record.get("working_type") or "",
@@ -139,6 +141,19 @@ def serialize_record(user: dict) -> dict:
         "user": serialize_user(user),
         "details": details_payload,
     }
+
+
+MASTER_SELF_SERVICE_FIELDS = {
+    "gender", "marital_status", "religion", "city", "district", "state", "country",
+    "date_of_birth", "blood_group", "nationality", "address",
+}
+
+def _master_field_is_missing(value) -> bool:
+    return value is None or (isinstance(value, str) and not value.strip())
+
+def _missing_master_fields(record: dict | None) -> list[str]:
+    record = record or {}
+    return sorted(field for field in MASTER_SELF_SERVICE_FIELDS if _master_field_is_missing(record.get(field)))
 
 
 # ============================================================
@@ -226,12 +241,15 @@ class EmployeeExtraDetailsPayload(BaseModel):
     department: str = ""
     designation: str = ""
     city: str = ""
+    district: str | None = Field(default=None, max_length=120)
     state: str = ""
     country: str = ""
 
     @model_validator(mode="after")
     def validate_work_schedule(self):
         self.working_type = (self.working_type or "").strip()
+        if self.district is not None:
+            self.district = self.district.strip()
         if self.working_category is not None:
             self.working_category = self.working_category.strip()
             if self.working_category not in {"Work From Office", "Work From Home", "Hybrid"}:
@@ -295,6 +313,49 @@ class EmployeeExtraDetailsPayload(BaseModel):
     )
     @classmethod
     def clean_text(cls, value: str) -> str:
+        return (value or "").strip()
+
+
+class EmployeeSelfMasterPayload(BaseModel):
+    date_of_birth: date | None = None
+    blood_group: str | None = None
+    gender: str | None = None
+    marital_status: str | None = None
+    religion: str | None = None
+    city: str | None = None
+    district: str | None = Field(default=None, max_length=120)
+    state: str | None = None
+    country: str | None = None
+    nationality: str | None = None
+    address: str | None = None
+
+    @field_validator("blood_group")
+    @classmethod
+    def validate_self_blood_group(cls, value):
+        value = (value or "").strip()
+        if value and not re.fullmatch(r"(?:A|B|AB|O)[+-]ve", value):
+            raise ValueError("Select a valid blood group (A+ve, A-ve, B+ve, B-ve, AB+ve, AB-ve, O+ve).")
+        return value
+
+    @field_validator("gender")
+    @classmethod
+    def validate_gender(cls, value):
+        value = (value or "").strip()
+        if value and value not in {"Female", "Male", "Other", "Prefer not to say"}:
+            raise ValueError("Select a valid gender.")
+        return value
+
+    @field_validator("marital_status")
+    @classmethod
+    def validate_marital_status(cls, value):
+        value = (value or "").strip()
+        if value and value not in {"Single", "Married", "Divorced", "Widowed", "Prefer not to say"}:
+            raise ValueError("Select a valid marital status.")
+        return value
+
+    @field_validator("religion", "city", "district", "state", "country", "nationality", "address")
+    @classmethod
+    def clean_self_text(cls, value):
         return (value or "").strip()
 
 
@@ -379,6 +440,65 @@ def get_employee_details(
     return serialize_record(user)
 
 
+@router.get("/me/master-completion")
+def get_my_master_completion(
+    authorization: str | None = Header(default=None),
+    x_user_id: str | None = Header(default=None),
+):
+    current_user = get_authenticated_user(authorization, x_user_id)
+    user_id = str(current_user["_id"])
+    record = employee_details_collection.find_one({"user_id": user_id}) or {}
+    missing = _missing_master_fields(record)
+    return {"complete": not missing, "missing_fields": missing, "details": serialize_details(record)}
+
+
+@router.post("/{user_id}/self-master")
+def save_employee_self_master(
+    user_id: str,
+    payload: EmployeeSelfMasterPayload,
+    authorization: str | None = Header(default=None),
+    x_user_id: str | None = Header(default=None),
+):
+    """Employees may fill their own blank master fields once; populated fields are immutable to them."""
+    current_user = get_authenticated_user(authorization, x_user_id)
+    if str(current_user.get("_id")) != str(user_id):
+        raise HTTPException(status_code=403, detail="You can only complete your own Employee Master information.")
+
+    values = payload.model_dump(exclude_unset=True, mode="json")
+    values = {key: value for key, value in values.items() if key in MASTER_SELF_SERVICE_FIELDS and not _master_field_is_missing(value)}
+    if not values:
+        raise HTTPException(status_code=422, detail="Enter at least one missing Employee Master information value before saving.")
+
+    target = get_user_by_id(user_id)
+    now = datetime.now(timezone.utc)
+    employee_details_collection.update_one(
+        {"user_id": user_id},
+        {"$setOnInsert": {"user_id": user_id, "created_at": now}},
+        upsert=True,
+    )
+    # Each field is conditionally written independently, so a concurrent HR Admin
+    # update to one field does not prevent the employee from saving other blank fields.
+    saved_any = False
+    for field, value in values.items():
+        result = employee_details_collection.update_one(
+            {
+                "user_id": user_id,
+                "$or": [{field: {"$exists": False}}, {field: None}, {field: ""}, {field: {"$regex": r"^\s*$"}}],
+            },
+            {"$set": {field: value, "updated_at": now}},
+        )
+        saved_any = saved_any or result.modified_count > 0
+    saved = employee_details_collection.find_one({"user_id": user_id}) or {}
+    if not saved_any:
+        raise HTTPException(status_code=409, detail="These Employee Master fields have already been registered. Refresh the page to view the saved information.")
+    return {
+        "message": "Your Employee Master information was saved successfully.",
+        "details": serialize_details(saved),
+        "complete": not _missing_master_fields(saved),
+        "missing_fields": _missing_master_fields(saved),
+    }
+
+
 # ============================================================
 # CREATE / UPDATE EXTRA DETAILS
 # ============================================================
@@ -407,6 +527,9 @@ def save_employee_details(
     now = datetime.now(timezone.utc)
 
     values = payload.model_dump(mode="json")
+    if values.get("district") is None:
+        # Older clients do not send District; keep the stored value unchanged.
+        values.pop("district", None)
     working_details_update = values.pop("working_details_update", None)
     values.pop("working_schedule_starting_date", None)
     from app.working_details import record_schedule_change

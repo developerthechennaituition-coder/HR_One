@@ -331,13 +331,10 @@ export function WfhRegistrationSection({
             <Fact label="Allowed radius">{Number(settings?.allowed_radius || 100)} metres</Fact>
             <Fact label="GPS accuracy">{settings?.home_location_accuracy_meters != null ? `±${Math.round(settings.home_location_accuracy_meters)} m` : "—"}</Fact>
             <Fact label="Registered on">{settings?.home_location_updated_at ? formatIST(settings.home_location_updated_at) : "—"}</Fact>
-            {(settings?.approved_locations || []).length > 0 && (
-              <Fact label="Other approved places" wide>{settings.approved_locations.map((l) => `${l.name} (${l.allowed_radius} m)`).join(", ")}</Fact>
-            )}
           </dl>
           {locationCheck && (
             <div className="wfh-alert is-ok" role="status">
-              <i className="bi bi-check-circle-fill" aria-hidden="true" /> Check-in readiness confirmed: your face is registered and your current location matches {locationCheck.approved_location_name || "an approved WFH location"} ({locationCheck.distance_meters} m away; allowed {locationCheck.allowed_radius} m). Live face verification will still run when you check in.
+              <i className="bi bi-check-circle-fill" aria-hidden="true" /> Check-in readiness confirmed: your face is registered and your current GPS reading matches an approved WFH area ({locationCheck.distance_meters} m away; allowed {locationCheck.allowed_radius} m). Live face and GPS verification will still run when you check in.
             </div>
           )}
           <div className="wfh-actions">

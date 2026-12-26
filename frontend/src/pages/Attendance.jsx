@@ -3,6 +3,7 @@ import { HRONE_API_BASE } from "../config/api.js";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import Pagination from "../components/Pagination";
 import HistoricalAttendanceModal from "../components/HistoricalAttendanceModal";
+import WfhManualBadge from "../components/WfhManualBadge";
 import { roleLabel, ROLE_OPTIONS } from "../services/roleLabels";
 import { formatAttendanceClock } from "../services/attendanceHistoryFormat.js";
 
@@ -44,6 +45,7 @@ const EMPTY = {
   status: "Not Marked",
   check_in_time: "",
   check_out_time: "",
+  wfh_manual: null,
   attendance_source: null,
   attendance_type: null,
   leave_request_id: null,
@@ -89,6 +91,7 @@ const toState = (record) => ({
   check_out_time: record?.check_out_time || record?.last_check_out || "",
   attendance_source: record?.attendance_source || null,
   attendance_type: record?.attendance_type || null,
+  wfh_manual: record?.wfh_manual || null,
   leave_request_id: record?.leave_request_id || null,
   leave_day_part: record?.leave_request_id
     ? record.leave_day_part || "full_day"
@@ -1195,6 +1198,7 @@ Daily Attendance manages today's records. Historical Attendance Modification sup
                                   )}
                                 </span>
                               )}
+                              <WfhManualBadge summary={current.wfh_manual} className="d-block mt-1" />
                             </div>
                           </div>
                         </td>

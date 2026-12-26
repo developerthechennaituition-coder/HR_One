@@ -229,6 +229,7 @@ def _emit_holiday_calendar_reminders(now: datetime | None = None):
         validity=timedelta(days=15),
         event_key=event_key,
         roles={"HR Admin", "hr admin"},
+        action_url="/organization/holiday-calendar",
     )
     if notification_id is None:
         return
@@ -312,6 +313,14 @@ def _organization_admin(user: dict = Depends(_organization_user)) -> dict:
     return user
 
 
+def _user_admin(user: dict = Depends(_organization_user)) -> dict:
+    """User Management and Employee records are restricted to HR Admin accounts."""
+    role = str(user.get("role", "")).strip().casefold()
+    if role not in {"hr admin", "administrator"}:
+        raise HTTPException(status_code=403, detail="Only HR Admin can manage users.")
+    return user
+
+
 def ensure_demo_user():
     if os.getenv("HRMS_ENV", "development").lower() != "development":
         return
@@ -342,6 +351,23 @@ def ensure_demo_user():
         upsert=True,
     ) 
 
+class CompanyLetterhead(BaseModel):
+    """Letterhead printed on formal PDFs (PIP, offer letter). Every field is optional."""
+    brand_name: str = Field(default="", max_length=80)
+    tagline: str = Field(default="", max_length=80)
+    established: str = Field(default="", max_length=30)
+    accreditation: str = Field(default="", max_length=600)
+    regions: str = Field(default="", max_length=120)
+    phones: str = Field(default="", max_length=120)
+    email: str = Field(default="", max_length=120)
+    website: str = Field(default="", max_length=120)
+
+    @field_validator("*")
+    @classmethod
+    def strip_text(cls, value: str) -> str:
+        return str(value or "").strip()
+
+
 class CompanyPayload(BaseModel):
     company: str = Field(min_length=1)
     legal_entity: str = Field(
@@ -352,6 +378,8 @@ class CompanyPayload(BaseModel):
     location: str = Field(min_length=1)
     branch_code: str = Field(default="", max_length=40)
     employee_ids: list[str] = Field(default_factory=list, max_length=1000)
+    # None keeps the stored letterhead unchanged on update.
+    letterhead: CompanyLetterhead | None = None
 
     @field_validator("company", "legal_entity", "branch", "location", "branch_code")
     @classmethod
@@ -1126,6 +1154,18 @@ def create_company(payload: CompanyPayload):
     validate_employee_assignment_availability(None, payload.employee_ids)
     now = datetime.now(timezone.utc)
     values = payload.model_dump()
+    if values.get("letterhead") is None:
+        values.pop("letterhead", None)
+    existing = companies_collection.find_one({
+        "legal_entity": values["legal_entity"],
+        "branch": values["branch"],
+        "is_active": {"$ne": False},
+    })
+    if existing:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="A company/legal entity already exists.",
+        )
     # Preserve the legacy primary-company marker for the first record only.
     # Additional branches are independent records and must not reuse the unique key.
     company = {
@@ -1186,7 +1226,7 @@ def update_company(company_id: str, payload: CompanyPayload):
     now = datetime.now(timezone.utc)
     result = companies_collection.update_one(
         {"_id": object_id, "is_active": True},
-        {"$set": {**payload.model_dump(), "updated_at": now}},
+        {"$set": {**payload.model_dump(exclude={"letterhead"} if payload.letterhead is None else None), "updated_at": now}},
     )
     if result.matched_count == 0:
         raise HTTPException(
@@ -1445,6 +1485,7 @@ def get_my_organization_information(user: dict = Depends(_profile_organization_r
     "/api/users",
     response_model=UserActivationResponse,
     status_code=status.HTTP_201_CREATED,
+    dependencies=[Depends(_user_admin)],
 )
 def create_user(payload: UserCreatePayload):
     employee_id_value = getattr(payload, "employee_id", None)
@@ -1528,7 +1569,7 @@ def activate_account(token: str = Query(min_length=1), payload: ActivationPayloa
     return serialize_user(user)
 
 
-@router.get("/api/users", response_model=list[UserResponse])
+@router.get("/api/users", response_model=list[UserResponse], dependencies=[Depends(_user_admin)])
 def list_users(
     search: str | None = Query(default=None, min_length=1),
     status_filter: str | None = Query(default=None, alias="status"),
@@ -1567,15 +1608,18 @@ def list_users(
 
 
 @router.get("/api/users/{user_id}", response_model=UserResponse)
-def get_user(user_id: str):
+def get_user(user_id: str, current_user: dict = Depends(_organization_user)):
     object_id = parse_object_id(user_id, "user")
+    current_role = str(current_user.get("role", "")).strip().casefold()
+    if current_role not in {"hr admin", "administrator"} and current_user.get("_id") != object_id:
+        raise HTTPException(status_code=403, detail="You can view only your own user record.")
     user = users_collection.find_one({"_id": object_id})
     if user is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="User not found")
     return serialize_user(user)
 
 
-@router.put("/api/users/{user_id}", response_model=UserResponse)
+@router.put("/api/users/{user_id}", response_model=UserResponse, dependencies=[Depends(_user_admin)])
 def update_user(user_id: str, payload: UserPayload):
     object_id = parse_object_id(user_id, "user")
     validate_unique_user_fields(payload, object_id)
@@ -1610,12 +1654,26 @@ def update_user(user_id: str, payload: UserPayload):
     return serialize_user(user)
 
 
-@router.patch("/api/users/{user_id}", response_model=UserResponse)
+def _release_inactive_user_work(user_id: str) -> None:
+    """Stop live WFH tracking and move pending attendance approvals off this account."""
+    try:
+        from app.attendance import stop_active_wfh_tracking_for_user
+        stop_active_wfh_tracking_for_user(user_id)
+    except Exception:
+        logger.exception("Unable to stop WFH tracking for inactive user %s", user_id)
+    try:
+        from app.attendance_requests import reroute_pending_attendance_requests
+        reroute_pending_attendance_requests({user_id})
+    except Exception:
+        logger.exception("Unable to reroute attendance requests for inactive user %s", user_id)
+
+
+@router.patch("/api/users/{user_id}", response_model=UserResponse, dependencies=[Depends(_user_admin)])
 def patch_user(user_id: str, payload: UserPayload):
     return update_user(user_id, payload)
 
 
-@router.patch("/api/users/{user_id}/status", response_model=UserResponse)
+@router.patch("/api/users/{user_id}/status", response_model=UserResponse, dependencies=[Depends(_user_admin)])
 def update_user_status(user_id: str, payload: UserActivationPayload):
     object_id = parse_object_id(user_id, "user")
     now = datetime.now(timezone.utc)
@@ -1633,6 +1691,12 @@ def update_user_status(user_id: str, payload: UserActivationPayload):
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="User not found")
     # Pending leave assigned to a deactivated approver must move to a valid one.
     reroute_pending_leave_requests({user_id})
+    if not payload.is_active or getattr(payload, "password", None):
+        # A deactivated account, or one whose password HR Admin replaced, must
+        # sign in again; existing sessions are no longer trusted.
+        revoke_user_sessions(str(object_id))
+    if not payload.is_active:
+        _release_inactive_user_work(str(object_id))
     user = users_collection.find_one({"_id": object_id})
     log_event(f"User status changed: user_id={user_id}, is_active={payload.is_active}")
     return serialize_user(user)
@@ -1750,7 +1814,11 @@ def get_current_user(authorization: str | None = Header(default=None), x_user_id
     session_user_id = get_session_user_id(token) if token else None
     if not session_user_id or not isinstance(session_user_id, str):
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Authentication required")
-    user = get_user(session_user_id)
+    # Deactivated accounts keep no usable session, matching every other endpoint.
+    user_record = users_collection.find_one({"_id": parse_object_id(session_user_id, "user"), "is_active": True})
+    if user_record is None:
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Authentication required")
+    user = serialize_user(user_record)
     user["active_login_count"] = count_user_sessions(session_user_id)
     user["joining_date"] = employee_joining_date(
         {"_id": ObjectId(session_user_id), "date_of_joining": user.get("date_of_joining")}
@@ -1826,21 +1894,19 @@ def change_password(
 def logout_user(authorization: str | None = Header(default=None)):
     if isinstance(authorization, str) and authorization:
         token = authorization[7:].strip() if authorization.lower().startswith("bearer ") else None
+        user_id = get_session_user_id(token)
+        if user_id:
+            from app.attendance import stop_active_wfh_tracking_for_user
+            stop_active_wfh_tracking_for_user(user_id)
         revoke_session(token)
     return {"message": "Logged out successfully"}
 
 
-@router.delete("/api/users/{user_id}")
+@router.delete("/api/users/{user_id}", dependencies=[Depends(_user_admin)])
 def deactivate_user(user_id: str):
     object_id = parse_object_id(user_id, "user")
-    #now = datetime.now(timezone.utc)
-    """result = users_collection.update_one(
-        {"_id": object_id, "is_active": True},
-        {"$set": {"is_active": False, "updated_at": now, "deactivated_at": now}},
-    )"""
-    result=users_collection.delete_one(
-        {"_id":object_id}
-    )
+    existing_user = users_collection.find_one({"_id": object_id}, {"employee_id": 1})
+    result = users_collection.delete_one({"_id": object_id})
     if result.deleted_count == 0:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="User not found")
 
@@ -1850,10 +1916,21 @@ def deactivate_user(user_id: str):
     # Invalidate any active login session for this deleted account.
     revoke_user_sessions(str(object_id))
 
+    # Do not leave approvals or branch assignments pointing at a missing account.
+    reroute_pending_leave_requests({str(object_id)})
+    _release_inactive_user_work(str(object_id))
+    aliases = [str(object_id)]
+    if existing_user and existing_user.get("employee_id"):
+        aliases.append(str(existing_user["employee_id"]))
+    companies_collection.update_many(
+        {"employee_ids": {"$in": aliases}},
+        {"$pull": {"employee_ids": {"$in": aliases}}},
+    )
+
     return {"id": user_id, "message": "User deleted successfully"}
 
 
-@router.post("/api/users/{user_id}/activate", response_model=UserResponse)
+@router.post("/api/users/{user_id}/activate", response_model=UserResponse, dependencies=[Depends(_user_admin)])
 def activate_user(user_id: str):
     object_id = parse_object_id(user_id, "user")
     now = datetime.now(timezone.utc)
@@ -2121,7 +2198,7 @@ def create_holiday_calendar(payload: HolidayCalendarPayload, user: dict = Depend
         "status": "Draft",
         "is_active": True,
         "created_at": now,
-        "created_by": str(user["_id"]),
+        "created_by": str(user["_id"]) if isinstance(user, dict) and user.get("_id") else "",
     }
     try:
         result = holiday_calendars_collection.insert_one(calendar)
@@ -2131,9 +2208,10 @@ def create_holiday_calendar(payload: HolidayCalendarPayload, user: dict = Depend
             detail=f"A {religion} holiday calendar already exists for {payload.calendar_year}. Open it to make changes.",
         ) from exc
     calendar["_id"] = result.inserted_id
+    actor_id = str(user["_id"]) if isinstance(user, dict) and user.get("_id") else ""
     _record_organization_audit(
         "holiday_calendar_created", str(result.inserted_id), calendar["calendar_year"],
-        {"calendar_id": str(result.inserted_id), "religion": religion, "assignments": assignments, "actor_id": str(user["_id"])},
+        {"calendar_id": str(result.inserted_id), "religion": religion, "assignments": assignments, "actor_id": actor_id},
     )
     return serialize_holiday_calendar(calendar)
 
@@ -2247,6 +2325,7 @@ def _notify_calendar_employees(calendar: dict, title: str, message: str, event_k
             event_key=event_key,
             # Legacy company-wide calendars keep notifying all users (user_ids None).
             user_ids=user_ids,
+            action_url="/organization/holiday-calendar",
         )
     except Exception:
         logger.exception("Holiday calendar notification failed for %s", event_key)
@@ -2990,6 +3069,7 @@ def unassign_employee_holiday_calendar(assignment_id: str):
     "/api/employees",
     response_model=EmployeeResponse,
     status_code=status.HTTP_201_CREATED,
+    dependencies=[Depends(_user_admin)],
 )
 def create_employee(payload: EmployeePayload):
     now = datetime.now(timezone.utc)
@@ -3004,7 +3084,7 @@ def create_employee(payload: EmployeePayload):
     return serialize_employee(employee)
 
 
-@router.get("/api/employees", response_model=list[EmployeeResponse])
+@router.get("/api/employees", response_model=list[EmployeeResponse], dependencies=[Depends(_user_admin)])
 def list_employees():
     employees = employees_collection.find({
         "is_active": {"$ne": False},
@@ -3013,12 +3093,12 @@ def list_employees():
     return [serialize_employee(employee) for employee in employees]
 
 
-@router.get("/api/employees/{employee_id}", response_model=EmployeeResponse)
+@router.get("/api/employees/{employee_id}", response_model=EmployeeResponse, dependencies=[Depends(_user_admin)])
 def get_employee(employee_id: str):
     return get_active_employee(employee_id)
 
 
-@router.put("/api/employees/{employee_id}", response_model=EmployeeResponse)
+@router.put("/api/employees/{employee_id}", response_model=EmployeeResponse, dependencies=[Depends(_user_admin)])
 def update_employee(employee_id: str, payload: EmployeePayload):
     object_id = parse_employee_id(employee_id)
     now = datetime.now(timezone.utc)
@@ -3042,6 +3122,7 @@ def update_employee(employee_id: str, payload: EmployeePayload):
 
 @router.delete(
     "/api/employees/{employee_id}",
+    dependencies=[Depends(_user_admin)],
     summary="Deactivate an employee",
     description=(
         "Marks the employee inactive. The document is retained; permanent deletion "

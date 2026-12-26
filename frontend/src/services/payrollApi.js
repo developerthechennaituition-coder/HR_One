@@ -1,5 +1,6 @@
 import { HRONE_API_BASE } from "../config/api.js";
 import { authenticatedFetch } from "./authenticatedFetch";
+import { savePdfBlob } from "./pdfFiles.js";
 
 const API_BASE_URL = import.meta.env.VITE_API_BASE_URL || HRONE_API_BASE;
 const BASE = `${API_BASE_URL}/api/payroll`;
@@ -28,7 +29,7 @@ export const getPayslips = (month, year) => request(`/payslips?month=${month}&ye
 export async function downloadPayslip(recordId, employeeName,employeeId,period) {
   const response = await authenticatedFetch(`${BASE}/payslips/${encodeURIComponent(recordId)}/pdf`);
   if (!response.ok) { const data = await response.json().catch(() => ({})); throw new Error(data.detail || 'Payslip download failed.'); }
-  const blob = await response.blob(); const url = URL.createObjectURL(blob); const link = document.createElement('a'); link.href = url; link.download = `Payslip_${period}_${employeeId}_${employeeName}.pdf`; link.click(); URL.revokeObjectURL(url);
+  return savePdfBlob(await response.blob(), `Payslip_${period}_${employeeId}_${employeeName}.pdf`);
 }
 
 
@@ -53,14 +54,7 @@ async function getMyPayslipPdf(recordId, inline = false) {
 
 export async function downloadMyPayslip(recordId,employeeName,employeeId,period) {
   const blob = await getMyPayslipPdf(recordId, false);
-  const url = URL.createObjectURL(blob);
-  const link = document.createElement("a");
-  link.href = url;
-  link.download = `Payslip_${period}_${employeeId}_${employeeName}.pdf`;
-  document.body.appendChild(link);
-  link.click();
-  link.remove();
-  window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+  return savePdfBlob(blob, `Payslip_${period}_${employeeId}_${employeeName}.pdf`);
 }
 
 export async function viewMyPayslip(recordId) {

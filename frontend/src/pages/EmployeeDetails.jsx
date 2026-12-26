@@ -1,7 +1,7 @@
 import { getOrganizationTimezone } from "../services/organizationTime.js";
 import { HRONE_API_BASE } from "../config/api.js";
 import { parseInstant } from "../services/attendanceHistoryFormat.js";
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import EmployeeDocumentsPanel from "../components/documents/EmployeeDocumentsPanel.jsx";
 
 const API_BASE_URL = HRONE_API_BASE;
@@ -293,6 +293,10 @@ function normalizeEmployeeDetails(data) {
       details?.city ||
       "",
 
+    district:
+      details?.district ||
+      "",
+
     state:
       details?.state ||
       "",
@@ -313,6 +317,79 @@ function normalizeEmployeeDetails(data) {
 }
 
 /* =========================================================
+   PROFILE UPDATE NOTICE (centered popup)
+========================================================= */
+
+function ProfileUpdateNotice({ notice, onClose }) {
+  const closeButtonRef = useRef(null);
+  const onCloseRef = useRef(onClose);
+  const noticeType = notice?.type || "";
+  const noticeMessage = notice?.message || "";
+
+  useEffect(() => {
+    onCloseRef.current = onClose;
+  });
+
+  // Keyed on the notice content so parent re-renders never restart the timer
+  // or move keyboard focus.
+  useEffect(() => {
+    if (!noticeMessage) return undefined;
+    const close = () => onCloseRef.current?.();
+    const previousFocus = document.activeElement;
+    closeButtonRef.current?.focus();
+    const handleKeyDown = (event) => {
+      if (event.key === "Escape") close();
+    };
+    document.addEventListener("keydown", handleKeyDown);
+    // Successful updates close automatically; errors stay until dismissed.
+    const timer = noticeType === "success" ? window.setTimeout(close, 4000) : null;
+    return () => {
+      document.removeEventListener("keydown", handleKeyDown);
+      if (timer) window.clearTimeout(timer);
+      if (previousFocus && typeof previousFocus.focus === "function") previousFocus.focus();
+    };
+  }, [noticeType, noticeMessage]);
+
+  if (!notice) return null;
+  const isSuccess = notice.type === "success";
+
+  return (
+    <div
+      className="profile-notice-backdrop"
+      onMouseDown={(event) => {
+        if (event.target === event.currentTarget) onClose();
+      }}
+    >
+      <div
+        className={`profile-notice-dialog ${isSuccess ? "is-success" : "is-error"}`}
+        role={isSuccess ? "dialog" : "alertdialog"}
+        aria-modal="true"
+        aria-labelledby="profile-notice-title"
+        aria-describedby="profile-notice-message"
+      >
+        <span className="profile-notice-icon" aria-hidden="true">
+          <i className={`bi ${isSuccess ? "bi-check-lg" : "bi-exclamation-lg"}`} />
+        </span>
+        <h4 id="profile-notice-title" className="profile-notice-title">
+          {isSuccess ? "Profile updated" : "Update failed"}
+        </h4>
+        <p id="profile-notice-message" className="profile-notice-message">
+          {notice.message}
+        </p>
+        <button
+          ref={closeButtonRef}
+          type="button"
+          className="profile-notice-button"
+          onClick={onClose}
+        >
+          {isSuccess ? "OK" : "Close"}
+        </button>
+      </div>
+    </div>
+  );
+}
+
+/* =========================================================
    FIELD
 ========================================================= */
 
@@ -326,6 +403,7 @@ function Field({
   disabled = false,
   placeholder = "",
   min,
+  selfMasterActions,
 }) {
   return (
     <div className="employee-details-field">
@@ -334,16 +412,19 @@ function Field({
       </label>
 
       {editing ? (
-        <input
-          className="employee-details-input"
-          type={type}
-          name={name}
-          value={value ?? ""}
-          onChange={onChange}
-          disabled={disabled}
-          placeholder={placeholder}
-          min={min}
-        />
+        <div className={selfMasterActions ? "employee-details-edit-row" : undefined}>
+          <input
+            className="employee-details-input"
+            type={type}
+            name={name}
+            value={value ?? ""}
+            onChange={onChange}
+            disabled={disabled}
+            placeholder={placeholder}
+            min={min}
+          />
+          {selfMasterActions}
+        </div>
       ) : (
         <div className="employee-details-value">
           {type === "date" ? formatDate(value) : getDisplayValue(value)}
@@ -365,23 +446,28 @@ function TextAreaField({
   onChange,
   disabled = false,
   placeholder = "",
+  selfMasterActions,
+  fullWidth = false,
 }) {
   return (
-    <div className="employee-details-field">
+    <div className={`employee-details-field${fullWidth ? " is-full-width" : ""}`}>
       <label className="employee-details-label">
         {label}
       </label>
 
       {editing ? (
-        <textarea
-          className="employee-details-input"
-          name={name}
-          value={value ?? ""}
-          onChange={onChange}
-          disabled={disabled}
-          placeholder={placeholder}
-          rows={4}
-        />
+        <div className={selfMasterActions ? "employee-details-edit-row is-multiline" : undefined}>
+          <textarea
+            className="employee-details-input"
+            name={name}
+            value={value ?? ""}
+            onChange={onChange}
+            disabled={disabled}
+            placeholder={placeholder}
+            rows={4}
+          />
+          {selfMasterActions}
+        </div>
       ) : (
         <div className="employee-details-value">
           {getDisplayValue(value)}
@@ -410,6 +496,7 @@ function SelectField({
   editing,
   onChange,
   disabled = false,
+  selfMasterActions,
 }) {
   return (
     <div className="employee-details-field">
@@ -418,24 +505,27 @@ function SelectField({
       </label>
 
       {editing ? (
-        <select
-          className="employee-details-input"
-          name={name}
-          value={value ?? ""}
-          onChange={onChange}
-          disabled={disabled}
-        >
-          <option value="">Select</option>
+        <div className={selfMasterActions ? "employee-details-edit-row" : undefined}>
+          <select
+            className="employee-details-input"
+            name={name}
+            value={value ?? ""}
+            onChange={onChange}
+            disabled={disabled}
+          >
+            <option value="">Select</option>
 
-          {options.map((option) => (
-            <option
-              key={option.value ?? option}
-              value={option.value ?? option}
-            >
-              {option.label ?? option}
-            </option>
-          ))}
-        </select>
+            {options.map((option) => (
+              <option
+                key={option.value ?? option}
+                value={option.value ?? option}
+              >
+                {option.label ?? option}
+              </option>
+            ))}
+          </select>
+          {selfMasterActions}
+        </div>
       ) : (
         <div className="employee-details-value">
           {getDisplayValue(value)}
@@ -461,6 +551,7 @@ export default function EmployeeDetails({
   );
 
   const [employee, setEmployee] = useState(null);
+  const [originalEmployee, setOriginalEmployee] = useState(null);
 
   const [reportingManager, setReportingManager] =
     useState(null);
@@ -482,17 +573,30 @@ export default function EmployeeDetails({
 
   const [isEditing, setIsEditing] = useState(false);
   const [workingDetailsTouched, setWorkingDetailsTouched] = useState(false);
+  const [selfMasterEditing, setSelfMasterEditing] = useState(false);
+  const [selfMasterSaving, setSelfMasterSaving] = useState(false);
+  const [selfMasterSavingField, setSelfMasterSavingField] = useState("");
+  const [selfMasterError, setSelfMasterError] = useState("");
+  const [selfMasterSuccess, setSelfMasterSuccess] = useState("");
 
   const canEditDetails = Boolean(
     canEdit && !readOnly
   );
+  const employeeId = userId || getUserId(employee);
+  const currentUserIdForMaster = getUserId(session?.user) || session?.user_id || session?.id || null;
+  const isOwnProfile = Boolean(!openedFromEmployeeMaster && currentUserIdForMaster && employeeId && String(currentUserIdForMaster) === String(employeeId));
+  const selfMasterFields = ["gender", "marital_status", "religion", "city", "district", "state", "country", "date_of_birth", "blood_group", "nationality", "address"];
+  // Decide editability from the last SAVED record (originalEmployee), never from
+  // the draft being typed. Using the draft made a field leave edit mode as soon
+  // as its first character was entered, because it no longer looked "missing".
+  const isBlankValue = (value) => value === null || value === undefined || String(value).trim() === "";
+  const missingSelfMasterFields = selfMasterFields.filter((field) => isBlankValue(originalEmployee?.[field]));
+  const canCompleteOwnMaster = isOwnProfile && missingSelfMasterFields.length > 0;
+  const isOwnMasterFieldEditing = (field) => canCompleteOwnMaster && isBlankValue(originalEmployee?.[field]);
 
   // Only HR Admin assigns Reporting Manager, HOD and HR Admin (enforced by the backend too).
   const canAssignApprovers =
     String(session?.user?.role || "").trim().toLowerCase() === "hr admin";
-
-  const employeeId =
-    userId || getUserId(employee);
 
   const currentUserId = useMemo(() => {
     return (
@@ -555,12 +659,18 @@ export default function EmployeeDetails({
     }
   }, [canEditDetails]);
 
+  useEffect(() => {
+    if (canCompleteOwnMaster) setSelfMasterEditing(true);
+  }, [canCompleteOwnMaster]);
+
   /* =========================================================
      LOAD EMPLOYEE DETAILS
   ========================================================= */
 
   async function loadEmployeeDetails(options) {
-    setLoading(true);
+    // A silent refresh (after a save) keeps the form mounted instead of
+    // replacing the page with the loading spinner.
+    if (!options?.silent) setLoading(true);
     setError("");
     if (!options?.keepMessage) setSuccessMessage("");
 
@@ -630,9 +740,26 @@ export default function EmployeeDetails({
           employeeData
         );
 
-      setEmployee(
-        normalizedEmployee
-      );
+      setEmployee((previous) => {
+        if (!options?.preserveDrafts || !previous) return normalizedEmployee;
+        // Keep values the employee has typed into other, still-unsaved fields.
+        const merged = { ...normalizedEmployee };
+        for (const field of selfMasterFields) {
+          if (isBlankValue(normalizedEmployee[field]) && !isBlankValue(previous[field])) {
+            merged[field] = previous[field];
+          }
+        }
+        return merged;
+      });
+      setOriginalEmployee(normalizedEmployee);
+      const ownId = getUserId(storedSession?.user) || storedSession?.user_id || storedSession?.id;
+      const ownProfile = !openedFromEmployeeMaster && ownId && String(ownId) === String(userId);
+      const missingMaster = ["gender", "marital_status", "religion", "city", "district", "state", "country", "date_of_birth", "blood_group", "nationality", "address"].some((field) => normalizedEmployee[field] === null || normalizedEmployee[field] === undefined || String(normalizedEmployee[field]).trim() === "");
+      setSelfMasterEditing(Boolean(ownProfile && missingMaster));
+      if (!options?.keepMessage) {
+        setSelfMasterError("");
+        setSelfMasterSuccess("");
+      }
 
       /* =====================================================
          REPORTING MANAGER
@@ -680,6 +807,12 @@ export default function EmployeeDetails({
         "Employee details loading error:",
         err
       );
+
+      if (options?.silent) {
+        // The save already succeeded; keep the visible form and report the refresh issue.
+        setError(err?.message || "Saved, but the latest employee details could not be reloaded.");
+        return;
+      }
 
       setEmployee(null);
       setReportingManager(null);
@@ -1017,6 +1150,9 @@ export default function EmployeeDetails({
       city:
         employee?.city || "",
 
+      district:
+        employee?.district || "",
+
       state:
         employee?.state || "",
 
@@ -1068,6 +1204,131 @@ export default function EmployeeDetails({
     }
 
     return response.json();
+  }
+
+  async function handleSaveOwnMasterField(field) {
+    if (!canCompleteOwnMaster || selfMasterSavingField) return;
+    const value = employee?.[field];
+    if (value === null || value === undefined || String(value).trim() === "") {
+      setSelfMasterError("Enter a value before saving this field.");
+      return;
+    }
+    setSelfMasterSavingField(field);
+    setSelfMasterError("");
+    setSelfMasterSuccess("");
+    try {
+      const storedSession = getStoredSession();
+      const token = getTokenFromSession(storedSession);
+      const response = await fetch(`${API_BASE_URL}/api/employee-details/${userId}/self-master`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", ...(token ? { Authorization: `Bearer ${token}` } : {}) },
+        body: JSON.stringify({ [field]: value }),
+      });
+      const result = await response.json().catch(() => ({}));
+      if (!response.ok) throw new Error(result?.detail || "Unable to save this Employee Master value.");
+      setSelfMasterSuccess(result?.message || "Information saved successfully.");
+      await loadEmployeeDetails({ keepMessage: true, silent: true, preserveDrafts: true });
+    } catch (error) {
+      setSelfMasterError(error?.message || "Unable to save this Employee Master value.");
+    } finally {
+      setSelfMasterSavingField("");
+    }
+  }
+
+  function handleCancelOwnMasterField(field) {
+    setEmployee((previous) => ({
+      ...(previous || {}),
+      [field]: originalEmployee?.[field] ?? (field === "date_of_birth" ? null : ""),
+    }));
+    setSelfMasterError("");
+    setSelfMasterSuccess("");
+  }
+
+  function getSelfMasterActions(field) {
+    // Keep the controls visible for the entire editing session. Checking the
+    // current value made the buttons disappear as soon as the first character
+    // was typed, because the field was no longer considered missing.
+    const originalValue = originalEmployee?.[field];
+    const wasMissing = originalValue === null || originalValue === undefined || String(originalValue).trim() === "";
+    if (!canCompleteOwnMaster || !wasMissing) return null;
+
+    const currentValue = employee?.[field];
+    const hasDraftValue = currentValue !== null && currentValue !== undefined && String(currentValue).trim() !== "";
+    const isSaving = selfMasterSavingField === field;
+    return (
+      <div className="employee-master-inline-actions" aria-label={`${field} save controls`}>
+        <button type="button" className="employee-master-icon-button employee-master-confirm" title="Save this value" aria-label={`Save ${field}`} disabled={isSaving || !hasDraftValue} onClick={() => handleSaveOwnMasterField(field)}>
+          {isSaving ? <span className="spinner-border spinner-border-sm" aria-hidden="true" /> : <i className="bi bi-check-lg" aria-hidden="true" />}
+        </button>
+        <button type="button" className="employee-master-icon-button employee-master-cancel" title="Cancel entered value" aria-label={`Cancel ${field}`} disabled={isSaving || !hasDraftValue} onClick={() => handleCancelOwnMasterField(field)}>
+          <i className="bi bi-x-lg" aria-hidden="true" />
+        </button>
+      </div>
+    );
+  }
+
+  // Every profile save result (HR edit or employee self-completion) is shown
+  // in one centered popup. Errors take priority over success messages.
+  const profileNotice = selfMasterError
+    ? { type: "error", message: selfMasterError }
+    : error
+      ? { type: "error", message: error }
+      : selfMasterSuccess
+        ? { type: "success", message: selfMasterSuccess }
+        : successMessage
+          ? { type: "success", message: successMessage }
+          : null;
+
+  function closeProfileNotice() {
+    setSelfMasterError("");
+    setSelfMasterSuccess("");
+    setSuccessMessage("");
+    setError("");
+  }
+
+  async function handleSaveOwnMasterInformation() {
+    if (!canCompleteOwnMaster || !selfMasterEditing || selfMasterSaving) return;
+    const values = {};
+    for (const field of selfMasterFields) {
+      const oldValue = originalEmployee?.[field];
+      const isMissing = oldValue === null || oldValue === undefined || String(oldValue).trim() === "";
+      const newValue = employee?.[field];
+      if (isMissing && newValue !== null && newValue !== undefined && String(newValue).trim() !== "") {
+        values[field] = newValue;
+      }
+    }
+    if (!Object.keys(values).length) {
+      setSelfMasterError("Please enter at least one missing Employee Master information value.");
+      return;
+    }
+    setSelfMasterSaving(true);
+    setSelfMasterError("");
+    setSelfMasterSuccess("");
+    try {
+      const storedSession = getStoredSession();
+      const token = getTokenFromSession(storedSession);
+      const response = await fetch(`${API_BASE_URL}/api/employee-details/${userId}/self-master`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", ...(token ? { Authorization: `Bearer ${token}` } : {}) },
+        body: JSON.stringify(values),
+      });
+      const data = await response.json().catch(() => ({}));
+      if (!response.ok) throw new Error(data?.detail || "Unable to save Employee Master information.");
+      setSelfMasterSuccess(data?.message || "Employee Master information saved successfully.");
+      setSelfMasterEditing(false);
+      await loadEmployeeDetails({ keepMessage: true, silent: true, preserveDrafts: true });
+    } catch (error) {
+      setSelfMasterError(error?.message || "Unable to save Employee Master information.");
+    } finally {
+      setSelfMasterSaving(false);
+    }
+  }
+
+  function handleCancelOwnMasterInformation() {
+    setEmployee((previous) => ({ ...(previous || {}), ...Object.fromEntries(selfMasterFields.map((field) => [field, originalEmployee?.[field] ?? (field === "date_of_birth" ? null : "")])) }));
+    setSelfMasterEditing(false);
+    setSelfMasterError("");
+    setSelfMasterSuccess("");
   }
 
   /* =========================================================
@@ -1137,6 +1398,8 @@ export default function EmployeeDetails({
   /* =========================================================
      SAVE
   ========================================================= */
+
+  const employeeFormDirty = Boolean(employee && originalEmployee && JSON.stringify(employee) !== JSON.stringify(originalEmployee));
 
   async function handleSave() {
     if (!employee) {
@@ -1233,7 +1496,7 @@ export default function EmployeeDetails({
        * saved values instead of only local state.
        * The success message is kept visible after the reload.
        */
-      await loadEmployeeDetails({ keepMessage: true });
+      await loadEmployeeDetails({ keepMessage: true, silent: true });
     } catch (err) {
       console.error(
         "Employee details save error:",
@@ -1524,7 +1787,7 @@ export default function EmployeeDetails({
                   type="button"
                   className="employee-details-save-button"
                   onClick={handleSave}
-                  disabled={saving}
+                  disabled={saving || !employeeFormDirty}
                 >
                   {saving
                     ? "Saving..."
@@ -1540,29 +1803,10 @@ export default function EmployeeDetails({
           MESSAGES
       ===================================================== */}
 
-      {successMessage && (
-        <div className="employee-details-success">
-          <span className="employee-details-message-icon">
-            ✓
-          </span>
-
-          <span>
-            {successMessage}
-          </span>
-        </div>
-      )}
-
-      {error && (
-        <div className="employee-details-error">
-          <span className="employee-details-message-icon">
-            !
-          </span>
-
-          <span>
-            {error}
-          </span>
-        </div>
-      )}
+      <ProfileUpdateNotice
+        notice={profileNotice}
+        onClose={closeProfileNotice}
+      />
 
       {/* =====================================================
           BASIC INFORMATION
@@ -1713,7 +1957,7 @@ export default function EmployeeDetails({
           EMPLOYEE MASTER INFORMATION
       ===================================================== */}
 
-      <section className="employee-details-section">
+      <section className="employee-details-section" id="employee-master-information">
 
         <div className="employee-details-section-header">
           <div>
@@ -1726,9 +1970,11 @@ export default function EmployeeDetails({
               maintained in Employee Master
             </p>
           </div>
-        </div>
 
-        <div className="employee-details-grid">
+        </div>
+        {canCompleteOwnMaster && <div className="alert alert-info mx-3">Complete each blank field separately. Use the tick button to save or the cross button to clear your entry. Once saved, only HR Admin can change that value.</div>}
+
+        <div className="employee-details-grid employee-master-grid">
 
           <SelectField
             label="Gender"
@@ -1740,8 +1986,9 @@ export default function EmployeeDetails({
               "Other",
               "Prefer not to say",
             ]}
-            editing={isEditing}
             onChange={handleChange}
+            editing={canEditDetails ? isEditing : isOwnMasterFieldEditing("gender")}
+           selfMasterActions={getSelfMasterActions("gender")}
           />
 
           <SelectField
@@ -1755,17 +2002,100 @@ export default function EmployeeDetails({
               "Widowed",
               "Prefer not to say",
             ]}
-            editing={isEditing}
             onChange={handleChange}
+            editing={canEditDetails ? isEditing : isOwnMasterFieldEditing("marital_status")}
+           selfMasterActions={getSelfMasterActions("marital_status")}
           />
 
           <Field
             label="Religion"
             name="religion"
             value={employee.religion}
-            editing={isEditing}
             onChange={handleChange}
-            placeholder="Used only for applicable holiday calendars"
+            editing={canEditDetails ? isEditing : isOwnMasterFieldEditing("religion")}
+           selfMasterActions={getSelfMasterActions("religion")}
+          />
+
+          <Field
+            label="Date of Birth"
+            name="date_of_birth"
+            type="date"
+            value={
+              employee.date_of_birth
+            }
+            onChange={handleChange}
+            editing={canEditDetails ? isEditing : isOwnMasterFieldEditing("date_of_birth")}
+           selfMasterActions={getSelfMasterActions("date_of_birth")}
+          />
+
+          <SelectField
+            label="Blood Group"
+            name="blood_group"
+            value={
+              employee.blood_group
+            }
+            options={
+              bloodGroupOptions
+            }
+            onChange={handleChange}
+            editing={canEditDetails ? isEditing : isOwnMasterFieldEditing("blood_group")}
+           selfMasterActions={getSelfMasterActions("blood_group")}
+          />
+
+          <Field
+            label="City"
+            name="city"
+            value={employee.city}
+            onChange={handleChange}
+            editing={canEditDetails ? isEditing : isOwnMasterFieldEditing("city")}
+           selfMasterActions={getSelfMasterActions("city")}
+          />
+
+          <Field
+            label="District"
+            name="district"
+            value={employee.district}
+            onChange={handleChange}
+            editing={canEditDetails ? isEditing : isOwnMasterFieldEditing("district")}
+            selfMasterActions={getSelfMasterActions("district")}
+            placeholder="Enter district"
+          />
+
+          <Field
+            label="State"
+            name="state"
+            value={employee.state}
+            onChange={handleChange}
+            editing={canEditDetails ? isEditing : isOwnMasterFieldEditing("state")}
+           selfMasterActions={getSelfMasterActions("state")}
+          />
+
+          <Field
+            label="Country"
+            name="country"
+            value={employee.country}
+            onChange={handleChange}
+            editing={canEditDetails ? isEditing : isOwnMasterFieldEditing("country")}
+           selfMasterActions={getSelfMasterActions("country")}
+          />
+
+          <Field 
+            label="Nationality" 
+            name="nationality" 
+            value={employee.nationality} 
+            onChange={handleChange}
+            editing={canEditDetails ? isEditing : isOwnMasterFieldEditing("nationality")}
+           selfMasterActions={getSelfMasterActions("nationality")}
+          />
+
+          <TextAreaField
+            label="Address"
+            name="address"
+            value={employee.address}
+            onChange={handleChange}
+            editing={canEditDetails ? isEditing : isOwnMasterFieldEditing("address")}
+            selfMasterActions={getSelfMasterActions("address")}
+            fullWidth
           />
 
           <Field
@@ -1787,52 +2117,21 @@ export default function EmployeeDetails({
           />
 
           <Field
-            label="City"
-            name="city"
-            value={employee.city}
-            editing={isEditing}
-            onChange={handleChange}
-            placeholder="Enter city"
-          />
-
-          <Field
-            label="State"
-            name="state"
-            value={employee.state}
-            editing={isEditing}
-            onChange={handleChange}
-            placeholder="Enter state"
-          />
-
-          <Field
-            label="Country"
-            name="country"
-            value={employee.country}
-            editing={isEditing}
-            onChange={handleChange}
-            placeholder="Enter country"
-          />
-
-          <Field
-            label="Date of Birth"
-            name="date_of_birth"
-            type="date"
+            label="Work Field"
+            name="work_field"
             value={
-              employee.date_of_birth
+              employee.work_field
             }
             editing={isEditing}
             onChange={handleChange}
+            placeholder="Enter work field"
           />
 
           <SelectField
-            label="Blood Group"
-            name="blood_group"
-            value={
-              employee.blood_group
-            }
-            options={
-              bloodGroupOptions
-            }
+            label="Work Stage"
+            name="work_stage"
+            value={employee.work_stage || "Employee"}
+            options={["Probation", "Employee", "Internship"]}
             editing={isEditing}
             onChange={handleChange}
           />
@@ -1846,44 +2145,6 @@ export default function EmployeeDetails({
             }
             editing={isEditing}
             onChange={handleChange}
-          />
-
-          <SelectField
-            label="Work Stage"
-            name="work_stage"
-            value={employee.work_stage || "Employee"}
-            options={["Probation", "Employee", "Internship"]}
-            editing={isEditing}
-            onChange={handleChange}
-          />
-
-          <Field
-            label="Work Field"
-            name="work_field"
-            value={
-              employee.work_field
-            }
-            editing={isEditing}
-            onChange={handleChange}
-            placeholder="Enter work field"
-          />
-
-          <Field 
-            label="Nationality" 
-            name="nationality" 
-            value={employee.nationality} 
-            editing={isEditing} 
-            onChange={handleChange} 
-            placeholder="Enter nationality" 
-          /> 
-          
-          <TextAreaField 
-            label="Address" 
-            name="address" 
-            value={employee.address} 
-            editing={isEditing} 
-            onChange={handleChange} 
-            placeholder="Enter employee address" 
           />
         </div>
 
@@ -2258,9 +2519,7 @@ export default function EmployeeDetails({
             </strong>
 
             <span>
-              Employee information can be
-              edited only from Employee Master
-              by an authorized HR Admin.
+              HR Admin maintains Employee Master information. You may complete blank personal information fields once; saved values can only be changed by HR Admin.
             </span>
 
           </div>
